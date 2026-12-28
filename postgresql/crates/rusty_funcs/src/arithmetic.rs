@@ -101,6 +101,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "%",
+        &[OID_NUMERIC, OID_NUMERIC],
+        OID_NUMERIC,
+        true,
+        numeric_mod,
+    )?;
+    scalar(
+        registry,
         "numeric_uminus",
         &[OID_NUMERIC],
         OID_NUMERIC,
@@ -176,6 +184,7 @@ fn register_int(registry: &mut Registry, oid: u32, ops: IntOps) -> Result<(), Fu
     scalar(registry, names[2], binary, oid, true, ops.mul)?;
     scalar(registry, names[3], binary, oid, true, ops.div)?;
     scalar(registry, names[4], binary, oid, true, ops.rem)?;
+    scalar(registry, "%", binary, oid, true, ops.rem)?;
     scalar(registry, names[5], unary, oid, true, ops.neg)?;
     Ok(())
 }

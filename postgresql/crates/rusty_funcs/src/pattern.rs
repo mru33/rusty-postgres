@@ -15,8 +15,18 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     let text_text = &[OID_TEXT, OID_TEXT];
     let text_text_text = &[OID_TEXT, OID_TEXT, OID_TEXT];
 
-    scalar(registry, "like", text_text, OID_BOOL, true, like)?;
-    scalar(registry, "ilike", text_text, OID_BOOL, true, ilike)?;
+    for name in ["like", "textlike", "~~"] {
+        scalar(registry, name, text_text, OID_BOOL, true, like)?;
+    }
+    for name in ["ilike", "texticlike", "~~*"] {
+        scalar(registry, name, text_text, OID_BOOL, true, ilike)?;
+    }
+    for name in ["notlike", "textnlike", "!~~"] {
+        scalar(registry, name, text_text, OID_BOOL, true, notlike)?;
+    }
+    for name in ["texticnlike", "!~~*"] {
+        scalar(registry, name, text_text, OID_BOOL, true, notilike)?;
+    }
     scalar(
         registry,
         "like_escape",
@@ -48,6 +58,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_BOOL,
         true,
         similar_to_escape,
+    )?;
+    scalar(
+        registry,
+        "similar_escape",
+        text_text,
+        OID_TEXT,
+        false,
+        similar_escape,
     )?;
 
     for name in ["textregexeq", "~"] {
@@ -332,6 +350,24 @@ fn ilike(args: &[Datum]) -> Result<Datum, FuncError> {
     like_impl(args, true, false)
 }
 
+/// `notlike(text, pattern)`.
+fn notlike(args: &[Datum]) -> Result<Datum, FuncError> {
+    negate(like(args)?)
+}
+
+/// `texticnlike(text, pattern)`.
+fn notilike(args: &[Datum]) -> Result<Datum, FuncError> {
+    negate(ilike(args)?)
+}
+
+/// Negates a boolean result, propagating NULL.
+fn negate(value: Datum) -> Result<Datum, FuncError> {
+    Ok(match value {
+        Datum::Bool(result) => Datum::Bool(!result),
+        other => other,
+    })
+}
+
 /// `like_escape(text, pattern, escape)`.
 fn like_escape(args: &[Datum]) -> Result<Datum, FuncError> {
     like_impl(args, false, true)
@@ -366,6 +402,38 @@ fn similar_to(args: &[Datum]) -> Result<Datum, FuncError> {
 /// `similar_to_escape(text, pattern, escape)`.
 fn similar_to_escape(args: &[Datum]) -> Result<Datum, FuncError> {
     similar_impl(args, true)
+}
+
+/// `similar_escape(pattern, escape)`: translates a SQL `SIMILAR TO` pattern
+/// into the anchored POSIX regular expression PostgreSQL's regex engine uses.
+///
+/// A NULL pattern yields NULL. A NULL escape means the default backslash, as
+/// in `similar_escape_internal`; an empty escape disables escaping.
+fn similar_escape(args: &[Datum]) -> Result<Datum, FuncError> {
+    let pattern = match args.first() {
+        Some(Datum::Text(pattern)) => pattern,
+        Some(Datum::Null) | None => return Ok(Datum::Null),
+        other => return Err(wrong_type("text", other)),
+    };
+    let escape = match args.get(1) {
+        Some(Datum::Text(escape)) => {
+            let mut characters = escape.chars();
+            match characters.next() {
+                None => None,
+                Some(character) if characters.next().is_none() => Some(character),
+                Some(_) => {
+                    return Err(FuncError::InvalidArgument(
+                        "invalid escape string".to_owned(),
+                    ));
+                }
+            }
+        }
+        Some(Datum::Null) | None => Some('\\'),
+        other => return Err(wrong_type("text", other)),
+    };
+    let regex = similar_to_regex_with_escape(pattern, escape)
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    Ok(Datum::Text(regex))
 }
 
 /// Regular-expression flags parsed from the SQL flag string.

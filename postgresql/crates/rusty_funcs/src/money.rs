@@ -4,7 +4,9 @@ use rusty_types::TypeError;
 use rusty_types::datum::Datum;
 use rusty_types::money::Money;
 use rusty_types::numeric::Numeric;
-use rusty_types::oid::{OID_BOOL, OID_FLOAT8, OID_INT4, OID_MONEY, OID_NUMERIC, OID_TEXT};
+use rusty_types::oid::{
+    OID_BOOL, OID_FLOAT4, OID_FLOAT8, OID_INT4, OID_MONEY, OID_NUMERIC, OID_TEXT,
+};
 
 use crate::error::FuncError;
 use crate::numeric_ops;
@@ -16,6 +18,9 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     let money_int = &[OID_MONEY, OID_INT4];
     let money_numeric = &[OID_MONEY, OID_NUMERIC];
     let money_float = &[OID_MONEY, OID_FLOAT8];
+    let money_float4 = &[OID_MONEY, OID_FLOAT4];
+    let float4_money = &[OID_FLOAT4, OID_MONEY];
+    let float8_money = &[OID_FLOAT8, OID_MONEY];
 
     for name in ["cash_pl", "+"] {
         scalar(registry, name, money_pair, OID_MONEY, true, money_add)?;
@@ -69,6 +74,46 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             money_div_float,
         )?;
     }
+    scalar(
+        registry,
+        "cash_mul_flt4",
+        money_float4,
+        OID_MONEY,
+        true,
+        money_mul_float4,
+    )?;
+    scalar(
+        registry,
+        "flt4_mul_cash",
+        float4_money,
+        OID_MONEY,
+        true,
+        float4_mul_money,
+    )?;
+    scalar(
+        registry,
+        "flt8_mul_cash",
+        float8_money,
+        OID_MONEY,
+        true,
+        float8_mul_money,
+    )?;
+    scalar(
+        registry,
+        "cashlarger",
+        money_pair,
+        OID_MONEY,
+        true,
+        cash_larger,
+    )?;
+    scalar(
+        registry,
+        "cashsmaller",
+        money_pair,
+        OID_MONEY,
+        true,
+        cash_smaller,
+    )?;
 
     for (name, function) in [
         ("cash_eq", money_eq as crate::function::ScalarFn),
@@ -234,6 +279,50 @@ fn money_mul_float(args: &[Datum]) -> Result<Datum, FuncError> {
     scale_money(value, factor)
 }
 
+/// Extracts a `float4` argument.
+fn float4_arg(args: &[Datum], index: usize) -> Result<f32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Float4(value)) => Ok(*value),
+        Some(Datum::Int4(value)) => Ok(*value as f32),
+        other => Err(wrong_type("real", other)),
+    }
+}
+
+/// `cash * real`.
+fn money_mul_float4(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = money_arg(args, 0)?;
+    let factor = f64::from(float4_arg(args, 1)?);
+    scale_money(value, factor)
+}
+
+/// `real * cash`.
+fn float4_mul_money(args: &[Datum]) -> Result<Datum, FuncError> {
+    let factor = f64::from(float4_arg(args, 0)?);
+    let value = money_arg(args, 1)?;
+    scale_money(value, factor)
+}
+
+/// `double precision * cash`.
+fn float8_mul_money(args: &[Datum]) -> Result<Datum, FuncError> {
+    let factor = float_arg(args, 0)?;
+    let value = money_arg(args, 1)?;
+    scale_money(value, factor)
+}
+
+/// `cashlarger(money, money)`.
+fn cash_larger(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = money_arg(args, 0)?;
+    let right = money_arg(args, 1)?;
+    Ok(Datum::Money(left.max(right)))
+}
+
+/// `cashsmaller(money, money)`.
+fn cash_smaller(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = money_arg(args, 0)?;
+    let right = money_arg(args, 1)?;
+    Ok(Datum::Money(left.min(right)))
+}
+
 /// `money / double precision`.
 fn money_div_float(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = money_arg(args, 0)?;
@@ -244,14 +333,14 @@ fn money_div_float(args: &[Datum]) -> Result<Datum, FuncError> {
     scale_money(value, 1.0 / divisor)
 }
 
-/// Multiplies the cents of a money value by a float, rounding half away from
-/// zero.
+/// Multiplies the cents of a money value by a float, rounding like
+/// PostgreSQL's `rint` (round half to even).
 fn scale_money(value: Money, factor: f64) -> Result<Datum, FuncError> {
     let scaled = value.cents() as f64 * factor;
     if !scaled.is_finite() {
         return Err(FuncError::Overflow);
     }
-    let rounded = scaled.round();
+    let rounded = scaled.round_ties_even();
     if rounded < i64::MIN as f64 || rounded > i64::MAX as f64 {
         return Err(FuncError::Overflow);
     }

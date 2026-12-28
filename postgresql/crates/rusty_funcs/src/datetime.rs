@@ -873,7 +873,212 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         timezone_text_timestamp,
     )?;
+    scalar(
+        registry,
+        "overlaps",
+        &[OID_DATE, OID_DATE, OID_DATE, OID_DATE],
+        OID_BOOL,
+        false,
+        overlaps_date,
+    )?;
+    scalar(
+        registry,
+        "overlaps",
+        &[OID_TIME, OID_TIME, OID_TIME, OID_TIME],
+        OID_BOOL,
+        false,
+        overlaps_time,
+    )?;
+    scalar(
+        registry,
+        "overlaps",
+        &[OID_TIMETZ, OID_TIMETZ, OID_TIMETZ, OID_TIMETZ],
+        OID_BOOL,
+        false,
+        overlaps_timetz,
+    )?;
+    scalar(
+        registry,
+        "overlaps",
+        &[OID_TIMESTAMP, OID_TIMESTAMP, OID_TIMESTAMP, OID_TIMESTAMP],
+        OID_BOOL,
+        false,
+        overlaps_timestamp,
+    )?;
+    scalar(
+        registry,
+        "overlaps",
+        &[
+            OID_TIMESTAMPTZ,
+            OID_TIMESTAMPTZ,
+            OID_TIMESTAMPTZ,
+            OID_TIMESTAMPTZ,
+        ],
+        OID_BOOL,
+        false,
+        overlaps_timestamptz,
+    )?;
     Ok(())
+}
+
+/// Implements PostgreSQL's SQL `OVERLAPS` algorithm, including its NULL
+/// handling.
+fn overlaps_values<T: Ord + Copy>(
+    start1: Option<T>,
+    end1: Option<T>,
+    start2: Option<T>,
+    end2: Option<T>,
+) -> Datum {
+    let mut ts1 = start1;
+    let mut te1 = end1;
+    if ts1.is_none() {
+        if te1.is_none() {
+            return Datum::Null;
+        }
+        ts1 = te1;
+        te1 = None;
+    } else if te1.is_some() && ts1 > te1 {
+        std::mem::swap(&mut ts1, &mut te1);
+    }
+
+    let mut ts2 = start2;
+    let mut te2 = end2;
+    if ts2.is_none() {
+        if te2.is_none() {
+            return Datum::Null;
+        }
+        ts2 = te2;
+        te2 = None;
+    } else if te2.is_some() && ts2 > te2 {
+        std::mem::swap(&mut ts2, &mut te2);
+    }
+
+    let (Some(ts1), Some(ts2)) = (ts1, ts2) else {
+        return Datum::Null;
+    };
+    if ts1 > ts2 {
+        let Some(te2) = te2 else {
+            return Datum::Null;
+        };
+        if ts1 < te2 {
+            return Datum::Bool(true);
+        }
+        if te1.is_none() {
+            return Datum::Null;
+        }
+        Datum::Bool(false)
+    } else if ts1 < ts2 {
+        let Some(te1) = te1 else {
+            return Datum::Null;
+        };
+        if ts2 < te1 {
+            return Datum::Bool(true);
+        }
+        if te2.is_none() {
+            return Datum::Null;
+        }
+        Datum::Bool(false)
+    } else {
+        if te1.is_none() || te2.is_none() {
+            return Datum::Null;
+        }
+        Datum::Bool(true)
+    }
+}
+
+/// Extracts an optional `date` argument.
+fn optional_date(args: &[Datum], index: usize) -> Result<Option<Date>, FuncError> {
+    match args.get(index) {
+        Some(Datum::Null) | None => Ok(None),
+        Some(Datum::Date(value)) => Ok(Some(*value)),
+        other => Err(wrong_type("date", other)),
+    }
+}
+
+/// Extracts an optional `time` argument.
+fn optional_time(args: &[Datum], index: usize) -> Result<Option<Time>, FuncError> {
+    match args.get(index) {
+        Some(Datum::Null) | None => Ok(None),
+        Some(Datum::Time(value)) => Ok(Some(*value)),
+        other => Err(wrong_type("time", other)),
+    }
+}
+
+/// Extracts an optional `timetz` argument.
+fn optional_timetz(args: &[Datum], index: usize) -> Result<Option<TimeTz>, FuncError> {
+    match args.get(index) {
+        Some(Datum::Null) | None => Ok(None),
+        Some(Datum::TimeTz(value)) => Ok(Some(*value)),
+        other => Err(wrong_type("time with time zone", other)),
+    }
+}
+
+/// Extracts an optional `timestamp` argument.
+fn optional_timestamp(args: &[Datum], index: usize) -> Result<Option<Timestamp>, FuncError> {
+    match args.get(index) {
+        Some(Datum::Null) | None => Ok(None),
+        Some(Datum::Timestamp(value)) => Ok(Some(*value)),
+        other => Err(wrong_type("timestamp", other)),
+    }
+}
+
+/// Extracts an optional `timestamptz` argument.
+fn optional_timestamptz(args: &[Datum], index: usize) -> Result<Option<TimestampTz>, FuncError> {
+    match args.get(index) {
+        Some(Datum::Null) | None => Ok(None),
+        Some(Datum::TimestampTz(value)) => Ok(Some(*value)),
+        other => Err(wrong_type("timestamp with time zone", other)),
+    }
+}
+
+/// `overlaps(date, date, date, date)`.
+fn overlaps_date(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(overlaps_values(
+        optional_date(args, 0)?,
+        optional_date(args, 1)?,
+        optional_date(args, 2)?,
+        optional_date(args, 3)?,
+    ))
+}
+
+/// `overlaps(time, time, time, time)`.
+fn overlaps_time(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(overlaps_values(
+        optional_time(args, 0)?,
+        optional_time(args, 1)?,
+        optional_time(args, 2)?,
+        optional_time(args, 3)?,
+    ))
+}
+
+/// `overlaps(timetz, timetz, timetz, timetz)`.
+fn overlaps_timetz(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(overlaps_values(
+        optional_timetz(args, 0)?,
+        optional_timetz(args, 1)?,
+        optional_timetz(args, 2)?,
+        optional_timetz(args, 3)?,
+    ))
+}
+
+/// `overlaps(timestamp, timestamp, timestamp, timestamp)`.
+fn overlaps_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(overlaps_values(
+        optional_timestamp(args, 0)?,
+        optional_timestamp(args, 1)?,
+        optional_timestamp(args, 2)?,
+        optional_timestamp(args, 3)?,
+    ))
+}
+
+/// `overlaps(timestamptz, timestamptz, timestamptz, timestamptz)`.
+fn overlaps_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(overlaps_values(
+        optional_timestamptz(args, 0)?,
+        optional_timestamptz(args, 1)?,
+        optional_timestamptz(args, 2)?,
+        optional_timestamptz(args, 3)?,
+    ))
 }
 
 /// Extracts a text argument.
