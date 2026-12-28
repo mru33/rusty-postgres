@@ -117,6 +117,7 @@ mod encoding;
 mod error;
 mod function;
 mod geometry;
+mod hash;
 mod hooks;
 mod introspect;
 mod jsonb;
