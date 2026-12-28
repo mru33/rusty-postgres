@@ -3,7 +3,7 @@
 
 use std::f64::consts::PI;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusty_types::datetime::{Date, Time, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
@@ -170,6 +170,33 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         Volatility::Volatile,
         true,
         Implementation::Scalar(setseed),
+    )?;
+    registry.register_builtin(
+        "pg_sleep",
+        &[OID_FLOAT8],
+        OID_VOID,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(pg_sleep),
+    )?;
+    registry.register_builtin(
+        "pg_sleep_for",
+        &[OID_INTERVAL],
+        OID_VOID,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(pg_sleep_for),
+    )?;
+    registry.register_builtin(
+        "pg_sleep_until",
+        &[OID_TIMESTAMPTZ],
+        OID_VOID,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(pg_sleep_until),
     )?;
     Ok(())
 }
@@ -982,5 +1009,107 @@ fn setseed(args: &[Datum]) -> Result<Datum, FuncError> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some(if bits == 0 { 1 } else { bits });
+    Ok(Datum::Null)
+}
+
+/// Seconds between the Unix epoch and the PostgreSQL epoch
+/// (2000-01-01 00:00:00 UTC).
+const UNIX_TO_POSTGRES_SECONDS: i64 = 946_684_800;
+
+/// Microseconds in one day.
+const MICROS_PER_DAY: i128 = 86_400_000_000;
+
+/// Sleeps for the given number of microseconds.
+fn sleep_micros(micros: u64) {
+    if micros > 0 {
+        std::thread::sleep(Duration::from_micros(micros));
+    }
+}
+
+/// The current instant in microseconds since the PostgreSQL epoch.
+fn current_timestamp_micros() -> Result<i64, FuncError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| FuncError::InvalidArgument("system time is before 1970".into()))?;
+    let unix_micros = i64::try_from(now.as_micros()).map_err(|_| FuncError::Overflow)?;
+    unix_micros
+        .checked_sub(UNIX_TO_POSTGRES_SECONDS * 1_000_000)
+        .ok_or(FuncError::Overflow)
+}
+
+/// `pg_sleep(seconds)`: sleeps for the given number of seconds.
+fn pg_sleep(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seconds = match args.first() {
+        Some(Datum::Float8(value)) => *value,
+        Some(Datum::Float4(value)) => f64::from(*value),
+        Some(Datum::Int4(value)) => f64::from(*value),
+        Some(Datum::Int8(value)) => *value as f64,
+        Some(Datum::Numeric(value)) => value.to_string().parse().unwrap_or(f64::NAN),
+        other => return Err(wrong_type("double precision", other)),
+    };
+    if seconds.is_nan() || seconds < 0.0 {
+        return Err(FuncError::InvalidArgument(
+            "cannot sleep negative duration".into(),
+        ));
+    }
+    if !seconds.is_finite() {
+        return Err(FuncError::InvalidArgument(
+            "cannot sleep infinite duration".into(),
+        ));
+    }
+    let duration = Duration::try_from_secs_f64(seconds)
+        .map_err(|_| FuncError::InvalidArgument("sleep duration is out of range".into()))?;
+    std::thread::sleep(duration);
+    Ok(Datum::Null)
+}
+
+/// `pg_sleep_for(interval)`: sleeps for the given interval.
+///
+/// PostgreSQL treats a month as 30 days and a day as 24 hours when converting
+/// an interval to a sleep duration.
+fn pg_sleep_for(args: &[Datum]) -> Result<Datum, FuncError> {
+    let interval = match args.first() {
+        Some(Datum::Interval(value)) => *value,
+        other => return Err(wrong_type("interval", other)),
+    };
+    if !interval.is_finite() {
+        return Err(FuncError::InvalidArgument(
+            "cannot sleep infinite duration".into(),
+        ));
+    }
+    let total_micros = i128::from(interval.months) * 30 * MICROS_PER_DAY
+        + i128::from(interval.days) * MICROS_PER_DAY
+        + i128::from(interval.micros);
+    if total_micros < 0 {
+        return Err(FuncError::InvalidArgument(
+            "cannot sleep negative duration".into(),
+        ));
+    }
+    let micros = u64::try_from(total_micros).map_err(|_| FuncError::Overflow)?;
+    sleep_micros(micros);
+    Ok(Datum::Null)
+}
+
+/// `pg_sleep_until(timestamptz)`: sleeps until the given instant.
+fn pg_sleep_until(args: &[Datum]) -> Result<Datum, FuncError> {
+    let target = match args.first() {
+        Some(Datum::TimestampTz(value)) => *value,
+        Some(Datum::Timestamp(value)) => TimestampTz::from_micros(value.micros()),
+        other => return Err(wrong_type("timestamp with time zone", other)),
+    };
+    if target.micros() == TimestampTz::NEG_INFINITY.micros() {
+        return Ok(Datum::Null);
+    }
+    if !target.is_finite() {
+        return Err(FuncError::InvalidArgument(
+            "cannot sleep until infinity".into(),
+        ));
+    }
+    let now = current_timestamp_micros()?;
+    if target.micros() <= now {
+        return Ok(Datum::Null);
+    }
+    let micros = (target.micros() - now) as u64;
+    sleep_micros(micros);
     Ok(Datum::Null)
 }

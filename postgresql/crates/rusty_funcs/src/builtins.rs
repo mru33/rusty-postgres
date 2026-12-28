@@ -1,6 +1,6 @@
 //! Registration of the complete built-in function table.
 
-use rusty_types::oid::OID_INT8;
+use rusty_types::oid::{OID_FLOAT8, OID_INT4, OID_INT8};
 
 use crate::aggregate;
 use crate::arithmetic;
@@ -24,7 +24,7 @@ use crate::network;
 use crate::pattern;
 use crate::privilege;
 use crate::range;
-use crate::registry::Registry;
+use crate::registry::{OID_ANY, Registry};
 use crate::session;
 use crate::size;
 use crate::text;
@@ -87,5 +87,68 @@ fn register_windows(registry: &mut Registry) -> Result<(), FuncError> {
             Implementation::Window(kind),
         )?;
     }
+    for (name, kind) in [
+        ("percent_rank", WindowKind::PercentRank),
+        ("cume_dist", WindowKind::CumeDist),
+    ] {
+        registry.register_builtin(
+            name,
+            &[],
+            OID_FLOAT8,
+            FunctionKind::Window,
+            Volatility::Immutable,
+            true,
+            Implementation::Window(kind),
+        )?;
+    }
+    registry.register_builtin(
+        "ntile",
+        &[OID_INT4],
+        OID_INT4,
+        FunctionKind::Window,
+        Volatility::Immutable,
+        true,
+        Implementation::Window(WindowKind::Ntile),
+    )?;
+    for (name, kind) in [("lag", WindowKind::Lag), ("lead", WindowKind::Lead)] {
+        for args in [
+            &[OID_ANY][..],
+            &[OID_ANY, OID_INT4],
+            &[OID_ANY, OID_INT4, OID_ANY],
+        ] {
+            registry.register_builtin(
+                name,
+                args,
+                OID_ANY,
+                FunctionKind::Window,
+                Volatility::Immutable,
+                true,
+                Implementation::Window(kind),
+            )?;
+        }
+    }
+    for (name, kind) in [
+        ("first_value", WindowKind::FirstValue),
+        ("last_value", WindowKind::LastValue),
+    ] {
+        registry.register_builtin(
+            name,
+            &[OID_ANY],
+            OID_ANY,
+            FunctionKind::Window,
+            Volatility::Immutable,
+            true,
+            Implementation::Window(kind),
+        )?;
+    }
+    registry.register_builtin(
+        "nth_value",
+        &[OID_ANY, OID_INT4],
+        OID_ANY,
+        FunctionKind::Window,
+        Volatility::Immutable,
+        true,
+        Implementation::Window(WindowKind::NthValue),
+    )?;
     Ok(())
 }

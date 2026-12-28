@@ -298,6 +298,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "lower_inf",
+        &[crate::registry::OID_ANY],
+        OID_BOOL,
+        true,
+        lower_inf,
+    )?;
+    scalar(
+        registry,
+        "upper_inf",
+        &[crate::registry::OID_ANY],
+        OID_BOOL,
+        true,
+        upper_inf,
+    )?;
+    scalar(
+        registry,
         "isempty",
         &[crate::registry::OID_ANY],
         OID_BOOL,
@@ -1126,6 +1142,74 @@ fn isempty(args: &[Datum]) -> Result<Datum, FuncError> {
             MultirangeDatum::Numeric(r) => r.is_empty(),
             MultirangeDatum::Date(r) => r.is_empty(),
             MultirangeDatum::Timestamp(r) => r.is_empty(),
+        },
+        other => return Err(wrong_type("range", other)),
+    }))
+}
+
+/// Whether a range's lower bound is unbounded.
+fn lower_unbounded<T: Ord>(range: &Range<T>) -> bool {
+    !range.is_empty() && matches!(range.lower, Bound::Unbounded)
+}
+
+/// Whether a range's upper bound is unbounded.
+fn upper_unbounded<T: Ord>(range: &Range<T>) -> bool {
+    !range.is_empty() && matches!(range.upper, Bound::Unbounded)
+}
+
+/// Whether a multirange's first range has an unbounded lower bound.
+fn first_lower_unbounded<T>(range: &Multirange<T>) -> bool
+where
+    T: Ord + Clone,
+{
+    range.ranges().first().is_some_and(lower_unbounded)
+}
+
+/// Whether a multirange's last range has an unbounded upper bound.
+fn last_upper_unbounded<T>(range: &Multirange<T>) -> bool
+where
+    T: Ord + Clone,
+{
+    range.ranges().last().is_some_and(upper_unbounded)
+}
+
+/// `lower_inf(range)`: whether the lower bound is unbounded.
+fn lower_inf(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(match args.first() {
+        Some(Datum::Range(range)) => match &**range {
+            RangeDatum::Int4(r) => lower_unbounded(r),
+            RangeDatum::Int8(r) => lower_unbounded(r),
+            RangeDatum::Numeric(r) => lower_unbounded(r),
+            RangeDatum::Date(r) => lower_unbounded(r),
+            RangeDatum::Timestamp(r) => lower_unbounded(r),
+        },
+        Some(Datum::Multirange(range)) => match &**range {
+            MultirangeDatum::Int4(r) => first_lower_unbounded(r),
+            MultirangeDatum::Int8(r) => first_lower_unbounded(r),
+            MultirangeDatum::Numeric(r) => first_lower_unbounded(r),
+            MultirangeDatum::Date(r) => first_lower_unbounded(r),
+            MultirangeDatum::Timestamp(r) => first_lower_unbounded(r),
+        },
+        other => return Err(wrong_type("range", other)),
+    }))
+}
+
+/// `upper_inf(range)`: whether the upper bound is unbounded.
+fn upper_inf(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(match args.first() {
+        Some(Datum::Range(range)) => match &**range {
+            RangeDatum::Int4(r) => upper_unbounded(r),
+            RangeDatum::Int8(r) => upper_unbounded(r),
+            RangeDatum::Numeric(r) => upper_unbounded(r),
+            RangeDatum::Date(r) => upper_unbounded(r),
+            RangeDatum::Timestamp(r) => upper_unbounded(r),
+        },
+        Some(Datum::Multirange(range)) => match &**range {
+            MultirangeDatum::Int4(r) => last_upper_unbounded(r),
+            MultirangeDatum::Int8(r) => last_upper_unbounded(r),
+            MultirangeDatum::Numeric(r) => last_upper_unbounded(r),
+            MultirangeDatum::Date(r) => last_upper_unbounded(r),
+            MultirangeDatum::Timestamp(r) => last_upper_unbounded(r),
         },
         other => return Err(wrong_type("range", other)),
     }))
