@@ -1828,6 +1828,27 @@ impl Deparser {
             Statement::Explain(explain) => self.explain_stmt(explain),
             Statement::Copy(copy) => self.copy_stmt(copy),
             Statement::Prepare(prepare) => self.prepare_stmt(prepare),
+            Statement::PrepareTransaction(stmt) => {
+                self.kw("PREPARE");
+                self.space();
+                self.kw("TRANSACTION");
+                self.space();
+                self.string_literal(&stmt.gid);
+            }
+            Statement::CommitPrepared(stmt) => {
+                self.kw("COMMIT");
+                self.space();
+                self.kw("PREPARED");
+                self.space();
+                self.string_literal(&stmt.gid);
+            }
+            Statement::RollbackPrepared(stmt) => {
+                self.kw("ROLLBACK");
+                self.space();
+                self.kw("PREPARED");
+                self.space();
+                self.string_literal(&stmt.gid);
+            }
             Statement::Execute(execute) => self.execute_stmt(execute),
             Statement::Deallocate(deallocate) => self.deallocate_stmt(deallocate),
             Statement::Discard(discard) => self.discard_stmt(discard),

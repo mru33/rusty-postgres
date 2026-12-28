@@ -91,6 +91,9 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::AlterSystem(_) => Ok(QueryResult::command("ALTER SYSTEM")),
         Statement::AlterDomain(_) => Ok(QueryResult::command("ALTER DOMAIN")),
         Statement::Transaction(transaction) => execute_transaction(state, transaction),
+        Statement::PrepareTransaction(_) => Ok(QueryResult::command("PREPARE TRANSACTION")),
+        Statement::CommitPrepared(_) => Ok(QueryResult::command("COMMIT PREPARED")),
+        Statement::RollbackPrepared(_) => Ok(QueryResult::command("ROLLBACK PREPARED")),
         Statement::Call(_) => Ok(QueryResult::command("CALL")),
         Statement::Empty(_) => Ok(QueryResult::command("")),
         Statement::CreateTablespace(_) => Ok(QueryResult::command("CREATE TABLESPACE")),
@@ -157,6 +160,9 @@ pub fn describe(
         | Statement::AlterSystem(_)
         | Statement::AlterDomain(_)
         | Statement::Transaction(_)
+        | Statement::PrepareTransaction(_)
+        | Statement::CommitPrepared(_)
+        | Statement::RollbackPrepared(_)
         | Statement::Call(_)
         | Statement::Empty(_)
         | Statement::CreateTablespace(_)
@@ -562,6 +568,9 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::AlterTable(_) => "ALTER TABLE",
         Statement::Truncate(_) => "TRUNCATE",
         Statement::Transaction(_) => "transaction control",
+        Statement::PrepareTransaction(_) => "PREPARE TRANSACTION",
+        Statement::CommitPrepared(_) => "COMMIT PREPARED",
+        Statement::RollbackPrepared(_) => "ROLLBACK PREPARED",
         Statement::Call(_) => "CALL",
         Statement::Set(_) => "SET",
         Statement::AlterSystem(_) => "ALTER SYSTEM",

@@ -1823,7 +1823,18 @@ impl Session {
                     .unwrap_or("rustycolumnar")
                     .to_owned();
                 self.statement_started = Instant::now();
-                return self.execute_with_locks(&engine, statement, params, batch_size, &access_method);
+                let result = self.execute_with_locks(
+                    &engine,
+                    statement,
+                    params,
+                    batch_size,
+                    &access_method,
+                );
+                if matches!(statement, Statement::PrepareTransaction(_)) && result.is_ok() {
+                    self.state.tx_status = rusty_pgwire::TransactionStatus::Idle;
+                    self.state.gucs.end_local_scope();
+                }
+                return result;
             }
         }
         let result = dispatch::execute(&mut self.state, statement, params);
@@ -2566,6 +2577,9 @@ fn engine_describes(statement: &Statement) -> bool {
             | Statement::AlterPublication(_)
             | Statement::CreateSubscription(_)
             | Statement::AlterSubscription(_)
+            | Statement::PrepareTransaction(_)
+            | Statement::CommitPrepared(_)
+            | Statement::RollbackPrepared(_)
             | Statement::Drop(_)
     ) || matches!(
         statement,
@@ -2660,6 +2674,9 @@ fn needs_engine(statement: &Statement) -> bool {
         Statement::Call(_) => true,
         Statement::Drop(_) => true,
         Statement::Merge(_) => true,
+        Statement::PrepareTransaction(_)
+        | Statement::CommitPrepared(_)
+        | Statement::RollbackPrepared(_) => true,
         Statement::Utility(utility)
             if matches!(
                 utility.kind.as_str(),

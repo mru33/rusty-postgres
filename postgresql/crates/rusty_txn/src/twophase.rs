@@ -42,6 +42,10 @@ pub struct PreparedEntry {
     pub isolation: IsolationLevel,
     /// Preparation time in seconds since the Unix epoch.
     pub prepared_at: u64,
+    /// Session user that prepared the transaction.
+    pub owner: String,
+    /// Database the transaction ran in.
+    pub database: String,
 }
 
 impl PreparedEntry {
@@ -54,6 +58,8 @@ impl PreparedEntry {
             relations: BTreeMap::new(),
             isolation,
             prepared_at: now_seconds(),
+            owner: String::new(),
+            database: String::new(),
         }
     }
 
@@ -61,6 +67,20 @@ impl PreparedEntry {
     #[must_use]
     pub fn with_relation(mut self, relation: u32, mode: LockMode) -> Self {
         self.relations.insert(relation, mode);
+        self
+    }
+
+    /// Records the session user that prepared the transaction.
+    #[must_use]
+    pub fn with_owner(mut self, owner: impl Into<String>) -> Self {
+        self.owner = owner.into();
+        self
+    }
+
+    /// Records the database the transaction ran in.
+    #[must_use]
+    pub fn with_database(mut self, database: impl Into<String>) -> Self {
+        self.database = database.into();
         self
     }
 }
@@ -187,12 +207,14 @@ impl PreparedTransactions {
                 .collect::<Vec<_>>()
                 .join(",");
             text.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 escape(&entry.gid),
                 entry.xid,
                 entry.isolation.name(),
                 entry.prepared_at,
-                relations
+                relations,
+                escape(&entry.owner),
+                escape(&entry.database)
             ));
         }
         let temporary = path.with_extension("meta.tmp");
@@ -325,7 +347,7 @@ fn parse_metadata(text: &str) -> Result<BTreeMap<String, PreparedEntry>, TxnErro
             continue;
         }
         let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() != 5 {
+        if fields.len() != 5 && fields.len() != 7 {
             return Err(TxnError::Corrupt(format!(
                 "prepared metadata line has {} fields",
                 fields.len()
@@ -361,6 +383,16 @@ fn parse_metadata(text: &str) -> Result<BTreeMap<String, PreparedEntry>, TxnErro
                 })
                 .collect::<Result<_, TxnError>>()?
         };
+        let owner = fields
+            .get(5)
+            .map(|value| unescape(value))
+            .transpose()?
+            .unwrap_or_default();
+        let database = fields
+            .get(6)
+            .map(|value| unescape(value))
+            .transpose()?
+            .unwrap_or_default();
         entries.insert(
             gid.clone(),
             PreparedEntry {
@@ -369,6 +401,8 @@ fn parse_metadata(text: &str) -> Result<BTreeMap<String, PreparedEntry>, TxnErro
                 relations,
                 isolation,
                 prepared_at,
+                owner,
+                database,
             },
         );
     }
