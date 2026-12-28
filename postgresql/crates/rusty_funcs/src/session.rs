@@ -6,11 +6,12 @@
 
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_BOOL, OID_INET, OID_INT4, OID_NAME, OID_NAME_ARRAY, OID_TEXT,
+    OID_BOOL, OID_FLOAT8, OID_INET, OID_INT4, OID_NAME, OID_NAME_ARRAY, OID_TEXT, OID_XID8,
 };
 
 use crate::error::FuncError;
 use crate::function::{FunctionKind, Implementation, Volatility};
+use crate::oid_names::OID_TEXT_ARRAY;
 use crate::registry::Registry;
 
 /// Registers session and system information functions.
@@ -77,6 +78,60 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         Volatility::Stable,
         true,
         Implementation::Scalar(inet_server_port),
+    )?;
+    registry.register_builtin(
+        "inet_client_addr",
+        &[],
+        OID_INET,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(inet_client_addr),
+    )?;
+    registry.register_builtin(
+        "pg_listening_channels",
+        &[],
+        OID_TEXT_ARRAY,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(pg_listening_channels),
+    )?;
+    registry.register_builtin(
+        "pg_notification_queue_usage",
+        &[],
+        OID_FLOAT8,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(pg_notification_queue_usage),
+    )?;
+    registry.register_builtin(
+        "get_current_ts_config",
+        &[],
+        OID_TEXT,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(get_current_ts_config),
+    )?;
+    registry.register_builtin(
+        "pg_current_xact_id_if_assigned",
+        &[],
+        OID_XID8,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(pg_current_xact_id_if_assigned),
+    )?;
+    registry.register_builtin(
+        "txid_current",
+        &[],
+        rusty_types::oid::OID_INT8,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(txid_current),
     )?;
     registry.register_builtin(
         "pg_backend_pid",
@@ -181,6 +236,36 @@ fn inet_server_addr(_: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `inet_server_port()`: server port, unavailable without session context.
 fn inet_server_port(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `inet_client_addr()`: client address, unavailable without session context.
+fn inet_client_addr(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `pg_listening_channels()`: set-returning function represented as an array.
+fn pg_listening_channels(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Array(Vec::new()))
+}
+
+/// `pg_notification_queue_usage()`: fraction of the queue in use.
+fn pg_notification_queue_usage(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Float8(0.0))
+}
+
+/// `get_current_ts_config()`: the default text search configuration.
+fn get_current_ts_config(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text("english".to_owned()))
+}
+
+/// `pg_current_xact_id_if_assigned()`: transaction IDs are server-owned.
+fn pg_current_xact_id_if_assigned(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `txid_current()`: transaction IDs are server-owned.
+fn txid_current(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Null)
 }
 
