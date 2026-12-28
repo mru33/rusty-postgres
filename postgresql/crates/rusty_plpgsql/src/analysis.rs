@@ -1100,9 +1100,12 @@ impl<'a> Analyzer<'a> {
                 }
             }
             BinaryOp::Exp => Ty::Known(OID_FLOAT8),
-            BinaryOp::Like | BinaryOp::NotLike | BinaryOp::ILike | BinaryOp::NotILike => {
-                Ty::Known(OID_BOOL)
-            }
+            BinaryOp::Like
+            | BinaryOp::NotLike
+            | BinaryOp::ILike
+            | BinaryOp::NotILike
+            | BinaryOp::SimilarTo
+            | BinaryOp::NotSimilarTo => Ty::Known(OID_BOOL),
             BinaryOp::Other(operator) if operator == "||" => Ty::Known(OID_TEXT),
             BinaryOp::Other(_) => Ty::Unknown,
         }
@@ -1350,6 +1353,8 @@ fn operator_name(op: &BinaryOp) -> &str {
         BinaryOp::NotLike => "!~~",
         BinaryOp::ILike => "~~*",
         BinaryOp::NotILike => "!~~*",
+        BinaryOp::SimilarTo => "SIMILAR TO",
+        BinaryOp::NotSimilarTo => "NOT SIMILAR TO",
         BinaryOp::Other(operator) => operator,
     }
 }

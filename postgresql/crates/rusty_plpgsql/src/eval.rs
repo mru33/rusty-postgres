@@ -572,9 +572,21 @@ fn binary_expr(
             let exponent = as_f64(&right)?;
             Ok(Datum::Float8(base.powf(exponent)))
         }
-        BinaryOp::Like | BinaryOp::NotLike | BinaryOp::ILike | BinaryOp::NotILike => {
+        BinaryOp::Like
+        | BinaryOp::NotLike
+        | BinaryOp::ILike
+        | BinaryOp::NotILike
+        | BinaryOp::SimilarTo
+        | BinaryOp::NotSimilarTo => {
             if left.is_null() || right.is_null() {
                 return Ok(Datum::Null);
+            }
+            if let Some(name) = match op {
+                BinaryOp::SimilarTo => Some("similar_to"),
+                BinaryOp::NotSimilarTo => Some("notsimilar_to"),
+                _ => None,
+            } {
+                return registry.call(name, &[left, right]).map_err(func_error);
             }
             let matched = like_match(
                 &as_text_or_empty(&left),

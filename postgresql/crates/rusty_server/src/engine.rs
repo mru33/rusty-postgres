@@ -9436,6 +9436,9 @@ impl EngineInner {
         let Statement::Insert(insert) = statement else {
             return Ok(());
         };
+        if insert.overriding.is_some() {
+            return Ok(());
+        }
         let Ok(relation) = self.resolve_relation(&insert.table) else {
             return Ok(());
         };
@@ -9726,6 +9729,55 @@ impl EngineInner {
                         }
                     }
                 }
+            }
+        }
+        if insert.overriding == Some(rusty_sql::ast::Overriding::User) {
+            let identity_positions: Vec<(usize, &Attribute)> = attrs
+                .iter()
+                .enumerate()
+                .filter_map(|(attr_index, attr)| {
+                    if !self
+                        .ddl
+                        .identity_columns
+                        .contains_key(&(relation_oid.value(), attr.attnum))
+                    {
+                        return None;
+                    }
+                    let position = if insert.columns.is_empty() {
+                        Some(attr_index)
+                    } else {
+                        insert
+                            .columns
+                            .iter()
+                            .position(|column| column.value == attr.name)
+                    };
+                    position.map(|position| (position, attr))
+                })
+                .collect();
+            match &mut insert.source {
+                InsertSource::Values(rows) => {
+                    for row in rows.iter_mut() {
+                        for (position, attr) in &identity_positions {
+                            if let Some(expr) = row.get_mut(*position) {
+                                let span = expr.span;
+                                *expr = default_expr_for(attr, span);
+                            }
+                        }
+                    }
+                }
+                InsertSource::Select(select) => {
+                    if let SelectBody::Simple(simple) = &mut select.body {
+                        for (position, attr) in &identity_positions {
+                            if let Some(item) = simple.targets.get_mut(*position)
+                                && let SelectItemKind::Expr(expr) = &mut item.kind
+                            {
+                                let span = expr.span;
+                                *expr = default_expr_for(attr, span);
+                            }
+                        }
+                    }
+                }
+                InsertSource::DefaultValues => {}
             }
         }
         Ok(Statement::Insert(insert))

@@ -833,6 +833,24 @@ fn eval_any_all(state: &SessionState, any_all: &AnyAllExpr) -> Result<Value, DbE
         BinaryOp::LtEq => "le",
         BinaryOp::Gt => "gt",
         BinaryOp::GtEq => "ge",
+        BinaryOp::Like => "textlike",
+        BinaryOp::NotLike => "textnlike",
+        BinaryOp::ILike => "texticlike",
+        BinaryOp::NotILike => "texticnlike",
+        BinaryOp::SimilarTo => "similar_to",
+        BinaryOp::NotSimilarTo => "notsimilar_to",
+        BinaryOp::Other(symbol) => match symbol.as_str() {
+            "~" => "textregexeq",
+            "~*" => "texticregexeq",
+            "!~" => "textregexne",
+            "!~*" => "texticregexne",
+            _ => {
+                return Err(DbError::new(
+                    "42804",
+                    format!("operator Other({symbol:?}) is not a comparison"),
+                ));
+            }
+        },
         other => {
             return Err(DbError::new(
                 "42804",
@@ -2016,6 +2034,8 @@ fn operator_symbol(op: &BinaryOp) -> &str {
         BinaryOp::NotLike => "!~~",
         BinaryOp::ILike => "~~*",
         BinaryOp::NotILike => "!~~*",
+        BinaryOp::SimilarTo => "SIMILAR TO",
+        BinaryOp::NotSimilarTo => "NOT SIMILAR TO",
         BinaryOp::Other(value) => value,
     }
 }

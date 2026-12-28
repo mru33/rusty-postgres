@@ -856,6 +856,18 @@ impl Deparser {
                 self.space();
                 self.kw("ILIKE");
             }
+            BinaryOp::SimilarTo => {
+                self.kw("SIMILAR");
+                self.space();
+                self.kw("TO");
+            }
+            BinaryOp::NotSimilarTo => {
+                self.kw("NOT");
+                self.space();
+                self.kw("SIMILAR");
+                self.space();
+                self.kw("TO");
+            }
             BinaryOp::Other(text) => self.push(text),
         }
     }
