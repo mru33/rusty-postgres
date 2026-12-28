@@ -3002,9 +3002,8 @@ fn analyze_expr(
 
 /// Converts a literal to a typed constant.
 ///
-/// The planner's type set has no bit-string type: `B'1010'` is carried as
-/// `text` with its digits preserved, and `X'FF'` as `bytea` with its hex
-/// digits preserved.
+/// `B'1010'` is carried as `bit` with its digits preserved, and `X'FF'` as
+/// `bytea` with its hex digits preserved.
 fn literal_expr(literal: &sql::Literal) -> Expr {
     match literal {
         sql::Literal::String(value) => Expr::Const(Const {
@@ -3013,7 +3012,7 @@ fn literal_expr(literal: &sql::Literal) -> Expr {
         }),
         sql::Literal::BitString(value) => Expr::Const(Const {
             value: ConstValue::String(value.clone()),
-            const_type: OID_TEXT,
+            const_type: OID_BIT,
         }),
         sql::Literal::HexString(value) => Expr::Const(Const {
             value: ConstValue::String(value.clone()),
@@ -3134,6 +3133,17 @@ fn analyze_binary(
                 }
                 (sql::BinaryOp::Sub, OID_DATE, OID_INT4) => (left_expr, right_expr, OID_DATE),
                 (sql::BinaryOp::Sub, OID_DATE, OID_DATE) => (left_expr, right_expr, OID_INT4),
+                (sql::BinaryOp::Exp, _, _) => {
+                    let (left_expr, right_expr, common) =
+                        coerce_pair(left_expr, right_expr, position(span))?;
+                    if crate::types::is_numeric(common) && common != OID_NUMERIC {
+                        let left_expr = coerce_to(left_expr, OID_FLOAT8, position(span))?;
+                        let right_expr = coerce_to(right_expr, OID_FLOAT8, position(span))?;
+                        (left_expr, right_expr, OID_FLOAT8)
+                    } else {
+                        (left_expr, right_expr, common)
+                    }
+                }
                 _ => coerce_pair(left_expr, right_expr, position(span))?,
             };
             let datetime = matches!(

@@ -2385,6 +2385,9 @@ pub(crate) fn binary_function_name(
 
 /// Returns the registry function implementing an arithmetic operator.
 fn arithmetic_name(op: OpKind, result_type: u32, left_type: u32, right_type: u32) -> String {
+    if op == OpKind::Exp {
+        return "power".into();
+    }
     // Date/time operators have dedicated functions.
     match (op, left_type, right_type) {
         (OpKind::Add, OID_DATE, OID_INT4) => return "date_pli".into(),

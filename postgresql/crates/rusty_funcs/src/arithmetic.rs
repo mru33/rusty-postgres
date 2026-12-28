@@ -296,6 +296,26 @@ fn register_bitwise(registry: &mut Registry) -> Result<(), FuncError> {
     ] {
         scalar(registry, name, &[OID_INT8, OID_ANY], OID_INT8, true, function)?;
     }
+
+    // Operator aliases for the integer bitwise operations.
+    scalar(registry, "&", &[OID_INT2, OID_INT2], OID_INT2, true, int2and)?;
+    scalar(registry, "|", &[OID_INT2, OID_INT2], OID_INT2, true, int2or)?;
+    scalar(registry, "#", &[OID_INT2, OID_INT2], OID_INT2, true, int2xor)?;
+    scalar(registry, "~", &[OID_INT2], OID_INT2, true, int2not)?;
+    scalar(registry, "&", &[OID_INT4, OID_INT4], OID_INT4, true, int4and)?;
+    scalar(registry, "|", &[OID_INT4, OID_INT4], OID_INT4, true, int4or)?;
+    scalar(registry, "#", &[OID_INT4, OID_INT4], OID_INT4, true, int4xor)?;
+    scalar(registry, "~", &[OID_INT4], OID_INT4, true, int4not)?;
+    scalar(registry, "&", &[OID_INT8, OID_INT8], OID_INT8, true, int8and)?;
+    scalar(registry, "|", &[OID_INT8, OID_INT8], OID_INT8, true, int8or)?;
+    scalar(registry, "#", &[OID_INT8, OID_INT8], OID_INT8, true, int8xor)?;
+    scalar(registry, "~", &[OID_INT8], OID_INT8, true, int8not)?;
+    scalar(registry, "<<", &[OID_INT2, OID_INT4], OID_INT2, true, int2shl)?;
+    scalar(registry, ">>", &[OID_INT2, OID_INT4], OID_INT2, true, int2shr)?;
+    scalar(registry, "<<", &[OID_INT4, OID_INT4], OID_INT4, true, int4shl)?;
+    scalar(registry, ">>", &[OID_INT4, OID_INT4], OID_INT4, true, int4shr)?;
+    scalar(registry, "<<", &[OID_INT8, OID_INT4], OID_INT8, true, int8shl)?;
+    scalar(registry, ">>", &[OID_INT8, OID_INT4], OID_INT8, true, int8shr)?;
     Ok(())
 }
 
