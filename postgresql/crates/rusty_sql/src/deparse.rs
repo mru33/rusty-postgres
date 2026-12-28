@@ -1857,6 +1857,7 @@ impl Deparser {
             Statement::CreateRole(create) => self.create_role_stmt(create),
             Statement::Grant(grant) => self.grant_stmt(grant),
             Statement::CreateDomain(create) => self.create_domain_stmt(create),
+            Statement::AlterDomain(alter) => self.alter_domain_stmt(alter),
             Statement::CreateType(create) => self.create_type_stmt(create),
             Statement::CreateFunction(create) => self.create_function_stmt(create),
             Statement::CreateTrigger(create) => self.create_trigger_stmt(create),
@@ -2854,6 +2855,113 @@ impl Deparser {
         for constraint in &create.constraints {
             self.space();
             self.column_constraint(constraint);
+        }
+    }
+
+    fn alter_domain_stmt(&mut self, alter: &AlterDomainStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("DOMAIN");
+        self.space();
+        self.object_name(&alter.name);
+        self.space();
+        match &alter.action {
+            AlterDomainAction::SetDefault(expr) => {
+                self.kw("SET");
+                self.space();
+                self.kw("DEFAULT");
+                self.space();
+                self.expr(expr);
+            }
+            AlterDomainAction::DropDefault => {
+                self.kw("DROP");
+                self.space();
+                self.kw("DEFAULT");
+            }
+            AlterDomainAction::SetNotNull => {
+                self.kw("SET");
+                self.space();
+                self.kw("NOT NULL");
+            }
+            AlterDomainAction::DropNotNull => {
+                self.kw("DROP");
+                self.space();
+                self.kw("NOT NULL");
+            }
+            AlterDomainAction::AddConstraint {
+                name,
+                expression,
+                not_valid,
+            } => {
+                self.kw("ADD");
+                self.space();
+                if let Some(name) = name {
+                    self.kw("CONSTRAINT");
+                    self.space();
+                    self.ident(name);
+                    self.space();
+                }
+                self.kw("CHECK");
+                self.space();
+                self.push_char('(');
+                self.expr(expression);
+                self.push_char(')');
+                if *not_valid {
+                    self.space();
+                    self.kw("NOT VALID");
+                }
+            }
+            AlterDomainAction::DropConstraint {
+                if_exists,
+                name,
+                cascade,
+            } => {
+                self.kw("DROP");
+                self.space();
+                self.kw("CONSTRAINT");
+                self.space();
+                if *if_exists {
+                    self.kw("IF EXISTS");
+                    self.space();
+                }
+                self.ident(name);
+                if *cascade {
+                    self.space();
+                    self.kw("CASCADE");
+                }
+            }
+            AlterDomainAction::RenameConstraint { old, new } => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("CONSTRAINT");
+                self.space();
+                self.ident(old);
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(new);
+            }
+            AlterDomainAction::ValidateConstraint(name) => {
+                self.kw("VALIDATE");
+                self.space();
+                self.kw("CONSTRAINT");
+                self.space();
+                self.ident(name);
+            }
+            AlterDomainAction::OwnerTo(name) => {
+                self.kw("OWNER");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterDomainAction::SetSchema(name) => {
+                self.kw("SET");
+                self.space();
+                self.kw("SCHEMA");
+                self.space();
+                self.ident(name);
+            }
         }
     }
 

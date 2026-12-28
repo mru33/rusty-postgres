@@ -800,6 +800,7 @@ impl<'a> Parser<'a> {
             Some(Keyword::Alter) => match self.word_at(1).as_deref() {
                 Some("sequence") => Ok(Statement::AlterSequence(self.parse_alter_sequence(start)?)),
                 Some("type") => Ok(Statement::AlterType(self.parse_alter_type(start)?)),
+                Some("domain") => Ok(Statement::AlterDomain(self.parse_alter_domain(start)?)),
                 Some("role") => Ok(Statement::AlterRole(self.parse_alter_role(start)?)),
                 Some("group") => Ok(Statement::Utility(self.parse_utility("ALTER GROUP")?)),
                 Some("default") => Ok(Statement::Utility(
@@ -3027,6 +3028,29 @@ impl<'a> Parser<'a> {
                 let mut args = vec![arg(base), arg(replacement), arg(self.parse_expr()?)];
                 if self.eat_keyword(Keyword::For) {
                     args.push(arg(self.parse_expr()?));
+                }
+                self.expect_punct(Punct::RightParen)?;
+                Ok(Some(args))
+            }
+            "xmlexists" => {
+                let path = self.parse_expr()?;
+                let mut args = vec![arg(path)];
+                if self.eat_word("passing") {
+                    if self.eat_keyword(Keyword::By) {
+                        if !self.eat_word("ref") && !self.eat_word("value") {
+                            return Err(self.syntax_error());
+                        }
+                    }
+                    args.push(arg(self.parse_expr()?));
+                    if self.eat_keyword(Keyword::By) {
+                        if !self.eat_word("ref") && !self.eat_word("value") {
+                            return Err(self.syntax_error());
+                        }
+                    }
+                } else {
+                    while self.eat_punct(Punct::Comma) {
+                        args.push(arg(self.parse_expr()?));
+                    }
                 }
                 self.expect_punct(Punct::RightParen)?;
                 Ok(Some(args))
@@ -8086,6 +8110,87 @@ impl<'a> Parser<'a> {
         Ok(AlterTextSearchStmt {
             kind,
             if_exists,
+            name,
+            action,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_alter_domain(&mut self, start: usize) -> Result<AlterDomainStmt, ParseError> {
+        self.expect_keyword(Keyword::Alter)?;
+        self.expect_word("domain")?;
+        let name = self.parse_object_name()?;
+        let action = if self.eat_keyword(Keyword::Set) {
+            if self.eat_keyword(Keyword::Default) {
+                AlterDomainAction::SetDefault(self.parse_expr()?)
+            } else if self.eat_keyword(Keyword::Not) {
+                self.expect_keyword(Keyword::Null)?;
+                AlterDomainAction::SetNotNull
+            } else if self.eat_keyword(Keyword::Schema) {
+                AlterDomainAction::SetSchema(self.parse_ident()?)
+            } else {
+                return Err(self.syntax_error());
+            }
+        } else if self.eat_keyword(Keyword::Drop) {
+            if self.eat_keyword(Keyword::Default) {
+                AlterDomainAction::DropDefault
+            } else if self.eat_keyword(Keyword::Not) {
+                self.expect_keyword(Keyword::Null)?;
+                AlterDomainAction::DropNotNull
+            } else if self.eat_keyword(Keyword::Constraint) {
+                let if_exists = self.parse_if_exists()?;
+                let name = self.parse_ident()?;
+                let cascade = if self.eat_keyword(Keyword::Cascade) {
+                    true
+                } else {
+                    let _ = self.eat_keyword(Keyword::Restrict);
+                    false
+                };
+                AlterDomainAction::DropConstraint {
+                    if_exists,
+                    name,
+                    cascade,
+                }
+            } else {
+                return Err(self.syntax_error());
+            }
+        } else if self.eat_keyword(Keyword::Add) {
+            let name = if self.eat_keyword(Keyword::Constraint) {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            self.expect_word("check")?;
+            self.expect_punct(Punct::LeftParen)?;
+            let expression = self.parse_expr()?;
+            self.expect_punct(Punct::RightParen)?;
+            let not_valid = if self.eat_keyword(Keyword::Not) {
+                self.expect_word("valid")?;
+                true
+            } else {
+                false
+            };
+            AlterDomainAction::AddConstraint {
+                name,
+                expression,
+                not_valid,
+            }
+        } else if self.eat_keyword(Keyword::Rename) {
+            self.expect_keyword(Keyword::Constraint)?;
+            let old = self.parse_ident()?;
+            self.expect_keyword(Keyword::To)?;
+            let new = self.parse_ident()?;
+            AlterDomainAction::RenameConstraint { old, new }
+        } else if self.eat_word("validate") {
+            self.expect_keyword(Keyword::Constraint)?;
+            AlterDomainAction::ValidateConstraint(self.parse_ident()?)
+        } else if self.eat_keyword(Keyword::Owner) {
+            self.expect_keyword(Keyword::To)?;
+            AlterDomainAction::OwnerTo(self.parse_ident()?)
+        } else {
+            return Err(self.syntax_error());
+        };
+        Ok(AlterDomainStmt {
             name,
             action,
             span: self.span_from(start),
