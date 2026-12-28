@@ -101,6 +101,7 @@ pub fn run<Stream: Read + Write + Send + 'static>(
     let mut database = None;
     let mut application_name = None;
     let mut client_encoding = None;
+    let mut startup_options = None;
     let mut replication_mode = false;
 
     for (name, value) in parameters {
@@ -114,14 +115,7 @@ pub fn run<Stream: Read + Write + Send + 'static>(
                 // handled in the session query loop.
                 replication_mode = true;
             }
-            "options" => {
-                if let Err(error) = apply_startup_options(&mut gucs, &value) {
-                    let error = error.to_db_error().fatal();
-                    let _ = transport.write_all(&error_response(&error.to_fields()));
-                    let _ = transport.flush();
-                    return Ok(());
-                }
-            }
+            "options" => startup_options = Some(value),
             _ => {}
         }
     }
@@ -139,6 +133,36 @@ pub fn run<Stream: Read + Write + Send + 'static>(
     let database = database
         .filter(|database| !database.is_empty())
         .unwrap_or_else(|| user.clone());
+
+    // Apply per-database then per-role defaults to the new session; role
+    // settings override database settings. Existing sessions are unaffected.
+    if let Some(engine) = shared.engine() {
+        let settings = match engine.session_settings(&database, &user) {
+            Ok(settings) => settings,
+            Err(error) => {
+                let error = error.fatal();
+                let _ = transport.write_all(&error_response(&error.to_fields()));
+                let _ = transport.flush();
+                return Ok(());
+            }
+        };
+        for (name, value) in settings {
+            if let Err(error) = gucs.set(&name, &value, GucSource::Startup) {
+                let error = error.to_db_error().fatal();
+                let _ = transport.write_all(&error_response(&error.to_fields()));
+                let _ = transport.flush();
+                return Ok(());
+            }
+        }
+    }
+    if let Some(options) = startup_options
+        && let Err(error) = apply_startup_options(&mut gucs, &options)
+    {
+        let error = error.to_db_error().fatal();
+        let _ = transport.write_all(&error_response(&error.to_fields()));
+        let _ = transport.flush();
+        return Ok(());
+    }
 
     let channel_binding = if tls {
         shared.tls_channel_binding()

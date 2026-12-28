@@ -22,7 +22,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 4;
+const DDL_VERSION: u32 = 5;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -235,6 +235,8 @@ pub(crate) struct DatabaseMeta {
     pub ctype: String,
     /// Connection limit.
     pub connection_limit: i32,
+    /// Per-database parameter defaults set with `ALTER DATABASE ... SET`.
+    pub settings: BTreeMap<String, String>,
 }
 
 /// Metadata of a role created through DDL.
@@ -244,6 +246,8 @@ pub(crate) struct RoleMeta {
     pub entry: RoleEntry,
     /// Optional password validity.
     pub valid_until: Option<String>,
+    /// Per-role parameter defaults set with `ALTER ROLE ... SET`.
+    pub settings: BTreeMap<String, String>,
 }
 
 /// Metadata of a tablespace created through DDL.
@@ -471,6 +475,14 @@ fn put_str_vec(buffer: &mut Vec<u8>, values: &[String]) {
     }
 }
 
+fn put_str_map(buffer: &mut Vec<u8>, values: &BTreeMap<String, String>) {
+    put_u32(buffer, values.len() as u32);
+    for (key, value) in values {
+        put_str(buffer, key);
+        put_str(buffer, value);
+    }
+}
+
 fn put_u32_vec(buffer: &mut Vec<u8>, values: &[u32]) {
     put_u32(buffer, values.len() as u32);
     for value in values {
@@ -566,6 +578,17 @@ impl<'a> Reader<'a> {
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
             values.push(self.string()?);
+        }
+        Ok(values)
+    }
+
+    fn str_map(&mut self) -> Result<BTreeMap<String, String>, DbError> {
+        let count = self.u32()? as usize;
+        let mut values = BTreeMap::new();
+        for _ in 0..count {
+            let key = self.string()?;
+            let value = self.string()?;
+            values.insert(key, value);
         }
         Ok(values)
     }
@@ -812,18 +835,32 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
             }
             b'D' => {
                 let oid = reader.u32()?;
+                let name = reader.string()?;
+                let owner = reader.u32()?;
+                let encoding = reader.u32()?;
+                let allow_connections = reader.bool()?;
+                let is_template = reader.bool()?;
+                let collate = reader.string()?;
+                let ctype = reader.string()?;
+                let connection_limit = reader.i32()?;
+                let settings = if version >= 5 {
+                    reader.str_map()?
+                } else {
+                    BTreeMap::new()
+                };
                 state.databases.insert(
                     oid,
                     DatabaseMeta {
                         oid,
-                        name: reader.string()?,
-                        owner: reader.u32()?,
-                        encoding: reader.u32()?,
-                        allow_connections: reader.bool()?,
-                        is_template: reader.bool()?,
-                        collate: reader.string()?,
-                        ctype: reader.string()?,
-                        connection_limit: reader.i32()?,
+                        name,
+                        owner,
+                        encoding,
+                        allow_connections,
+                        is_template,
+                        collate,
+                        ctype,
+                        connection_limit,
+                        settings,
                     },
                 );
             }
@@ -840,6 +877,11 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 let connection_limit = reader.i32()?;
                 let password = reader.opt_string()?;
                 let valid_until = reader.opt_string()?;
+                let settings = if version >= 5 {
+                    reader.str_map()?
+                } else {
+                    BTreeMap::new()
+                };
                 let entry = RoleEntry {
                     oid: rusty_catalog::Oid::new(oid),
                     name,
@@ -853,7 +895,14 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                     connection_limit,
                     password,
                 };
-                state.roles.insert(oid, RoleMeta { entry, valid_until });
+                state.roles.insert(
+                    oid,
+                    RoleMeta {
+                        entry,
+                        valid_until,
+                        settings,
+                    },
+                );
             }
             b'm' => {
                 let oid = reader.u32()?;
@@ -1226,6 +1275,7 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_str(&mut body, &entry.collate);
         put_str(&mut body, &entry.ctype);
         put_i32(&mut body, entry.connection_limit);
+        put_str_map(&mut body, &entry.settings);
     }
     for entry in state.roles.values() {
         put_u8(&mut body, b'R');
@@ -1241,6 +1291,7 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_i32(&mut body, entry.entry.connection_limit);
         put_opt_str(&mut body, entry.entry.password.as_deref());
         put_opt_str(&mut body, entry.valid_until.as_deref());
+        put_str_map(&mut body, &entry.settings);
     }
     for entry in state.auth_members.values() {
         put_u8(&mut body, b'm');

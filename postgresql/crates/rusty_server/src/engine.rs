@@ -85,8 +85,8 @@ use rusty_sql::ast::{
     ExprKind, FromItem, FromRelation, FunctionParamMode, GrantObjects, GrantStmt, GrantTarget, Ident, IndexColumn,
     InsertSource, Literal, ObjectName, PolicyCommand, RoleSpec,
     PublicationTarget, RawOption, RoleOption, SelectBody, SelectItem, SelectItemKind, SelectStmt,
-    SequenceOptionKind, SimpleSelect, Statement, TruncateStmt, LockStmt, TypeName, VacuumStmt,
-    WithClause,
+    SequenceOptionKind, SetValue, SimpleSelect, Statement, TruncateStmt, LockStmt, TypeName,
+    VacuumStmt, WithClause,
 };
 use rusty_storage::BufferPool;
 use rusty_txn::{
@@ -112,7 +112,7 @@ use crate::ddl::{
 };
 use crate::dispatch::{QueryResult, field_description};
 use crate::error::{DbError, sqlstate};
-use crate::guc::GucMap;
+use crate::guc::{GucMap, GucSource};
 use crate::state::SessionState;
 use crate::stats::{self, StatsHandle};
 
@@ -563,6 +563,11 @@ enum Request {
         session_id: i32,
         reply: SyncSender<Result<(), DbError>>,
     },
+    SessionSettings {
+        database: String,
+        user: String,
+        reply: SyncSender<Result<Vec<(String, String)>, DbError>>,
+    },
 }
 
 /// Action taken for a temporary table at the end of its transaction.
@@ -996,6 +1001,25 @@ impl Engine {
         result
     }
 
+    /// Returns the database then role parameter defaults for a new session.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] when the engine is no longer running.
+    pub(crate) fn session_settings(
+        &self,
+        database: &str,
+        user: &str,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        let (reply_tx, reply_rx) = sync_channel(0);
+        self.send(Request::SessionSettings {
+            database: database.to_owned(),
+            user: user.to_owned(),
+            reply: reply_tx,
+        })?;
+        reply_rx.recv().map_err(|_| engine_gone())?
+    }
+
     /// Drops the temporary relations of a finished session.
     ///
     /// # Errors
@@ -1360,6 +1384,17 @@ fn engine_loop(requests: Receiver<Request>) {
             Request::DropTemporary { session_id, reply } => {
                 let result = match inner.as_mut() {
                     Some(inner) => inner.drop_temporary(session_id),
+                    None => Err(engine_gone()),
+                };
+                let _ = reply.send(result);
+            }
+            Request::SessionSettings {
+                database,
+                user,
+                reply,
+            } => {
+                let result = match inner.as_ref() {
+                    Some(inner) => Ok(inner.session_settings(&database, &user)),
                     None => Err(engine_gone()),
                 };
                 let _ = reply.send(result);
@@ -6615,6 +6650,34 @@ impl EngineInner {
             command_id,
         )?;
         Ok(())
+    }
+
+    /// Collects the database then role parameter defaults for a new session.
+    ///
+    /// The role settings come last so that they override the database
+    /// settings when applied in order.
+    fn session_settings(&self, database: &str, user: &str) -> Vec<(String, String)> {
+        let mut settings = Vec::new();
+        if let Some(meta) = self
+            .ddl
+            .databases
+            .values()
+            .find(|meta| meta.name == database)
+        {
+            settings.extend(
+                meta.settings
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone())),
+            );
+        }
+        if let Some(meta) = self.ddl.roles.values().find(|meta| meta.entry.name == user) {
+            settings.extend(
+                meta.settings
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone())),
+            );
+        }
+        settings
     }
 
     /// Persists engine DDL metadata to `global/ddl.catalog`.
@@ -15065,6 +15128,7 @@ impl EngineInner {
             collate,
             ctype,
             connection_limit,
+            settings: BTreeMap::new(),
         };
         self.insert_database_row(&meta, xid, command_id)?;
         let _ = template_oid;
@@ -15106,6 +15170,7 @@ impl EngineInner {
                 collate: "C".to_owned(),
                 ctype: "C".to_owned(),
                 connection_limit: -1,
+                settings: BTreeMap::new(),
             });
         match &alter.action {
             AlterDatabaseAction::RenameTo(new) => {
@@ -15153,9 +15218,14 @@ impl EngineInner {
                     }
                 }
             }
-            AlterDatabaseAction::Set { .. }
-            | AlterDatabaseAction::Reset(_)
-            | AlterDatabaseAction::RefreshCollation => {}
+            AlterDatabaseAction::Set { name, value } => {
+                apply_setting_action(&mut meta.settings, name, value)?;
+            }
+            AlterDatabaseAction::Reset(name) => {
+                let parameter = setting_parameter_name(name)?;
+                meta.settings.remove(&parameter);
+            }
+            AlterDatabaseAction::RefreshCollation => {}
         }
         let mut updated = database.clone();
         updated.name = meta.name.clone();
@@ -15230,6 +15300,7 @@ impl EngineInner {
         let meta = RoleMeta {
             entry: entry.clone(),
             valid_until,
+            settings: BTreeMap::new(),
         };
         self.insert_role_row(&meta, xid, command_id)?;
         self.ddl.roles.insert(oid.value(), meta);
@@ -15623,6 +15694,7 @@ impl EngineInner {
             .unwrap_or(RoleMeta {
                 entry: role.clone(),
                 valid_until: None,
+                settings: BTreeMap::new(),
             });
         match &alter.action {
             AlterRoleAction::Options(options) => {
@@ -15637,7 +15709,13 @@ impl EngineInner {
                 }
                 meta.entry.name = new.value.clone();
             }
-            AlterRoleAction::Set { .. } | AlterRoleAction::Reset(_) => {}
+            AlterRoleAction::Set { name, value } => {
+                apply_setting_action(&mut meta.settings, name, value)?;
+            }
+            AlterRoleAction::Reset(name) => {
+                let parameter = setting_parameter_name(name)?;
+                meta.settings.remove(&parameter);
+            }
         }
         self.catalog
             .replace_role(meta.entry.clone())
@@ -22592,6 +22670,84 @@ fn drop_kind_name(kind: RelKind) -> &'static str {
         RelKind::CompositeType => "TYPE",
         RelKind::ForeignTable => "FOREIGN TABLE",
     }
+}
+
+/// Resolves the parameter name of `ALTER DATABASE/ROLE ... SET/RESET` to its
+/// canonical form.
+fn setting_parameter_name(name: &ObjectName) -> Result<String, DbError> {
+    let raw = name
+        .parts
+        .iter()
+        .map(|part| part.value.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(canonical) = GucMap::canonical_name(&raw) {
+        return Ok(canonical.to_owned());
+    }
+    if let Some(custom) = GucMap::custom_name(&raw) {
+        return Ok(custom);
+    }
+    Err(DbError::unrecognized_parameter(&raw))
+}
+
+/// Applies an `ALTER DATABASE/ROLE ... SET/RESET` action to a settings map.
+///
+/// The value is validated against the GUC definitions now, so invalid
+/// parameters and values fail at `ALTER` time like PostgreSQL, and the
+/// canonical value is stored.
+fn apply_setting_action(
+    settings: &mut BTreeMap<String, String>,
+    name: &ObjectName,
+    value: &SetValue,
+) -> Result<(), DbError> {
+    let parameter = setting_parameter_name(name)?;
+    let value = match value {
+        SetValue::Default | SetValue::Reset => {
+            settings.remove(&parameter);
+            return Ok(());
+        }
+        SetValue::FromCurrent => {
+            return Err(DbError::feature_not_supported("SET ... FROM CURRENT"));
+        }
+        SetValue::Values(expressions) => {
+            if expressions.is_empty() {
+                return Err(DbError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    "SET requires a value",
+                ));
+            }
+            let mut parts = Vec::with_capacity(expressions.len());
+            for expression in expressions {
+                let text = match &expression.kind {
+                    ExprKind::Literal(Literal::String(value)) => value.clone(),
+                    ExprKind::Literal(Literal::Number(value)) => value.clone(),
+                    ExprKind::Literal(Literal::Boolean(value)) => {
+                        if *value { "on" } else { "off" }.to_owned()
+                    }
+                    ExprKind::Literal(Literal::Null) => {
+                        return Err(DbError::invalid_parameter_value(&parameter, "NULL"));
+                    }
+                    ExprKind::ColumnRef(reference) if reference.parts.len() == 1 => {
+                        reference.parts[0].value.clone()
+                    }
+                    _ => {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER DATABASE/ROLE SET with non-constant expressions",
+                        ));
+                    }
+                };
+                parts.push(text);
+            }
+            parts.join(", ")
+        }
+    };
+    let mut probe = GucMap::with_defaults();
+    probe
+        .set(&parameter, &value, GucSource::Startup)
+        .map_err(|error| error.to_db_error())?;
+    let canonical = probe.get(&parameter).unwrap_or(&value).to_owned();
+    settings.insert(parameter, canonical);
+    Ok(())
 }
 
 /// Renders an option expression as text.
