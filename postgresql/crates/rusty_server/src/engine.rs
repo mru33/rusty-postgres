@@ -66,7 +66,9 @@ use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId, Tran
 use rusty_planner::plan::{Plan, PlanColumn, Project};
 use rusty_planner::query::TargetEntry;
 use rusty_planner::{IndexRegistry, Planner, PlannerError, analyze, explain};
-use rusty_plpgsql::{PlpgsqlFunction, Spi, SpiError, SpiPlan, SpiResult};
+use rusty_plpgsql::{
+    FunctionResolver, FunctionSignature, PlpgsqlFunction, Spi, SpiError, SpiPlan, SpiResult,
+};
 use rusty_sql::ast::{
     AlterDatabaseAction, AlterDatabaseStmt, AlterPolicyStmt, AlterPublicationAction,
     AlterPublicationStmt, AlterRoleAction, AlterRoleStmt, AlterSchemaAction, AlterSchemaStmt,
@@ -1219,6 +1221,13 @@ fn describe_statement(
         &inner.ddl.functions,
         &inner.catalog,
         &mut expanded,
+        Some(crate::user_functions::ExpandOptions {
+            params: Vec::new(),
+            user: "postgres".to_owned(),
+            database: "postgres".to_owned(),
+            backend_pid: 0,
+            plpgsql: crate::user_functions::PlpgsqlAction::Describe,
+        }),
     )?;
     let statement = &expanded;
     match statement {
@@ -2950,6 +2959,7 @@ impl EngineInner {
             &self.ddl.functions,
             &self.catalog,
             &mut statement,
+            None,
         ) {
             if !context.explicit {
                 context.clear();
@@ -3317,11 +3327,32 @@ impl EngineInner {
         command_counter: &mut u32,
     ) -> Result<QueryResult, DbError> {
         let mut expanded = statement.clone();
-        crate::user_functions::expand_statement(
-            &self.ddl.functions,
-            &self.catalog,
-            &mut expanded,
-        )?;
+        if !self.ddl.functions.is_empty() {
+            let functions = self.ddl.functions.clone();
+            let catalog = self.catalog.clone();
+            let mut runner = EnginePlpgsqlRunner {
+                inner: self,
+                xid,
+                command_counter,
+                batch_size: batch_size.max(1),
+                access_method: access_method.to_owned(),
+                session_id,
+                user: user.to_owned(),
+                database: database.to_owned(),
+            };
+            crate::user_functions::expand_statement(
+                &functions,
+                &catalog,
+                &mut expanded,
+                Some(crate::user_functions::ExpandOptions {
+                    params: params.to_vec(),
+                    user: user.to_owned(),
+                    database: database.to_owned(),
+                    backend_pid: session_id,
+                    plpgsql: crate::user_functions::PlpgsqlAction::Call(&mut runner),
+                }),
+            )?;
+        }
         let statement = &expanded;
         match statement {
             Statement::CreateTable(create) => {
@@ -12332,6 +12363,69 @@ impl EngineInner {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Runs a user-defined PL/pgSQL scalar function and returns its value.
+    ///
+    /// The call is executed in the current transaction through
+    /// [`EngineSpi`], so SQL statements inside the body see the same storage
+    /// and snapshot progression as a `DO` block.
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_plpgsql_function(
+        &mut self,
+        meta: &FunctionMeta,
+        args: &[Datum],
+        xid: TransactionId,
+        command_counter: &mut u32,
+        batch_size: usize,
+        access_method: &str,
+        session_id: i32,
+        user: &str,
+        database: &str,
+    ) -> Result<Datum, DbError> {
+        let body = meta.body.as_deref().unwrap_or(&meta.entry.source);
+        let params: Vec<rusty_plpgsql::ParamDef> = meta
+            .entry
+            .arg_types
+            .iter()
+            .enumerate()
+            .map(|(index, arg_oid)| {
+                let name = meta
+                    .arg_names
+                    .get(index)
+                    .filter(|name| !name.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("arg{}", index + 1));
+                rusty_plpgsql::ParamDef::new(name, arg_oid.value())
+            })
+            .collect();
+        let return_oid = meta.entry.return_type.value();
+        let mut function = PlpgsqlFunction::compile_with_params(body, &params, return_oid)
+            .map_err(plpgsql_to_db)?
+            .with_max_depth(MAX_PLPGSQL_CALL_DEPTH)
+            .with_name(meta.entry.name.clone())
+            .with_routine_oid(meta.entry.oid.value());
+        let mut resolver = EngineFunctionResolver {
+            functions: self.ddl.functions.clone(),
+        };
+        let mut spi = EngineSpi {
+            inner: self,
+            xid,
+            command_counter,
+            batch_size: batch_size.max(1),
+            access_method: access_method.to_owned(),
+            session_id,
+            user: user.to_owned(),
+            database: database.to_owned(),
+        };
+        let result = function
+            .call_with_resolver(args, &mut spi, &mut resolver)
+            .map_err(plpgsql_to_db)?;
+        if return_oid == oid::OID_VOID {
+            Ok(Datum::Null)
+        } else {
+            Ok(result.value)
+        }
+    }
+
     fn call_procedure(
         &mut self,
         call: &rusty_sql::ast::CallStmt,
@@ -12378,6 +12472,7 @@ impl EngineInner {
                     &self.ddl.functions,
                     &self.catalog,
                     &mut statement,
+                    None,
                 )?;
                 *command_counter = command_counter.saturating_add(1);
                 let inner_command_id = CommandId::from_u32(*command_counter);
@@ -17210,6 +17305,108 @@ fn returning_fields(
         .iter()
         .map(|entry| field_description(entry.name.clone(), entry.type_oid()))
         .collect()
+}
+
+/// Recursion limit for nested PL/pgSQL function calls.
+///
+/// Each nested call re-enters statement expansion and execution, so the limit
+/// is kept low enough to report `54001` well before the native stack runs out
+/// in unoptimized builds.
+const MAX_PLPGSQL_CALL_DEPTH: usize = 8;
+
+/// Runs calls to user-defined PL/pgSQL functions from statement expansion.
+struct EnginePlpgsqlRunner<'a> {
+    inner: &'a mut EngineInner,
+    xid: TransactionId,
+    command_counter: &'a mut u32,
+    batch_size: usize,
+    access_method: String,
+    session_id: i32,
+    user: String,
+    database: String,
+}
+
+impl crate::user_functions::PlpgsqlRunner for EnginePlpgsqlRunner<'_> {
+    fn call_function(&mut self, meta: &FunctionMeta, args: &[Datum]) -> Result<Datum, DbError> {
+        self.inner.invoke_plpgsql_function(
+            meta,
+            args,
+            self.xid,
+            self.command_counter,
+            self.batch_size,
+            &self.access_method,
+            self.session_id,
+            &self.user,
+            &self.database,
+        )
+    }
+}
+
+/// Resolves PL/pgSQL calls made from expressions inside a function body by
+/// routing them back through the SPI as a scalar `SELECT`.
+struct EngineFunctionResolver {
+    functions: BTreeMap<u32, FunctionMeta>,
+}
+
+impl FunctionResolver for EngineFunctionResolver {
+    fn resolve(&self, name: &str, arg_types: &[u32]) -> Option<FunctionSignature> {
+        let function_name = name.rsplit('.').next().unwrap_or(name);
+        let mut found: Option<&FunctionMeta> = None;
+        for meta in self.functions.values() {
+            if meta.is_procedure
+                || meta.entry.name != function_name
+                || meta.entry.arg_types.len() != arg_types.len()
+            {
+                continue;
+            }
+            let replace = match found {
+                Some(existing) => meta.entry.oid.value() < existing.entry.oid.value(),
+                None => true,
+            };
+            if replace {
+                found = Some(meta);
+            }
+        }
+        let meta = found?;
+        let input_types: Vec<u32> = meta
+            .entry
+            .arg_types
+            .iter()
+            .map(|type_oid| type_oid.value())
+            .collect();
+        Some(
+            FunctionSignature::new(
+                meta.entry.name.clone(),
+                input_types,
+                meta.entry.return_type.value(),
+            )
+            .with_arg_names(meta.arg_names.clone()),
+        )
+    }
+
+    fn call(
+        &mut self,
+        signature: FunctionSignature,
+        args: &[Datum],
+        spi: &mut dyn Spi,
+    ) -> Result<rusty_plpgsql::CallResult, rusty_plpgsql::PlpgsqlError> {
+        let placeholders: Vec<String> = (1..=args.len())
+            .map(|index| format!("${index}"))
+            .collect();
+        let sql = format!("SELECT {}({})", signature.name, placeholders.join(", "));
+        let result = spi.execute_dynamic(&sql, args)?;
+        let value = result
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .cloned()
+            .unwrap_or(Datum::Null);
+        Ok(rusty_plpgsql::CallResult {
+            value,
+            rows: Vec::new(),
+            notices: Vec::new(),
+        })
+    }
 }
 
 /// A [`Spi`] adapter that runs PL/pgSQL statements on the server engine

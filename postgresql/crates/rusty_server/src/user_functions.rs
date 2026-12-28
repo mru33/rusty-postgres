@@ -17,21 +17,60 @@ use rusty_sql::ast::{
     WindowSpec,
 };
 use rusty_sql::Span;
+use rusty_types::Datum;
 use rusty_types::oid;
 
 use crate::ddl::FunctionMeta;
 use crate::error::{DbError, sqlstate};
+use crate::guc::GucMap;
+use crate::state::SessionState;
 
-/// Maximum nesting depth of expanded SQL function calls.
-const MAX_FUNCTION_DEPTH: usize = 32;
+/// Maximum nesting depth of expanded function calls.
+pub(crate) const MAX_FUNCTION_DEPTH: usize = 32;
+
+/// Executes a PL/pgSQL function on behalf of the statement expander.
+pub(crate) trait PlpgsqlRunner {
+    /// Runs `meta` with the already evaluated `args` and returns its value.
+    fn call_function(&mut self, meta: &FunctionMeta, args: &[Datum]) -> Result<Datum, DbError>;
+}
+
+/// What the expander does when it encounters a PL/pgSQL function call.
+pub(crate) enum PlpgsqlAction<'a> {
+    /// Replace the call with a typed NULL, used while describing a statement.
+    Describe,
+    /// Evaluate the call now.
+    Call(&'a mut dyn PlpgsqlRunner),
+}
+
+/// Runtime information needed to expand function calls.
+pub(crate) struct ExpandOptions<'a> {
+    /// Bound parameters of the statement, used to evaluate constant arguments.
+    pub params: Vec<Datum>,
+    /// Authenticated user name, for argument evaluation.
+    pub user: String,
+    /// Current database name, for argument evaluation.
+    pub database: String,
+    /// Backend process id, for argument evaluation.
+    pub backend_pid: i32,
+    /// How PL/pgSQL calls are handled.
+    pub plpgsql: PlpgsqlAction<'a>,
+}
 
 /// Replaces calls to user-defined functions in `statement` with their bodies.
-pub(crate) fn expand_statement(
+///
+/// When `options` is `None` calls to PL/pgSQL functions are left untouched so
+/// a later pass with a runtime can execute them.
+pub(crate) fn expand_statement<'a>(
     functions: &BTreeMap<u32, FunctionMeta>,
     catalog: &Catalog,
     statement: &mut Statement,
+    options: Option<ExpandOptions<'a>>,
 ) -> Result<(), DbError> {
-    let expander = Expander { functions, catalog };
+    let mut expander = Expander {
+        functions,
+        catalog,
+        options,
+    };
     walk_statement_mut(statement, &mut |expr| expander.expand_node(expr, 0))
 }
 
@@ -42,7 +81,11 @@ pub(crate) fn statement_uses_function(
     statement: &Statement,
 ) -> bool {
     let mut probe = statement.clone();
-    let expander = Expander { functions, catalog };
+    let expander = Expander {
+        functions,
+        catalog,
+        options: None,
+    };
     let mut found = false;
     let _ = walk_statement_mut(&mut probe, &mut |expr| {
         if let ExprKind::Function(call) = &expr.kind
@@ -55,13 +98,14 @@ pub(crate) fn statement_uses_function(
     found
 }
 
-struct Expander<'a> {
+struct Expander<'a, 'r> {
     functions: &'a BTreeMap<u32, FunctionMeta>,
     catalog: &'a Catalog,
+    options: Option<ExpandOptions<'r>>,
 }
 
-impl Expander<'_> {
-    fn expand_node(&self, expr: &mut Expr, depth: usize) -> Result<(), DbError> {
+impl Expander<'_, '_> {
+    fn expand_node(&mut self, expr: &mut Expr, depth: usize) -> Result<(), DbError> {
         let ExprKind::Function(call) = &expr.kind else {
             return Ok(());
         };
@@ -112,15 +156,13 @@ impl Expander<'_> {
     }
 
     fn expand_call(
-        &self,
+        &mut self,
         call: &FunctionCall,
         meta: &FunctionMeta,
         depth: usize,
     ) -> Result<ExprKind, DbError> {
         if meta.language.eq_ignore_ascii_case("plpgsql") {
-            return Err(DbError::feature_not_supported(
-                "PL/pgSQL functions",
-            ));
+            return self.expand_plpgsql_call(call, meta);
         }
         if !meta.language.eq_ignore_ascii_case("sql") {
             return Err(DbError::feature_not_supported(&format!(
@@ -146,13 +188,133 @@ impl Expander<'_> {
         Ok(cast_result(kind, call.span, meta))
     }
 
-    fn expand_expression(&self, expr: &mut Expr, depth: usize) -> Result<(), DbError> {
+    fn expand_plpgsql_call(
+        &mut self,
+        call: &FunctionCall,
+        meta: &FunctionMeta,
+    ) -> Result<ExprKind, DbError> {
+        let Some(options) = self.options.as_mut() else {
+            return Ok(ExprKind::Function(call.clone()));
+        };
+        match &mut options.plpgsql {
+            PlpgsqlAction::Describe => {
+                let kind = ExprKind::Literal(rusty_sql::ast::Literal::Null);
+                Ok(cast_result(kind, call.span, meta))
+            }
+            PlpgsqlAction::Call(runner) => {
+                let args = eval_plpgsql_arguments(
+                    call,
+                    &options.params,
+                    &options.user,
+                    &options.database,
+                    options.backend_pid,
+                )?;
+                let value = runner.call_function(meta, &args)?;
+                let kind = datum_expr(&value).kind;
+                Ok(cast_result(kind, call.span, meta))
+            }
+        }
+    }
+
+    fn expand_expression(&mut self, expr: &mut Expr, depth: usize) -> Result<(), DbError> {
         walk_expr_mut(expr, &mut |node| self.expand_node(node, depth))
     }
 }
 
-fn expand_select(select: &mut SelectStmt, expander: &Expander<'_>, depth: usize) -> Result<(), DbError> {
+fn expand_select(select: &mut SelectStmt, expander: &mut Expander<'_, '_>, depth: usize) -> Result<(), DbError> {
     walk_select_mut(select, &mut |node| expander.expand_node(node, depth))
+}
+
+/// Evaluates the arguments of a PL/pgSQL function call, rejecting arguments
+/// that reference table columns.
+fn eval_plpgsql_arguments(
+    call: &FunctionCall,
+    params: &[Datum],
+    user: &str,
+    database: &str,
+    backend_pid: i32,
+) -> Result<Vec<Datum>, DbError> {
+    let mut state = SessionState::new(
+        GucMap::with_defaults(),
+        user.to_owned(),
+        database.to_owned(),
+        backend_pid,
+        0,
+    );
+    state.params = params.to_vec();
+    let mut values = Vec::with_capacity(call.args.len());
+    for argument in &call.args {
+        let FunctionArg::Expr(expr) = argument;
+        if !is_constant_argument(expr, state.params.len()) {
+            return Err(DbError::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "PL/pgSQL functions with non-constant arguments are not supported",
+            ));
+        }
+        values.push(crate::exec::eval_expr(&state, expr)?.datum);
+    }
+    Ok(values)
+}
+
+/// Returns whether `expr` can be evaluated without a table row.
+fn is_constant_argument(expr: &Expr, param_count: usize) -> bool {
+    let mut probe = expr.clone();
+    let mut constant = true;
+    let _ = walk_expr_mut(&mut probe, &mut |node| {
+        match &node.kind {
+            ExprKind::ColumnRef(reference) => {
+                let is_pseudo_column = reference.parts.len() == 1
+                    && matches!(
+                        reference.parts[0].value.as_str(),
+                        "current_user"
+                            | "session_user"
+                            | "user"
+                            | "current_database"
+                            | "current_catalog"
+                            | "current_schema"
+                    );
+                if !is_pseudo_column {
+                    constant = false;
+                }
+            }
+            ExprKind::Parameter(index) => {
+                if *index == 0 || usize::try_from(*index).map_or(true, |i| i > param_count) {
+                    constant = false;
+                }
+            }
+            ExprKind::Subquery(_)
+            | ExprKind::Exists(_)
+            | ExprKind::ArraySubquery(_)
+            | ExprKind::InSubquery { .. }
+            | ExprKind::Default
+            | ExprKind::Error => constant = false,
+            _ => {}
+        }
+        Ok(())
+    });
+    constant
+}
+
+/// Builds a literal expression for a datum.
+fn datum_expr(value: &Datum) -> Expr {
+    use rusty_sql::ast::Literal;
+    let literal = match value {
+        Datum::Null => Literal::Null,
+        Datum::Bool(flag) => Literal::Boolean(*flag),
+        Datum::Int2(number) => Literal::Number(number.to_string()),
+        Datum::Int4(number) => Literal::Number(number.to_string()),
+        Datum::Int8(number) => Literal::Number(number.to_string()),
+        Datum::Oid(number) => Literal::Number(number.to_string()),
+        Datum::Float4(number) => Literal::Number(number.to_string()),
+        Datum::Float8(number) => Literal::Number(number.to_string()),
+        Datum::Numeric(number) => Literal::Number(number.to_string()),
+        Datum::Text(text) => Literal::String(text.clone()),
+        other => Literal::String(other.to_string()),
+    };
+    Expr {
+        kind: ExprKind::Literal(literal),
+        span: Span::default(),
+    }
 }
 
 fn cast_result(kind: ExprKind, span: Span, meta: &FunctionMeta) -> ExprKind {
