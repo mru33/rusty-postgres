@@ -22,7 +22,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 10;
+const DDL_VERSION: u32 = 11;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -494,8 +494,10 @@ pub(crate) struct DdlState {
     pub declared_types: BTreeMap<(u32, i16), u32>,
     /// Column default text per `(relation OID, attnum)`.
     pub defaults: BTreeMap<(u32, i16), String>,
-    /// Generated column expression text per `(relation OID, attnum)`.
+    /// Stored generated column expression text per `(relation OID, attnum)`.
     pub generated_columns: BTreeMap<(u32, i16), String>,
+    /// Virtual generated column expression text per `(relation OID, attnum)`.
+    pub virtual_generated_columns: BTreeMap<(u32, i16), String>,
     /// Identity columns per `(relation OID, attnum)`, mapped to whether the
     /// column is `GENERATED ALWAYS AS IDENTITY` (otherwise `BY DEFAULT`).
     pub identity_columns: BTreeMap<(u32, i16), bool>,
@@ -521,6 +523,21 @@ pub(crate) struct DdlState {
     /// Whether the default extension set has been installed once, so that
     /// dropping `plpgsql` is preserved across restarts.
     pub extensions_initialized: bool,
+}
+
+impl DdlState {
+    /// Returns whether a column is a generated column (stored or virtual).
+    pub(crate) fn is_generated_column(&self, relation: u32, attnum: i16) -> bool {
+        let key = (relation, attnum);
+        self.generated_columns.contains_key(&key)
+            || self.virtual_generated_columns.contains_key(&key)
+    }
+
+    /// Returns whether a column is a virtual generated column.
+    pub(crate) fn is_virtual_generated_column(&self, relation: u32, attnum: i16) -> bool {
+        self.virtual_generated_columns
+            .contains_key(&(relation, attnum))
+    }
 }
 
 fn corrupt(reason: &str) -> DbError {
@@ -1136,6 +1153,12 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 let expr = reader.string()?;
                 state.generated_columns.insert((relation, attnum), expr);
             }
+            b'v' => {
+                let relation = reader.u32()?;
+                let attnum = reader.i16()?;
+                let expr = reader.string()?;
+                state.virtual_generated_columns.insert((relation, attnum), expr);
+            }
             b'I' => {
                 let relation = reader.u32()?;
                 let attnum = reader.i16()?;
@@ -1555,6 +1578,12 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
     }
     for ((relation, attnum), expr) in &state.generated_columns {
         put_u8(&mut body, b'H');
+        put_u32(&mut body, *relation);
+        put_i16(&mut body, *attnum);
+        put_str(&mut body, expr);
+    }
+    for ((relation, attnum), expr) in &state.virtual_generated_columns {
+        put_u8(&mut body, b'v');
         put_u32(&mut body, *relation);
         put_i16(&mut body, *attnum);
         put_str(&mut body, expr);

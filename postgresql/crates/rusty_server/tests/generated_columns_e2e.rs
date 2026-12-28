@@ -434,16 +434,10 @@ fn generated_column_validation_rejects_invalid_definitions() {
 
     let error = client
         .simple_query(
-            "CREATE TABLE bad2 (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL)",
+            "CREATE TABLE bad2 (a int, b int GENERATED ALWAYS AS (nosuch * 2) VIRTUAL)",
         )
-        .expect_err("virtual generated columns are not supported");
-    assert_eq!(error.sqlstate(), Some("0A000"));
-    assert!(
-        error
-            .to_string()
-            .contains("generated columns with VIRTUAL are not supported"),
-        "{error}"
-    );
+        .expect_err("unknown column is rejected for virtual generated columns too");
+    assert_eq!(error.sqlstate(), Some("42703"));
 
     let error = client
         .simple_query(
