@@ -12,9 +12,18 @@
 //! evaluates constant `SELECT` statements directly.
 
 use std::cell::RefCell;
+use std::fmt;
+use std::sync::Arc;
+
+/// Queues one `NOTIFY` produced by `pg_notify(channel, payload)`.
+///
+/// The server installs this callback in the session snapshot so the function
+/// routes notifications through the owning session (including transaction
+/// buffering) rather than a process-wide hook.
+pub type NotifyProvider = Arc<dyn Fn(String, String) + Send + Sync>;
 
 /// Session values visible to built-in functions during one statement.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct SessionContext {
     /// Authenticated user name.
     pub user: String,
@@ -26,6 +35,25 @@ pub struct SessionContext {
     pub backend_pid: i32,
     /// Run-time parameters as `(name, value)` pairs.
     pub settings: Vec<(String, String)>,
+    /// Channels this session is listening on, for `pg_listening_channels()`.
+    pub listening_channels: Vec<String>,
+    /// Callback that queues a notification from `pg_notify()`.
+    pub notify: Option<NotifyProvider>,
+}
+
+impl fmt::Debug for SessionContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SessionContext")
+            .field("user", &self.user)
+            .field("database", &self.database)
+            .field("current_schema", &self.current_schema)
+            .field("backend_pid", &self.backend_pid)
+            .field("settings", &self.settings)
+            .field("listening_channels", &self.listening_channels)
+            .field("notify", &self.notify.is_some())
+            .finish()
+    }
 }
 
 impl SessionContext {

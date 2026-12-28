@@ -766,7 +766,16 @@ fn inet_client_addr(_: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `pg_listening_channels()`: set-returning function represented as an array.
 fn pg_listening_channels(_: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Array(Vec::new()))
+    let channels = session_context()
+        .map(|context| {
+            context
+                .listening_channels
+                .into_iter()
+                .map(Datum::Text)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Datum::Array(channels))
 }
 
 /// `pg_notification_queue_usage()`: fraction of the queue in use.
@@ -1005,9 +1014,24 @@ fn getpgusername(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Text("postgres".to_owned()))
 }
 
-/// `pg_notify(channel, payload)`: asynchronous notifications are statement-level
-/// in PostgreSQL; this scalar stub accepts the arguments and returns `void`.
-fn pg_notify(_: &[Datum]) -> Result<Datum, FuncError> {
+/// `pg_notify(channel, payload)`: queues an asynchronous notification through
+/// the session's notify provider and returns `void`.
+///
+/// Without a session provider (for example a bare registry call) the
+/// arguments are validated and the notification is dropped.
+fn pg_notify(args: &[Datum]) -> Result<Datum, FuncError> {
+    match (args.first(), args.get(1)) {
+        (Some(Datum::Null), _) | (_, Some(Datum::Null)) => {}
+        _ => {
+            let channel = text_arg(args, 0)?;
+            let payload = text_arg(args, 1)?;
+            if let Some(context) = session_context()
+                && let Some(notify) = &context.notify
+            {
+                notify(channel.to_owned(), payload.to_owned());
+            }
+        }
+    }
     Ok(Datum::Null)
 }
 

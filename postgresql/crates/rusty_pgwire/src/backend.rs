@@ -353,6 +353,20 @@ pub fn ready_for_query(status: TransactionStatus) -> Vec<u8> {
     frame(b'Z', &[status.as_byte()])
 }
 
+/// Builds `NotificationResponse` (`'A'`) for an asynchronous LISTEN/NOTIFY
+/// message.
+///
+/// `process_id` is the backend pid of the notifying session; `channel` and
+/// `payload` are encoded as NUL-terminated strings (truncated at an interior
+/// NUL, as described in the crate-level documentation).
+pub fn notification_response(process_id: i32, channel: &str, payload: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + channel.len() + 1 + payload.len() + 1);
+    body.extend_from_slice(&process_id.to_be_bytes());
+    push_cstr(&mut body, channel);
+    push_cstr(&mut body, payload);
+    frame(b'A', &body)
+}
+
 /// Builds `RowDescription` (`'T'`) for the given fields.
 ///
 /// At most [`i16::MAX`] fields are encoded.
@@ -533,6 +547,18 @@ mod tests {
             ready_for_query(TransactionStatus::FailedTransaction),
             &b"Z\0\0\0\x05E"[..]
         );
+    }
+
+    #[test]
+    fn notification_response_golden() {
+        let frame = notification_response(1234, "chan1", "hello");
+        assert_eq!(
+            frame,
+            &b"A\0\0\0\x14\0\0\x04\xd2chan1\0hello\0"[..]
+        );
+        let length = i32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]);
+        assert_eq!(length as usize, frame.len() - 1);
+        assert_eq!(notification_response(1, "c", ""), &b"A\0\0\0\x0b\0\0\0\x01c\0\0"[..]);
     }
 
     #[test]
