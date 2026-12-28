@@ -931,6 +931,16 @@ where
             OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Div | OpKind::Mod | OpKind::Exp => {
                 DEFAULT_FUNCTION_SEL
             }
+            OpKind::Like
+            | OpKind::NotLike
+            | OpKind::ILike
+            | OpKind::NotILike
+            | OpKind::SimilarTo
+            | OpKind::NotSimilarTo
+            | OpKind::Regex
+            | OpKind::IRegex
+            | OpKind::NotRegex
+            | OpKind::NotIRegex => DEFAULT_MATCH_SEL,
         },
         Expr::Bool { op, args } => match op {
             BoolOp::And => args

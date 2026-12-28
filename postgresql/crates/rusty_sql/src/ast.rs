@@ -4165,6 +4165,10 @@ pub enum BinaryOp {
     ILike,
     /// `NOT ILIKE` or `!~~*`
     NotILike,
+    /// `SIMILAR TO`
+    SimilarTo,
+    /// `NOT SIMILAR TO`
+    NotSimilarTo,
     /// Any other operator, kept as its source spelling.
     Other(String),
 }

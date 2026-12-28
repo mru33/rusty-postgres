@@ -196,6 +196,26 @@ pub enum OpKind {
     Mod,
     /// `^`
     Exp,
+    /// `LIKE` / `~~`
+    Like,
+    /// `NOT LIKE` / `!~~`
+    NotLike,
+    /// `ILIKE` / `~~*`
+    ILike,
+    /// `NOT ILIKE` / `!~~*`
+    NotILike,
+    /// `SIMILAR TO`
+    SimilarTo,
+    /// `NOT SIMILAR TO`
+    NotSimilarTo,
+    /// `~`
+    Regex,
+    /// `~*`
+    IRegex,
+    /// `!~`
+    NotRegex,
+    /// `!~*`
+    NotIRegex,
 }
 
 impl OpKind {
@@ -215,6 +235,34 @@ impl OpKind {
             Self::Div => "/",
             Self::Mod => "%",
             Self::Exp => "^",
+            Self::Like => "~~",
+            Self::NotLike => "!~~",
+            Self::ILike => "~~*",
+            Self::NotILike => "!~~*",
+            Self::SimilarTo => "SIMILAR TO",
+            Self::NotSimilarTo => "NOT SIMILAR TO",
+            Self::Regex => "~",
+            Self::IRegex => "~*",
+            Self::NotRegex => "!~",
+            Self::NotIRegex => "!~*",
+        }
+    }
+
+    /// Returns the registry function implementing a pattern or regex operator.
+    #[must_use]
+    pub const fn pattern_function(self) -> Option<&'static str> {
+        match self {
+            Self::Like => Some("textlike"),
+            Self::NotLike => Some("textnlike"),
+            Self::ILike => Some("texticlike"),
+            Self::NotILike => Some("texticnlike"),
+            Self::SimilarTo => Some("similar_to"),
+            Self::NotSimilarTo => Some("notsimilar_to"),
+            Self::Regex => Some("textregexeq"),
+            Self::IRegex => Some("texticregexeq"),
+            Self::NotRegex => Some("textregexne"),
+            Self::NotIRegex => Some("texticregexne"),
+            _ => None,
         }
     }
 

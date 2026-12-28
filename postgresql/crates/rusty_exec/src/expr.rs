@@ -1482,6 +1482,9 @@ fn values_equal(registry: &Registry, left: &Datum, right: &Datum) -> Result<bool
 
 /// Returns the registry name of a comparison operator.
 fn comparison_name(op: OpKind) -> Result<&'static str, ExecError> {
+    if let Some(name) = op.pattern_function() {
+        return Ok(name);
+    }
     Ok(match op {
         OpKind::Eq => "eq",
         OpKind::NotEq => "ne",
@@ -2460,6 +2463,9 @@ pub(crate) fn binary_function_name(
     left_type: u32,
     right_type: u32,
 ) -> String {
+    if let Some(name) = op.pattern_function() {
+        return name.into();
+    }
     match op {
         OpKind::Eq => "eq".into(),
         OpKind::NotEq => "ne".into(),
@@ -2470,6 +2476,7 @@ pub(crate) fn binary_function_name(
         OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Div | OpKind::Mod | OpKind::Exp => {
             arithmetic_name(op, result_type, left_type, right_type)
         }
+        other => unreachable!("unhandled operator {}", other.symbol()),
     }
 }
 

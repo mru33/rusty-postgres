@@ -3806,6 +3806,24 @@ fn analyze_expr(
                 sql::BinaryOp::LtEq => OpKind::LtEq,
                 sql::BinaryOp::Gt => OpKind::Gt,
                 sql::BinaryOp::GtEq => OpKind::GtEq,
+                sql::BinaryOp::Like => OpKind::Like,
+                sql::BinaryOp::NotLike => OpKind::NotLike,
+                sql::BinaryOp::ILike => OpKind::ILike,
+                sql::BinaryOp::NotILike => OpKind::NotILike,
+                sql::BinaryOp::SimilarTo => OpKind::SimilarTo,
+                sql::BinaryOp::NotSimilarTo => OpKind::NotSimilarTo,
+                sql::BinaryOp::Other(symbol) => match symbol.as_str() {
+                    "~" => OpKind::Regex,
+                    "~*" => OpKind::IRegex,
+                    "!~" => OpKind::NotRegex,
+                    "!~*" => OpKind::NotIRegex,
+                    _ => {
+                        return Err(PlannerError::TypeMismatch {
+                            message: format!("operator Other({symbol:?}) is not a comparison"),
+                            position: position(expr.span),
+                        });
+                    }
+                },
                 other => {
                     return Err(PlannerError::TypeMismatch {
                         message: format!("operator {other:?} is not a comparison"),
@@ -3813,6 +3831,7 @@ fn analyze_expr(
                     });
                 }
             };
+            let pattern = op.pattern_function().is_some();
             let quantifier = match any_all.quantifier {
                 sql::Quantifier::Any | sql::Quantifier::Some => AnyAllQuantifier::Any,
                 sql::Quantifier::All => AnyAllQuantifier::All,
@@ -3828,7 +3847,13 @@ fn analyze_expr(
                         });
                     }
                     let entry = sub.target_list[0].expr.clone();
-                    let (left, right, _) = coerce_pair(left, entry, position(expr.span))?;
+                    let (left, right, _) = if pattern {
+                        let left = coerce_to(left, OID_TEXT, position(expr.span))?;
+                        let right = coerce_to(entry, OID_TEXT, position(expr.span))?;
+                        (left, right, OID_TEXT)
+                    } else {
+                        coerce_pair(left, entry, position(expr.span))?
+                    };
                     sub.target_list[0].expr = right;
                     Ok(Expr::AnyAllSubquery {
                         op,
@@ -3839,7 +3864,27 @@ fn analyze_expr(
                 }
                 sql::AnyAllRight::Array(array) => {
                     let array = analyze_expr(array, ctx, allow_aggregates)?;
-                    let (left, array, array_type) = coerce_pair(left, array, position(expr.span))?;
+                    let (left, array, array_type) = if pattern {
+                        let left = coerce_to(left, OID_TEXT, position(expr.span))?;
+                        let array = match array {
+                            Expr::Array { elements, .. } => {
+                                let elements = elements
+                                    .into_iter()
+                                    .map(|element| {
+                                        coerce_to(element, OID_TEXT, position(expr.span))
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                Expr::Array {
+                                    elements,
+                                    element_type: OID_TEXT,
+                                }
+                            }
+                            other => coerce_to(other, OID_TEXT, position(expr.span))?,
+                        };
+                        (left, array, OID_TEXT)
+                    } else {
+                        coerce_pair(left, array, position(expr.span))?
+                    };
                     Ok(Expr::AnyAllArray {
                         op,
                         quantifier,
@@ -4130,9 +4175,20 @@ fn analyze_binary(
         sql::BinaryOp::Like
         | sql::BinaryOp::NotLike
         | sql::BinaryOp::ILike
-        | sql::BinaryOp::NotILike => {
-            let negated = matches!(op, sql::BinaryOp::NotLike | sql::BinaryOp::NotILike);
+        | sql::BinaryOp::NotILike
+        | sql::BinaryOp::SimilarTo
+        | sql::BinaryOp::NotSimilarTo => {
+            let negated = matches!(
+                op,
+                sql::BinaryOp::NotLike
+                    | sql::BinaryOp::NotILike
+                    | sql::BinaryOp::NotSimilarTo
+            );
             let case_insensitive = matches!(op, sql::BinaryOp::ILike | sql::BinaryOp::NotILike);
+            let similar = matches!(
+                op,
+                sql::BinaryOp::SimilarTo | sql::BinaryOp::NotSimilarTo
+            );
             let left_expr = coerce_to(left_expr, OID_TEXT, position(span))?;
             let right_expr = coerce_to(right_expr, OID_TEXT, position(span))?;
             Ok(Expr::Like {
@@ -4140,7 +4196,7 @@ fn analyze_binary(
                 pattern: Box::new(right_expr),
                 escape: None,
                 case_insensitive,
-                similar: false,
+                similar,
                 negated,
             })
         }

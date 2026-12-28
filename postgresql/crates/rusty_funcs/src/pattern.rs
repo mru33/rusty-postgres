@@ -78,6 +78,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "notsimilar_to",
+        text_text,
+        OID_BOOL,
+        true,
+        notsimilar_to,
+    )?;
+    scalar(
+        registry,
         "similar_to_escape",
         text_text_text,
         OID_BOOL,
@@ -663,6 +671,11 @@ fn similar_impl(args: &[Datum], explicit_escape: bool) -> Result<Datum, FuncErro
 /// `similar_to(text, pattern)`.
 fn similar_to(args: &[Datum]) -> Result<Datum, FuncError> {
     similar_impl(args, false)
+}
+
+/// `notsimilar_to(text, pattern)`.
+fn notsimilar_to(args: &[Datum]) -> Result<Datum, FuncError> {
+    similar_impl(args, false).and_then(negate)
 }
 
 /// `similar_to_escape(text, pattern, escape)`.

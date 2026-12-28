@@ -2119,23 +2119,44 @@ impl<'a> Parser<'a> {
             } else {
                 None
             } {
-                let pattern = self.parse_other_operator()?;
-                let escape = if self.eat_keyword(Keyword::Escape) {
-                    Some(Box::new(self.parse_other_operator()?))
+                if let Some(quantifier) = self.parse_quantifier() {
+                    let right = self.parse_any_all_right()?;
+                    let op = match (similar, case_insensitive, negated) {
+                        (true, _, false) => BinaryOp::SimilarTo,
+                        (true, _, true) => BinaryOp::NotSimilarTo,
+                        (false, true, false) => BinaryOp::ILike,
+                        (false, true, true) => BinaryOp::NotILike,
+                        (false, false, false) => BinaryOp::Like,
+                        (false, false, true) => BinaryOp::NotLike,
+                    };
+                    expr = Expr {
+                        kind: ExprKind::AnyAll(AnyAllExpr {
+                            left: Box::new(expr),
+                            op,
+                            quantifier,
+                            right,
+                        }),
+                        span: self.span_from(start),
+                    };
                 } else {
-                    None
-                };
-                expr = Expr {
-                    kind: ExprKind::Like {
-                        expr: Box::new(expr),
-                        pattern: Box::new(pattern),
-                        escape,
-                        case_insensitive,
-                        similar,
-                        negated,
-                    },
-                    span: self.span_from(start),
-                };
+                    let pattern = self.parse_other_operator()?;
+                    let escape = if self.eat_keyword(Keyword::Escape) {
+                        Some(Box::new(self.parse_other_operator()?))
+                    } else {
+                        None
+                    };
+                    expr = Expr {
+                        kind: ExprKind::Like {
+                            expr: Box::new(expr),
+                            pattern: Box::new(pattern),
+                            escape,
+                            case_insensitive,
+                            similar,
+                            negated,
+                        },
+                        span: self.span_from(start),
+                    };
+                }
             } else {
                 if negated {
                     return Err(self.syntax_error());
