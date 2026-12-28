@@ -293,7 +293,9 @@ fn infer_expr(expr: &mut Expr, context: &Context<'_>) {
                 hint(element, *element_type, context);
             }
         }
-        Expr::ScalarSubquery(select) | Expr::Exists(select) => infer_select(select, context),
+        Expr::ScalarSubquery(select) | Expr::Exists(select) | Expr::ArraySubquery(select) => {
+            infer_select(select, context)
+        }
         Expr::InSubquery { expr, subquery, .. } => {
             infer_expr(expr, context);
             infer_select(subquery, context);

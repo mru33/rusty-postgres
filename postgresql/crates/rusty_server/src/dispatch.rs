@@ -121,13 +121,6 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::AlterServer(_) => Ok(QueryResult::command("ALTER SERVER")),
         Statement::CreateUserMapping(_) => Ok(QueryResult::command("CREATE USER MAPPING")),
         Statement::AlterUserMapping(_) => Ok(QueryResult::command("ALTER USER MAPPING")),
-        Statement::CreateForeignDataWrapper(_) => {
-            Ok(QueryResult::command("CREATE FOREIGN DATA WRAPPER"))
-        }
-        Statement::CreateServer(_) => Ok(QueryResult::command("CREATE SERVER")),
-        Statement::AlterServer(_) => Ok(QueryResult::command("ALTER SERVER")),
-        Statement::CreateUserMapping(_) => Ok(QueryResult::command("CREATE USER MAPPING")),
-        Statement::AlterUserMapping(_) => Ok(QueryResult::command("ALTER USER MAPPING")),
         Statement::CreateForeignTable(_) => Ok(QueryResult::command("CREATE FOREIGN TABLE")),
         Statement::ImportForeignSchema(_) => Ok(QueryResult::command("IMPORT FOREIGN SCHEMA")),
         Statement::CreateOperatorClass(_) => Ok(QueryResult::command("CREATE OPERATOR CLASS")),
