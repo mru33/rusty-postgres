@@ -261,6 +261,38 @@ impl HeapTupleHeader {
         self.infomask.contains(InfoMask::IS_MULTI)
     }
 
+    /// Replaces the inserting transaction id.
+    ///
+    /// Used when undoing an insert by attributing the tuple to an aborted
+    /// transaction.
+    pub fn set_xmin(&mut self, xmin: TransactionId) {
+        self.xmin = xmin;
+    }
+
+    /// Replaces the command id of the inserted version.
+    ///
+    /// Used when restoring a tuple after rolling back an update or delete.
+    pub fn set_cmin(&mut self, cmin: CommandId) {
+        self.cmin = cmin;
+    }
+
+    /// Clears the deletion/update marker and its hint bits.
+    ///
+    /// Used when rolling back an update or delete to a savepoint.
+    pub fn clear_xmax(&mut self) {
+        self.xmax = Xmax::None;
+        self.cmax = None;
+        self.infomask.remove(
+            InfoMask::HAS_XMAX
+                | InfoMask::UPDATED
+                | InfoMask::DELETED
+                | InfoMask::IS_MULTI
+                | InfoMask::IS_SHARED
+                | InfoMask::IS_KEYSHARE,
+        );
+        self.clear_xmax_hints();
+    }
+
     /// Marks the tuple as updated by `xmax` in command `cid`.
     pub fn mark_updated(&mut self, xmax: TransactionId, cid: CommandId) {
         self.xmax = Xmax::Xid(xmax);

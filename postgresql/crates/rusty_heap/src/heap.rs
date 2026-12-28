@@ -1220,6 +1220,27 @@ impl HeapTable {
         cid: CommandId,
         values: &[Datum],
     ) -> Result<Tid, HeapError> {
+        self.update_with_history(tid, xmax, cid, values)
+            .map(|(new, _)| new)
+    }
+
+    /// Updates the tuple at `tid` like [`update`](Self::update) and also
+    /// returns the physical location of the superseded version.
+    ///
+    /// The second value identifies the line pointer holding the old tuple
+    /// payload: the history item for a HOT update, or the old line pointer
+    /// itself otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`update`](Self::update).
+    pub fn update_with_history(
+        &self,
+        tid: Tid,
+        xmax: TransactionId,
+        cid: CommandId,
+        values: &[Datum],
+    ) -> Result<(Tid, Tid), HeapError> {
         let new_header = HeapTupleHeader::new(xmax, cid);
         let encoded = self.encode_values(&new_header, values)?;
         if encoded.len() > MAX_ITEM_SIZE {
@@ -1302,11 +1323,16 @@ impl HeapTable {
             if was_visible {
                 page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
             }
-            Ok(Some((new_index, page.free_space(), was_visible)))
+            Ok(Some((
+                new_index,
+                history_index,
+                page.free_space(),
+                was_visible,
+            )))
         })?;
 
         let columns: Vec<usize> = (0..values.len()).collect();
-        if let Some((index, free, was_visible)) = hot {
+        if let Some((index, history_index, free, was_visible)) = hot {
             lock(&self.fsm).set(tid.block, to_u16(free));
             if was_visible {
                 lock(&self.vm).clear(tid.block);
@@ -1315,11 +1341,15 @@ impl HeapTable {
                 tid.block,
                 u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
             );
+            let old = Tid::new(
+                tid.block,
+                u16::try_from(history_index).map_err(|_| HeapError::TooLarge)?,
+            );
             self.notify_index(|maintenance| maintenance.on_update(tid, new, &columns, true));
-            return Ok(new);
+            return Ok((new, old));
         }
 
-        let was_visible = self.modify_main(tid.block, |page| {
+        let (was_visible, old_index) = self.modify_main(tid.block, |page| {
             let old_index = resolve_item(page, usize::from(tid.offset))?;
             with_item_mut(page, old_index, |bytes| {
                 let mut header = decode_header(bytes)?;
@@ -1343,14 +1373,117 @@ impl HeapTable {
             if was_visible {
                 page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
             }
-            Ok(was_visible)
+            Ok((was_visible, old_index))
         })?;
         if was_visible {
             lock(&self.vm).clear(tid.block);
         }
         let new = self.insert_encoded(&new_header, &encoded)?;
+        let old = Tid::new(
+            tid.block,
+            u16::try_from(old_index).map_err(|_| HeapError::TooLarge)?,
+        );
         self.notify_index(|maintenance| maintenance.on_update(tid, new, &columns, false));
-        Ok(new)
+        Ok((new, old))
+    }
+
+    /// Marks every version in the update lineage starting at `tid` as aborted.
+    ///
+    /// Used to undo an insert (and to discard the new version of an undone
+    /// update). Following redirects and their preserved history lets a single
+    /// call hide a row even after several HOT updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] for an invalid `tid` or storage/WAL failures.
+    pub fn abort_version_family(
+        &self,
+        tid: Tid,
+        abort_xid: TransactionId,
+    ) -> Result<(), HeapError> {
+        self.modify_main(tid.block, |page| {
+            let index = usize::from(tid.offset);
+            if index >= page.item_count() {
+                return Ok(());
+            }
+            let id = page.item_id(index)?;
+            let mut indexes = Vec::new();
+            match id.flags() {
+                LP_UNUSED | LP_DEAD => return Ok(()),
+                LP_REDIRECT => {
+                    let Some(chain) = redirect_chain(page, index)? else {
+                        return Ok(());
+                    };
+                    indexes.extend(chain.history);
+                    indexes.push(chain.final_index);
+                }
+                _ => indexes.push(index),
+            }
+            for index in indexes {
+                let flags = page.item_id(index)?.flags();
+                if flags == LP_UNUSED || flags == LP_REDIRECT || flags == LP_DEAD {
+                    continue;
+                }
+                with_item_mut(page, index, |bytes| {
+                    let mut header = decode_header(bytes)?;
+                    header.set_xmin(abort_xid);
+                    overwrite_header(bytes, &header)?;
+                    Ok(())
+                })?;
+            }
+            let flags = page.flags();
+            if flags & PAGE_FLAG_ALL_VISIBLE != 0 {
+                page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+            }
+            self.log_page_image(tid.block, page, abort_xid)?;
+            Ok(())
+        })?;
+        lock(&self.vm).clear(tid.block);
+        Ok(())
+    }
+
+    /// Clears the update/delete marker on the version at `tid`.
+    ///
+    /// Used to restore the old version of an undone update or delete. When
+    /// `tid` is a redirect, its newest preserved history version is restored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] for an invalid `tid` or storage/WAL failures.
+    pub fn restore_version(&self, tid: Tid, xid: TransactionId) -> Result<(), HeapError> {
+        self.modify_main(tid.block, |page| {
+            let index = usize::from(tid.offset);
+            if index >= page.item_count() {
+                return Ok(());
+            }
+            let target = if page.item_id(index)?.flags() == LP_REDIRECT {
+                let Some(chain) = redirect_chain(page, index)? else {
+                    return Ok(());
+                };
+                chain.final_index
+            } else {
+                index
+            };
+            let flags = page.item_id(target)?.flags();
+            if flags == LP_UNUSED || flags == LP_REDIRECT || flags == LP_DEAD {
+                return Ok(());
+            }
+            with_item_mut(page, target, |bytes| {
+                let mut header = decode_header(bytes)?;
+                header.clear_xmax();
+                header.set_cmin(CommandId::FIRST);
+                overwrite_header(bytes, &header)?;
+                Ok(())
+            })?;
+            let flags = page.flags();
+            if flags & PAGE_FLAG_ALL_VISIBLE != 0 {
+                page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+            }
+            self.log_page_image(tid.block, page, xid)?;
+            Ok(())
+        })?;
+        lock(&self.vm).clear(tid.block);
+        Ok(())
     }
 
     /// Marks the tuple at `tid` deleted by `xmax` in command `cid`.
