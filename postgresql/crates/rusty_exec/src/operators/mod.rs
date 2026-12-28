@@ -4,6 +4,7 @@ pub(crate) mod aggregate;
 pub(crate) mod cte;
 pub(crate) mod dml;
 pub(crate) mod filter;
+pub(crate) mod grouping;
 pub(crate) mod index;
 pub(crate) mod join;
 pub(crate) mod limit;

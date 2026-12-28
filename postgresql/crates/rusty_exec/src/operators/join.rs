@@ -73,16 +73,19 @@ fn null_row(width: usize) -> Vec<Datum> {
 struct HashJoinNode {
     schema: Vec<PlanColumn>,
     types: Vec<u32>,
+    combined_types: Vec<u32>,
     build: Box<dyn ExecNode>,
     probe: Box<dyn ExecNode>,
     build_first: bool,
     join_type: JoinType,
+    null_aware: bool,
     hash_pairs: Vec<(CompiledExpr, CompiledExpr)>,
     join_filter: Option<CompiledExpr>,
     build_rows: Vec<Vec<Datum>>,
     build_tids: Vec<Tid>,
     hash: HashMap<Vec<HashKey>, Vec<usize>>,
     matched_build: Vec<bool>,
+    build_has_null_key: bool,
     built: bool,
     finished_probe: bool,
     build_cursor: usize,
@@ -121,6 +124,9 @@ impl HashJoinNode {
                     .iter()
                     .map(|vector| HashKey::from_datum(&vector.get(index).unwrap_or(Datum::Null)))
                     .collect();
+                if key.iter().any(|key| matches!(key, HashKey::Null)) {
+                    self.build_has_null_key = true;
+                }
                 let position = self.build_rows.len();
                 self.build_rows.push(row);
                 self.build_tids
@@ -146,12 +152,14 @@ impl HashJoinNode {
         let mut candidate_tids: Vec<Tid> = Vec::new();
         let mut owner: Vec<usize> = Vec::new();
         let mut build_index: Vec<usize> = Vec::new();
+        let mut probe_has_null_key = vec![false; batch.len()];
         for row in 0..batch.len() {
             let key: Vec<HashKey> = key_vectors
                 .iter()
                 .map(|vector| HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null)))
                 .collect();
             if key.iter().any(|key| matches!(key, HashKey::Null)) {
+                probe_has_null_key[row] = true;
                 continue;
             }
             let Some(matches) = self.hash.get(&key) else {
@@ -193,7 +201,7 @@ impl HashJoinNode {
         }
 
         let mask = if let Some(filter) = &self.join_filter {
-            let candidate_batch = Batch::from_rows(&candidates, &self.types)?;
+            let candidate_batch = Batch::from_rows(&candidates, &self.combined_types)?;
             let predicate = filter.eval(&candidate_batch)?;
             crate::operators::predicate_mask(&predicate)?
         } else {
@@ -214,6 +222,29 @@ impl HashJoinNode {
             if preserve_build {
                 self.matched_build[build_index[candidate]] = true;
             }
+        }
+
+        if matches!(self.join_type, JoinType::Semi | JoinType::Anti) {
+            let anti = self.join_type == JoinType::Anti;
+            if anti && self.null_aware && self.build_has_null_key {
+                return Ok(());
+            }
+            for (row, matches) in surviving.iter().enumerate() {
+                if probe_has_null_key[row] {
+                    continue;
+                }
+                let keep = if anti {
+                    matches.is_empty()
+                } else {
+                    !matches.is_empty()
+                };
+                if keep {
+                    self.output.push(batch.row(row).unwrap_or_default());
+                    self.output_tids
+                        .push(batch.tid(row).unwrap_or(Tid::INVALID));
+                }
+            }
+            return Ok(());
         }
 
         for (row, matches) in surviving.iter().enumerate() {
@@ -635,7 +666,8 @@ pub(crate) fn compile_hash(
         .as_ref()
         .map(|filter| compiler.expr(&output_layout, filter))
         .transpose()?;
-    if compiler.parallel_workers() > 1 {
+    if compiler.parallel_workers() > 1 && !matches!(node.join_type, JoinType::Semi | JoinType::Anti)
+    {
         let build_types = node
             .build
             .schema()
@@ -669,19 +701,37 @@ pub(crate) fn compile_hash(
     }
     let build_width = node.build.schema().len();
     let probe_width = node.probe.schema().len();
+    let combined_types: Vec<u32> = if build_first {
+        build_layout
+            .as_plan_columns()
+            .iter()
+            .chain(probe_layout.as_plan_columns().iter())
+            .map(|column| column.type_oid)
+            .collect()
+    } else {
+        probe_layout
+            .as_plan_columns()
+            .iter()
+            .chain(build_layout.as_plan_columns().iter())
+            .map(|column| column.type_oid)
+            .collect()
+    };
     Ok(Box::new(HashJoinNode {
         schema: node.schema.clone(),
         types: node.schema.iter().map(|column| column.type_oid).collect(),
+        combined_types,
         build,
         probe,
         build_first,
         join_type: node.join_type,
+        null_aware: node.null_aware,
         hash_pairs,
         join_filter,
         build_rows: Vec::new(),
         build_tids: Vec::new(),
         hash: HashMap::new(),
         matched_build: Vec::new(),
+        build_has_null_key: false,
         built: false,
         finished_probe: false,
         build_cursor: 0,

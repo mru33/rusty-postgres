@@ -164,6 +164,8 @@ pub struct BitmapHeapScan {
 /// A scan over a subquery in `FROM`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubqueryScan {
+    /// 1-based range-table index of the subquery entry.
+    pub rte_index: usize,
     /// Effective alias.
     pub alias: String,
     /// The subquery's plan.
@@ -408,6 +410,8 @@ pub struct GroupingPlan {
     /// One mask per input branch: bit `len - 1 - i` is set when
     /// `group_by[i]` was aggregated away in that grouping set.
     pub set_masks: Vec<u32>,
+    /// Aggregate expressions carried by each branch.
+    pub aggregates: Vec<Expr>,
     /// Output schema: input columns plus a `grouping` integer column.
     pub schema: Vec<PlanColumn>,
     /// Cost and cardinality.

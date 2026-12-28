@@ -15,7 +15,7 @@ use rusty_funcs::{
     AggregateKind, JsonBehaviorKind, JsonFuncKind, Registry, ResolvedJsonOutcome, cast,
     eval_json_function, resolve_json_outcome,
 };
-use rusty_planner::plan::{PlanColumn, WindowAggPlan};
+use rusty_planner::plan::{GroupingPlan, PlanColumn, WindowAggPlan};
 use rusty_planner::query::{
     AggregateExpr, AnyAllQuantifier, BoolOp, Const, ConstValue, Expr, JsonBehaviorExpr, OpKind,
     SubPlanKind, UnaryKind, Var, WindowFuncExpr,
@@ -49,10 +49,18 @@ struct Slot {
     key: Option<Expr>,
 }
 
+/// The grouping-mask column produced by a `Grouping` node.
+#[derive(Clone, Debug)]
+struct GroupingInfo {
+    column: usize,
+    group_by: Vec<Expr>,
+}
+
 /// The set of columns an expression can reference, in batch order.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Layout {
     slots: Vec<Slot>,
+    grouping: Option<GroupingInfo>,
 }
 
 impl Layout {
@@ -81,7 +89,10 @@ impl Layout {
                 }
             })
             .collect();
-        Self { slots }
+        Self {
+            slots,
+            grouping: None,
+        }
     }
 
     /// Builds the layout of a window aggregate's output.
@@ -115,7 +126,10 @@ impl Layout {
                 key: Some(expr),
             });
         }
-        Self { slots }
+        Self {
+            slots,
+            grouping: None,
+        }
     }
 
     /// Builds a layout of named columns with no range-table origin.
@@ -129,7 +143,10 @@ impl Layout {
                 key: None,
             })
             .collect();
-        Self { slots }
+        Self {
+            slots,
+            grouping: None,
+        }
     }
 
     /// Builds the layout of a relation's full row, as returned by a DML sink:
@@ -142,7 +159,10 @@ impl Layout {
     pub fn concat(left: &Self, right: &Self) -> Self {
         let mut slots = left.slots.clone();
         slots.extend(right.slots.clone());
-        Self { slots }
+        Self {
+            slots,
+            grouping: None,
+        }
     }
 
     /// Builds the layout of a projection's output.
@@ -168,7 +188,10 @@ impl Layout {
                 }
             })
             .collect();
-        Self { slots }
+        Self {
+            slots,
+            grouping: None,
+        }
     }
 
     /// Builds the layout of an aggregate's output: grouping columns followed
@@ -199,7 +222,66 @@ impl Layout {
                 key: Some(expr),
             })
             .collect();
-        Self { slots }
+        Self {
+            slots,
+            grouping: None,
+        }
+    }
+
+    /// Builds the layout of a `Grouping` node's output: the full grouping
+    /// expressions, the aggregate outputs and the grouping bitmask column.
+    pub fn from_grouping(node: &GroupingPlan) -> Self {
+        let mut slots = Vec::with_capacity(node.schema.len());
+        for (index, group) in node.group_by.iter().enumerate() {
+            let var = match group {
+                Expr::Var(var) => Some((var.varno, var.varattno)),
+                _ => None,
+            };
+            slots.push(Slot {
+                name: node
+                    .schema
+                    .get(index)
+                    .map_or_else(String::new, |column| column.name.clone()),
+                type_oid: node
+                    .schema
+                    .get(index)
+                    .map_or_else(|| group.expr_type(), |column| column.type_oid),
+                var,
+                key: Some(group.clone()),
+            });
+        }
+        let mut next = node.group_by.len();
+        for aggregate in &node.aggregates {
+            slots.push(Slot {
+                name: node
+                    .schema
+                    .get(next)
+                    .map_or_else(String::new, |column| column.name.clone()),
+                type_oid: node
+                    .schema
+                    .get(next)
+                    .map_or_else(|| aggregate.expr_type(), |column| column.type_oid),
+                var: None,
+                key: Some(aggregate.clone()),
+            });
+            next += 1;
+        }
+        slots.push(Slot {
+            name: node
+                .schema
+                .get(next)
+                .map_or_else(|| "grouping".to_owned(), |column| column.name.clone()),
+            type_oid: OID_INT4,
+            var: None,
+            key: None,
+        });
+        Self {
+            slots,
+            grouping: Some(GroupingInfo {
+                column: next,
+                group_by: node.group_by.clone(),
+            }),
+        }
     }
 
     /// Finds the column that computes `expr`.
@@ -381,6 +463,10 @@ enum ExprKind {
         negated: bool,
         compare: Option<OpKind>,
         all: bool,
+    },
+    Grouping {
+        mask: Box<CompiledExpr>,
+        positions: Vec<(usize, usize)>,
     },
     JsonFunction {
         kind: JsonFuncKind,
@@ -1001,6 +1087,34 @@ impl CompiledExpr {
                         }
                     };
                     out.push(value);
+                }
+                Vector::try_from_datums(&out, self.type_oid)
+            }
+            ExprKind::Grouping { mask, positions } => {
+                let mask_vector = mask.eval(batch)?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let source = match mask_vector.get(row).unwrap_or(Datum::Null) {
+                        Datum::Int4(value) => value as u32,
+                        Datum::Int8(value) => value as u32,
+                        Datum::Null => 0,
+                        other => {
+                            return Err(ExecError::Type(format!(
+                                "GROUPING mask must be integer, got {}",
+                                other.type_name()
+                            )));
+                        }
+                    };
+                    let mut result = 0u32;
+                    for (source_bit, target_bit) in positions {
+                        if *source_bit < 32
+                            && source & (1u32 << *source_bit) != 0
+                            && *target_bit < 32
+                        {
+                            result |= 1u32 << *target_bit;
+                        }
+                    }
+                    out.push(Datum::Int4(result as i32));
                 }
                 Vector::try_from_datums(&out, self.type_oid)
             }
@@ -1707,9 +1821,7 @@ impl<'a> ExprCompiler<'a> {
             Expr::WindowFunc(_) => Err(ExecError::Unsupported(
                 "window functions are executed by the WindowAgg operator".to_owned(),
             )),
-            Expr::Grouping { .. } => Err(ExecError::Unsupported(
-                "GROUPING is computed by the aggregate operator".to_owned(),
-            )),
+            Expr::Grouping { args, result_type } => self.compile_grouping(args, *result_type),
             Expr::Var(var) => Err(ExecError::Plan(format!(
                 "column {} (varno {}, attno {}) is not available from the input",
                 var.name, var.varno, var.varattno
@@ -2119,6 +2231,35 @@ impl<'a> ExprCompiler<'a> {
     /// Builds `NOT arg`.
     fn not(&self, arg: CompiledExpr) -> CompiledExpr {
         CompiledExpr::new(ExprKind::Not(Box::new(arg)), OID_BOOL, self.registry())
+    }
+
+    /// Compiles a `GROUPING()` expression against the grouping mask column.
+    fn compile_grouping(&self, args: &[Expr], result_type: u32) -> Result<CompiledExpr, ExecError> {
+        let Some(info) = &self.layout.grouping else {
+            return Err(ExecError::Unsupported(
+                "GROUPING is only available with GROUPING SETS, ROLLUP or CUBE".to_owned(),
+            ));
+        };
+        let mut positions = Vec::with_capacity(args.len());
+        for (out_index, arg) in args.iter().enumerate() {
+            let Some(group_index) = info.group_by.iter().position(|group| group == arg) else {
+                return Err(ExecError::Plan(
+                    "GROUPING argument is not a grouping expression".to_owned(),
+                ));
+            };
+            let source_bit = info.group_by.len().saturating_sub(1 + group_index);
+            let target_bit = args.len().saturating_sub(1 + out_index);
+            positions.push((source_bit, target_bit));
+        }
+        let mask = CompiledExpr::new(ExprKind::Column(info.column), OID_INT4, self.registry());
+        Ok(CompiledExpr::new(
+            ExprKind::Grouping {
+                mask: Box::new(mask),
+                positions,
+            },
+            result_type,
+            self.registry(),
+        ))
     }
 
     /// Compiles a subquery expression, claiming a matching subplan entry.
