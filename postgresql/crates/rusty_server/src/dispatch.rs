@@ -90,6 +90,7 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::Set(set) => execute_set(state, set),
         Statement::AlterSystem(_) => Ok(QueryResult::command("ALTER SYSTEM")),
         Statement::Transaction(transaction) => execute_transaction(state, transaction),
+        Statement::Call(_) => Ok(QueryResult::command("CALL")),
         Statement::Empty(_) => Ok(QueryResult::command("")),
         Statement::CreateTablespace(_) => Ok(QueryResult::command("CREATE TABLESPACE")),
         Statement::AlterTablespace(_) => Ok(QueryResult::command("ALTER TABLESPACE")),
@@ -154,6 +155,7 @@ pub fn describe(
         Statement::Set(_)
         | Statement::AlterSystem(_)
         | Statement::Transaction(_)
+        | Statement::Call(_)
         | Statement::Empty(_)
         | Statement::CreateTablespace(_)
         | Statement::AlterTablespace(_)
@@ -558,6 +560,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::AlterTable(_) => "ALTER TABLE",
         Statement::Truncate(_) => "TRUNCATE",
         Statement::Transaction(_) => "transaction control",
+        Statement::Call(_) => "CALL",
         Statement::Set(_) => "SET",
         Statement::AlterSystem(_) => "ALTER SYSTEM",
         Statement::Show(_) => "SHOW",
