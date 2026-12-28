@@ -5183,27 +5183,24 @@ impl<'a> Parser<'a> {
         }
         self.expect_punct(Punct::RightParen)?;
         let mut returns = None;
+        let mut returns_set = false;
+        let mut returns_table = Vec::new();
         if self.eat_word("returns") {
             if self.eat_word("table") {
-                let table_start = self.prev_end;
                 self.expect_punct(Punct::LeftParen)?;
                 if !self.check_punct(Punct::RightParen) {
                     loop {
-                        self.parse_column_def()?;
+                        returns_table.push(self.parse_column_def()?);
                         if !self.eat_punct(Punct::Comma) {
                             break;
                         }
                     }
                 }
                 self.expect_punct(Punct::RightParen)?;
-                returns = Some(TypeName {
-                    words: vec!["table".to_string()],
-                    modifiers: Vec::new(),
-                    array_dims: Vec::new(),
-                    span: self.span_from(table_start),
-                });
             } else {
-                let _ = self.eat_word("setof");
+                if self.eat_word("setof") {
+                    returns_set = true;
+                }
                 returns = Some(self.parse_type_name_with_stop(is_function_option_word)?);
             }
         }
@@ -5382,6 +5379,8 @@ impl<'a> Parser<'a> {
             name,
             args,
             returns,
+            returns_set,
+            returns_table,
             language,
             body,
             options,

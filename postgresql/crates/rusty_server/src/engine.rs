@@ -10697,6 +10697,8 @@ impl EngineInner {
             arg_names: Vec::new(),
             arg_modes: Vec::new(),
             is_procedure: false,
+            returns_set: false,
+            returns_table: Vec::new(),
         };
         self.insert_function_row(&meta, xid, command_id)?;
         self.ddl.functions.insert(oid.value(), meta);
@@ -12895,12 +12897,22 @@ impl EngineInner {
                 arg_types.push(Oid::new(exec_oid));
             }
         }
-        let return_type = match &create.returns {
-            Some(returns) => {
-                let (_, exec_oid) = self.resolve_declared_type(&returns.words)?;
-                Oid::new(exec_oid)
+        let mut returns_table = Vec::new();
+        for column in &create.returns_table {
+            let (_, exec_oid) = self.resolve_declared_type(&column.type_name.words)?;
+            returns_table.push((column.name.value.clone(), exec_oid));
+        }
+        let returns_set = create.returns_set || !returns_table.is_empty();
+        let return_type = if !returns_table.is_empty() {
+            rusty_catalog::oid::OID_RECORD
+        } else {
+            match &create.returns {
+                Some(returns) => {
+                    let (_, exec_oid) = self.resolve_declared_type(&returns.words)?;
+                    Oid::new(exec_oid)
+                }
+                None => Oid::new(oid::OID_VOID),
             }
-            None => Oid::new(oid::OID_VOID),
         };
         let mut volatility = Volatility::Volatile;
         let mut strict = false;
@@ -12956,6 +12968,8 @@ impl EngineInner {
             arg_names,
             arg_modes,
             is_procedure: create.is_procedure,
+            returns_set,
+            returns_table,
         };
         if existing.is_some() {
             self.catalog
@@ -13078,6 +13092,19 @@ impl EngineInner {
             ));
         };
         let body = meta.body.as_deref().unwrap_or(&meta.entry.source);
+        let mut argument_state = SessionState::new(
+            GucMap::with_defaults(),
+            user.to_owned(),
+            database.to_owned(),
+            session_id,
+            0,
+        );
+        argument_state.params = Vec::new();
+        let args: Vec<Datum> = call
+            .args
+            .iter()
+            .map(|argument| crate::exec::eval_expr(&argument_state, argument).map(|value| value.datum))
+            .collect::<Result<_, _>>()?;
         if meta.language.eq_ignore_ascii_case("sql") {
             let statements = rusty_sql::parse_sql(body).map_err(|error| {
                 DbError::new(
@@ -13088,6 +13115,13 @@ impl EngineInner {
             for mut statement in statements {
                 if matches!(statement, Statement::Empty(_)) {
                     continue;
+                }
+                if !args.is_empty() {
+                    crate::user_functions::substitute_statement_parameters(
+                        &mut statement,
+                        &meta,
+                        &call.args,
+                    )?;
                 }
                 crate::user_functions::expand_statement(
                     &self.ddl.functions,
@@ -13131,7 +13165,7 @@ impl EngineInner {
                 user: user.to_owned(),
                 database: database.to_owned(),
             };
-            function.call(&[], &mut spi).map_err(plpgsql_to_db)?;
+            function.call(&args, &mut spi).map_err(plpgsql_to_db)?;
         } else {
             return Err(DbError::feature_not_supported(&format!(
                 "procedures in language \"{}\"",
@@ -18640,15 +18674,19 @@ impl Spi for EngineSpi<'_> {
             )
         })?;
         let mut result = SpiResult::default();
-        for statement in &statements {
+        for mut statement in statements {
             if matches!(statement, Statement::Empty(_)) {
                 continue;
+            }
+            if !params.is_empty() {
+                crate::user_functions::substitute_parameter_datums(&mut statement, params)
+                    .map_err(db_to_spi)?;
             }
             *self.command_counter = self.command_counter.saturating_add(1);
             let command_id = CommandId::from_u32(*self.command_counter);
             let snapshot = self.inner.snapshot(command_id);
             let outcome = self.inner.run(
-                statement,
+                &statement,
                 params,
                 &snapshot,
                 self.xid,

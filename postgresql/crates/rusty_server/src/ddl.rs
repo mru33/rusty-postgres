@@ -22,7 +22,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 1;
+const DDL_VERSION: u32 = 2;
 
 /// The kind of a user-defined type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +132,10 @@ pub(crate) struct FunctionMeta {
     pub arg_modes: Vec<String>,
     /// Whether the routine is a procedure.
     pub is_procedure: bool,
+    /// Whether the function returns a set of rows.
+    pub returns_set: bool,
+    /// Output columns of `RETURNS TABLE (...)`, as `(name, type OID)`.
+    pub returns_table: Vec<(String, u32)>,
 }
 
 /// Metadata of a view or materialized view.
@@ -708,6 +712,12 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 let arg_names = reader.str_vec()?;
                 let arg_modes = reader.str_vec()?;
                 let is_procedure = reader.bool()?;
+                let returns_set = reader.bool()?;
+                let table_count = reader.u32()? as usize;
+                let mut returns_table = Vec::with_capacity(table_count);
+                for _ in 0..table_count {
+                    returns_table.push((reader.string()?, reader.u32()?));
+                }
                 let mut entry = FunctionEntry::new(
                     rusty_catalog::Oid::new(oid),
                     &name,
@@ -730,6 +740,8 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                         arg_names,
                         arg_modes,
                         is_procedure,
+                        returns_set,
+                        returns_table,
                     },
                 );
             }
@@ -1122,6 +1134,12 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_str_vec(&mut body, &entry.arg_names);
         put_str_vec(&mut body, &entry.arg_modes);
         put_bool(&mut body, entry.is_procedure);
+        put_bool(&mut body, entry.returns_set);
+        put_u32(&mut body, entry.returns_table.len() as u32);
+        for (name, type_oid) in &entry.returns_table {
+            put_str(&mut body, name);
+            put_u32(&mut body, *type_oid);
+        }
     }
     for entry in state.views.values() {
         put_u8(&mut body, b'V');

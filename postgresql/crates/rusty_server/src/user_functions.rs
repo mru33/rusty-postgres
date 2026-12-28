@@ -11,10 +11,10 @@ use std::collections::BTreeMap;
 
 use rusty_catalog::Catalog;
 use rusty_sql::ast::{
-    Expr, ExprKind, FromItem, FromRelation, FunctionArg, FunctionCall, GroupByItem,
-    GroupByItemKind, InsertSource, JoinConstraint, MergeAction, ObjectName, SelectBody,
-    SelectItem, SelectItemKind, SelectStmt, Statement, TypeName, WithClause, WindowRef,
-    WindowSpec,
+    Alias, ColumnRef, Expr, ExprKind, FromItem, FromRelation, FunctionArg, FunctionCall,
+    GroupByItem, GroupByItemKind, Ident, InsertSource, JoinConstraint, MergeAction, ObjectName,
+    SelectBody, SelectItem, SelectItemKind, SelectStmt, Statement, TypeName, WithClause,
+    WindowRef, WindowSpec,
 };
 use rusty_sql::Span;
 use rusty_types::Datum;
@@ -71,6 +71,7 @@ pub(crate) fn expand_statement<'a>(
         catalog,
         options,
     };
+    expander.rewrite_statement_srfs(statement, 0)?;
     walk_statement_mut(statement, &mut |expr| expander.expand_node(expr, 0))
 }
 
@@ -153,6 +154,406 @@ impl Expander<'_, '_> {
             }
         }
         found
+    }
+
+    fn lookup_srf(&self, name: &ObjectName, arg_count: usize) -> Option<FunctionMeta> {
+        self.lookup(name, arg_count)
+            .filter(|meta| meta.returns_set || !meta.returns_table.is_empty())
+    }
+
+    /// Rewrites every `FROM` entry that calls a user-defined set-returning
+    /// function into a subquery over the expanded function body.
+    fn rewrite_statement_srfs(
+        &mut self,
+        statement: &mut Statement,
+        depth: usize,
+    ) -> Result<(), DbError> {
+        match statement {
+            Statement::Select(select) => self.rewrite_select_srfs(select, depth),
+            Statement::Insert(insert) => {
+                if let Some(with) = &mut insert.with {
+                    self.rewrite_with_srfs(with, depth)?;
+                }
+                match &mut insert.source {
+                    InsertSource::Values(rows) => {
+                        for row in rows {
+                            for expr in row {
+                                self.rewrite_expr_srfs(expr, depth)?;
+                            }
+                        }
+                    }
+                    InsertSource::Select(select) => self.rewrite_select_srfs(select, depth)?,
+                    InsertSource::DefaultValues => {}
+                }
+                if let Some(on_conflict) = &mut insert.on_conflict {
+                    if let Some(rusty_sql::ast::ConflictTarget::Expressions(items)) =
+                        &mut on_conflict.target
+                    {
+                        for item in items {
+                            self.rewrite_expr_srfs(&mut item.expr, depth)?;
+                        }
+                    }
+                    if let Some(expr) = &mut on_conflict.target_where {
+                        self.rewrite_expr_srfs(expr, depth)?;
+                    }
+                    match &mut on_conflict.action {
+                        rusty_sql::ast::ConflictAction::DoNothing => {}
+                        rusty_sql::ast::ConflictAction::DoUpdate {
+                            assignments,
+                            where_clause,
+                        } => {
+                            for assignment in assignments {
+                                self.rewrite_assignment_srfs(assignment, depth)?;
+                            }
+                            if let Some(expr) = where_clause {
+                                self.rewrite_expr_srfs(expr, depth)?;
+                            }
+                        }
+                    }
+                }
+                for item in &mut insert.returning {
+                    self.rewrite_select_item_srfs(item, depth)?;
+                }
+                Ok(())
+            }
+            Statement::Update(update) => {
+                if let Some(with) = &mut update.with {
+                    self.rewrite_with_srfs(with, depth)?;
+                }
+                for assignment in &mut update.assignments {
+                    self.rewrite_assignment_srfs(assignment, depth)?;
+                }
+                for item in &mut update.from {
+                    self.rewrite_from_item_srfs(item, depth)?;
+                }
+                if let Some(expr) = &mut update.selection {
+                    self.rewrite_expr_srfs(expr, depth)?;
+                }
+                for item in &mut update.returning {
+                    self.rewrite_select_item_srfs(item, depth)?;
+                }
+                Ok(())
+            }
+            Statement::Delete(delete) => {
+                if let Some(with) = &mut delete.with {
+                    self.rewrite_with_srfs(with, depth)?;
+                }
+                for item in &mut delete.using {
+                    self.rewrite_from_item_srfs(item, depth)?;
+                }
+                if let Some(expr) = &mut delete.selection {
+                    self.rewrite_expr_srfs(expr, depth)?;
+                }
+                for item in &mut delete.returning {
+                    self.rewrite_select_item_srfs(item, depth)?;
+                }
+                Ok(())
+            }
+            Statement::Merge(merge) => {
+                if let Some(with) = &mut merge.with {
+                    self.rewrite_with_srfs(with, depth)?;
+                }
+                self.rewrite_from_relation_srfs(&mut merge.source, depth)?;
+                self.rewrite_expr_srfs(&mut merge.on, depth)?;
+                for when in &mut merge.whens {
+                    if let Some(condition) = &mut when.condition {
+                        self.rewrite_expr_srfs(condition, depth)?;
+                    }
+                    match &mut when.action {
+                        MergeAction::Update { assignments } => {
+                            for assignment in assignments {
+                                self.rewrite_assignment_srfs(assignment, depth)?;
+                            }
+                        }
+                        MergeAction::Insert { values, .. } => {
+                            for value in values {
+                                self.rewrite_expr_srfs(value, depth)?;
+                            }
+                        }
+                        MergeAction::Delete | MergeAction::DoNothing => {}
+                    }
+                }
+                for item in &mut merge.returning {
+                    self.rewrite_select_item_srfs(item, depth)?;
+                }
+                Ok(())
+            }
+            Statement::Explain(explain) => {
+                self.rewrite_statement_srfs(&mut explain.statement, depth)
+            }
+            Statement::Call(call) => {
+                for argument in &mut call.args {
+                    self.rewrite_expr_srfs(argument, depth)?;
+                }
+                Ok(())
+            }
+            Statement::CreateTableAs(create) => {
+                self.rewrite_select_srfs(&mut create.query, depth)
+            }
+            Statement::CreateView(create) => self.rewrite_select_srfs(&mut create.query, depth),
+            Statement::CreateMaterializedView(create) => {
+                self.rewrite_select_srfs(&mut create.query, depth)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn rewrite_with_srfs(&mut self, with: &mut WithClause, depth: usize) -> Result<(), DbError> {
+        for cte in &mut with.ctes {
+            self.rewrite_statement_srfs(&mut cte.query, depth)?;
+        }
+        Ok(())
+    }
+
+    fn rewrite_assignment_srfs(
+        &mut self,
+        assignment: &mut rusty_sql::ast::Assignment,
+        depth: usize,
+    ) -> Result<(), DbError> {
+        for subscript in &mut assignment.subscripts {
+            if let Some(lower) = &mut subscript.lower {
+                self.rewrite_expr_srfs(lower, depth)?;
+            }
+            if let Some(upper) = &mut subscript.upper {
+                self.rewrite_expr_srfs(upper, depth)?;
+            }
+        }
+        self.rewrite_expr_srfs(&mut assignment.value, depth)
+    }
+
+    fn rewrite_select_item_srfs(
+        &mut self,
+        item: &mut SelectItem,
+        depth: usize,
+    ) -> Result<(), DbError> {
+        if let SelectItemKind::Expr(expr) = &mut item.kind {
+            self.rewrite_expr_srfs(expr, depth)?;
+        }
+        Ok(())
+    }
+
+    fn rewrite_select_srfs(
+        &mut self,
+        select: &mut SelectStmt,
+        depth: usize,
+    ) -> Result<(), DbError> {
+        if let Some(with) = &mut select.with {
+            self.rewrite_with_srfs(with, depth)?;
+        }
+        self.rewrite_body_srfs(&mut select.body, depth)?;
+        for item in &mut select.order_by {
+            self.rewrite_expr_srfs(&mut item.expr, depth)?;
+        }
+        if let Some(expr) = &mut select.limit {
+            self.rewrite_expr_srfs(expr, depth)?;
+        }
+        if let Some(expr) = &mut select.offset {
+            self.rewrite_expr_srfs(expr, depth)?;
+        }
+        if let Some(fetch) = &mut select.fetch
+            && let Some(count) = &mut fetch.count
+        {
+            self.rewrite_expr_srfs(count, depth)?;
+        }
+        Ok(())
+    }
+
+    fn rewrite_body_srfs(&mut self, body: &mut SelectBody, depth: usize) -> Result<(), DbError> {
+        match body {
+            SelectBody::Simple(simple) => {
+                if let Some(distinct) = &mut simple.distinct
+                    && let Some(expressions) = &mut distinct.on
+                {
+                    for expr in expressions {
+                        self.rewrite_expr_srfs(expr, depth)?;
+                    }
+                }
+                for item in &mut simple.targets {
+                    self.rewrite_select_item_srfs(item, depth)?;
+                }
+                for item in &mut simple.from {
+                    self.rewrite_from_item_srfs(item, depth)?;
+                }
+                if let Some(expr) = &mut simple.selection {
+                    self.rewrite_expr_srfs(expr, depth)?;
+                }
+                for item in &mut simple.group_by {
+                    walk_group_by_mut(item, &mut |expr| {
+                        self.rewrite_subquery_visit(expr, depth)
+                    })?;
+                }
+                if let Some(expr) = &mut simple.having {
+                    self.rewrite_expr_srfs(expr, depth)?;
+                }
+                for window in &mut simple.window {
+                    walk_window_spec_mut(&mut window.spec, &mut |expr| {
+                        self.rewrite_subquery_visit(expr, depth)
+                    })?;
+                }
+                Ok(())
+            }
+            SelectBody::SetOp(operation) => {
+                self.rewrite_body_srfs(&mut operation.left, depth)?;
+                self.rewrite_body_srfs(&mut operation.right, depth)
+            }
+            SelectBody::Nested(select) => self.rewrite_select_srfs(select, depth),
+            SelectBody::Values { rows, .. } => {
+                for row in rows {
+                    for expr in row {
+                        self.rewrite_expr_srfs(expr, depth)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn rewrite_from_item_srfs(
+        &mut self,
+        item: &mut FromItem,
+        depth: usize,
+    ) -> Result<(), DbError> {
+        self.rewrite_from_relation_srfs(&mut item.relation, depth)?;
+        for join in &mut item.joins {
+            self.rewrite_from_relation_srfs(&mut join.relation, depth)?;
+            if let JoinConstraint::On(expr) = &mut join.constraint {
+                self.rewrite_expr_srfs(expr, depth)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rewrite_from_relation_srfs(
+        &mut self,
+        relation: &mut FromRelation,
+        depth: usize,
+    ) -> Result<(), DbError> {
+        match relation {
+            FromRelation::Table { .. } => Ok(()),
+            FromRelation::Subquery { query, .. } => self.rewrite_select_srfs(query, depth),
+            FromRelation::Function {
+                call,
+                with_ordinality,
+                lateral,
+                alias,
+            } => {
+                let user_srf = match &call.kind {
+                    ExprKind::Function(func_call) => self
+                        .lookup_srf(&func_call.name, func_call.args.len())
+                        .map(|meta| (meta, func_call.clone())),
+                    _ => None,
+                };
+                let Some((meta, func_call)) = user_srf else {
+                    return self.rewrite_expr_srfs(call, depth);
+                };
+                if *with_ordinality {
+                    return Err(DbError::feature_not_supported(
+                        "WITH ORDINALITY on user-defined functions",
+                    ));
+                }
+                if depth >= MAX_FUNCTION_DEPTH {
+                    return Err(DbError::new("54001", "stack depth limit exceeded"));
+                }
+                let query = self.expand_from_srf(&meta, &func_call)?;
+                let span = call.span;
+                let original_lateral = *lateral;
+                let existing_alias = alias.clone();
+                let uses_outer = func_call.args.iter().any(|argument| {
+                    let FunctionArg::Expr(expr) = argument;
+                    let param_count = self.options.as_ref().map_or(0, |o| o.params.len());
+                    !is_constant_argument(expr, param_count)
+                });
+                let effective_alias = existing_alias.unwrap_or_else(|| Alias {
+                    name: Ident {
+                        value: meta.entry.name.clone(),
+                        quoted: false,
+                        span,
+                    },
+                    columns: Vec::new(),
+                    span,
+                });
+                *relation = FromRelation::Subquery {
+                    query: Box::new(query),
+                    lateral: original_lateral || uses_outer,
+                    alias: Some(effective_alias),
+                };
+                if let FromRelation::Subquery { query, .. } = relation {
+                    self.rewrite_select_srfs(query, depth + 1)?;
+                }
+                Ok(())
+            }
+            FromRelation::TableSample {
+                relation,
+                percent,
+                repeatable,
+                ..
+            } => {
+                self.rewrite_from_relation_srfs(relation, depth)?;
+                self.rewrite_expr_srfs(percent, depth)?;
+                if let Some(expr) = repeatable {
+                    self.rewrite_expr_srfs(expr, depth)?;
+                }
+                Ok(())
+            }
+            FromRelation::RowsFrom { functions, .. } => {
+                for call in functions {
+                    self.rewrite_expr_srfs(call, depth)?;
+                }
+                Ok(())
+            }
+            FromRelation::Join { item, .. } => self.rewrite_from_item_srfs(item, depth),
+        }
+    }
+
+    fn rewrite_expr_srfs(&mut self, expr: &mut Expr, depth: usize) -> Result<(), DbError> {
+        walk_expr_mut(expr, &mut |node| self.rewrite_subquery_visit(node, depth))
+    }
+
+    fn rewrite_subquery_visit(&mut self, node: &mut Expr, depth: usize) -> Result<(), DbError> {
+        match &mut node.kind {
+            ExprKind::Subquery(select)
+            | ExprKind::Exists(select)
+            | ExprKind::ArraySubquery(select) => self.rewrite_select_srfs(select, depth),
+            ExprKind::InSubquery { subquery, .. } => self.rewrite_select_srfs(subquery, depth),
+            _ => Ok(()),
+        }
+    }
+
+    fn expand_from_srf(
+        &mut self,
+        meta: &FunctionMeta,
+        call: &FunctionCall,
+    ) -> Result<SelectStmt, DbError> {
+        if meta.language.eq_ignore_ascii_case("plpgsql") {
+            return Err(DbError::feature_not_supported(
+                "PL/pgSQL set-returning functions in FROM",
+            ));
+        }
+        if !meta.language.eq_ignore_ascii_case("sql") {
+            return Err(DbError::feature_not_supported(&format!(
+                "functions in language \"{}\"",
+                meta.language
+            )));
+        }
+        let body = meta.body.as_deref().unwrap_or(&meta.entry.source);
+        let mut select = parse_sql_function_body(body)?;
+        let args: Vec<Expr> = call
+            .args
+            .iter()
+            .map(|FunctionArg::Expr(argument)| argument.clone())
+            .collect();
+        substitute_parameters(&mut select, meta, &args)?;
+        if !meta.returns_table.is_empty() {
+            let names: Vec<String> = meta
+                .returns_table
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect();
+            apply_srf_column_names(&mut select, &names, true)?;
+        } else {
+            apply_srf_column_names(&mut select, &[meta.entry.name.clone()], false)?;
+        }
+        Ok(select)
     }
 
     fn expand_call(
@@ -461,6 +862,179 @@ fn substitute_parameters(
         }
         Ok(())
     })
+}
+
+/// Substitutes function parameter references in any statement, used by SQL
+/// procedures called through `CALL` with arguments.
+pub(crate) fn substitute_statement_parameters(
+    statement: &mut Statement,
+    meta: &FunctionMeta,
+    args: &[Expr],
+) -> Result<(), DbError> {
+    let mut named: Vec<(String, Expr)> = Vec::new();
+    let mut arg_index = 0usize;
+    for (index, name) in meta.arg_names.iter().enumerate() {
+        let mode = meta.arg_modes.get(index).map(String::as_str).unwrap_or("i");
+        if mode == "o" {
+            continue;
+        }
+        if let Some(argument) = args.get(arg_index)
+            && !name.is_empty()
+        {
+            named.push((name.clone(), argument.clone()));
+        }
+        arg_index += 1;
+    }
+    let positional: Vec<Expr> = args.to_vec();
+    walk_statement_mut(statement, &mut |expr| {
+        match &expr.kind {
+            ExprKind::ColumnRef(reference) if reference.parts.len() == 1 => {
+                let column_name = &reference.parts[0].value;
+                if let Some((_, argument)) =
+                    named.iter().find(|(param_name, _)| param_name == column_name)
+                {
+                    expr.kind = ExprKind::Nested(Box::new(argument.clone()));
+                }
+            }
+            ExprKind::Parameter(index) => {
+                let position = usize::try_from(*index)
+                    .ok()
+                    .and_then(|value| value.checked_sub(1));
+                if let Some(argument) = position.and_then(|position| positional.get(position)) {
+                    expr.kind = ExprKind::Nested(Box::new(argument.clone()));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
+/// Replaces `$n` parameter references with literal values, used by the SPI
+/// execution of PL/pgSQL statements whose parameters are already bound.
+pub(crate) fn substitute_parameter_datums(
+    statement: &mut Statement,
+    params: &[Datum],
+) -> Result<(), DbError> {
+    walk_statement_mut(statement, &mut |expr| {
+        if let ExprKind::Parameter(index) = &expr.kind {
+            let position = usize::try_from(*index)
+                .ok()
+                .and_then(|value| value.checked_sub(1));
+            if let Some(datum) = position.and_then(|position| params.get(position)) {
+                expr.kind = datum_expr(datum).kind;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Applies the output column names of a set-returning function to its body.
+fn apply_srf_column_names(
+    select: &mut SelectStmt,
+    names: &[String],
+    overwrite: bool,
+) -> Result<(), DbError> {
+    apply_srf_column_names_to_body(&mut select.body, names, overwrite)
+}
+
+fn apply_srf_column_names_to_body(
+    body: &mut SelectBody,
+    names: &[String],
+    overwrite: bool,
+) -> Result<(), DbError> {
+    match body {
+        SelectBody::Simple(simple) => {
+            for (index, item) in simple.targets.iter_mut().enumerate() {
+                let Some(name) = names.get(index) else {
+                    break;
+                };
+                if matches!(item.kind, SelectItemKind::Wildcard { .. }) {
+                    continue;
+                }
+                if overwrite || item.alias.is_none() {
+                    item.alias = Some(Ident {
+                        value: name.clone(),
+                        quoted: false,
+                        span: item.span,
+                    });
+                }
+            }
+            Ok(())
+        }
+        SelectBody::SetOp(operation) => {
+            apply_srf_column_names_to_body(&mut operation.left, names, overwrite)?;
+            apply_srf_column_names_to_body(&mut operation.right, names, overwrite)
+        }
+        SelectBody::Nested(select) => apply_srf_column_names_to_body(&mut select.body, names, overwrite),
+        SelectBody::Values { rows, span } => {
+            let span = *span;
+            let rows = std::mem::take(rows);
+            let inner = SelectStmt {
+                with: None,
+                body: SelectBody::Values { rows, span },
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                fetch: None,
+                locking: Vec::new(),
+                span,
+            };
+            let alias_ident = Ident {
+                value: "_rusty_srf_values".to_owned(),
+                quoted: false,
+                span,
+            };
+            let mut targets = Vec::with_capacity(names.len());
+            for (index, name) in names.iter().enumerate() {
+                targets.push(SelectItem {
+                    kind: SelectItemKind::Expr(Expr {
+                        kind: ExprKind::ColumnRef(ColumnRef {
+                            parts: vec![
+                                alias_ident.clone(),
+                                Ident {
+                                    value: format!("column{}", index + 1),
+                                    quoted: false,
+                                    span,
+                                },
+                            ],
+                        }),
+                        span,
+                    }),
+                    alias: Some(Ident {
+                        value: name.clone(),
+                        quoted: false,
+                        span,
+                    }),
+                    span,
+                });
+            }
+            *body = SelectBody::Simple(Box::new(rusty_sql::ast::SimpleSelect {
+                distinct: None,
+                targets,
+                into: None,
+                from: vec![FromItem {
+                    relation: FromRelation::Subquery {
+                        query: Box::new(inner),
+                        lateral: false,
+                        alias: Some(Alias {
+                            name: alias_ident,
+                            columns: Vec::new(),
+                            span,
+                        }),
+                    },
+                    joins: Vec::new(),
+                    span,
+                }],
+                selection: None,
+                group_by: Vec::new(),
+                having: None,
+                window: Vec::new(),
+                span,
+            }));
+            Ok(())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

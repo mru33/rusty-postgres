@@ -2930,10 +2930,28 @@ impl Deparser {
             self.function_parameter(parameter);
         }
         self.push_char(')');
-        if let Some(returns) = &create.returns {
+        if !create.returns_table.is_empty() {
             self.space();
             self.kw("RETURNS");
             self.space();
+            self.kw("TABLE");
+            self.space();
+            self.push_char('(');
+            for (index, column) in create.returns_table.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.column_def(column);
+            }
+            self.push_char(')');
+        } else if let Some(returns) = &create.returns {
+            self.space();
+            self.kw("RETURNS");
+            self.space();
+            if create.returns_set {
+                self.kw("SETOF");
+                self.space();
+            }
             self.type_name(returns);
         }
         if let Some(language) = &create.language {
