@@ -109,6 +109,9 @@ use crate::guc::GucMap;
 use crate::state::SessionState;
 use crate::stats::{self, StatsHandle};
 
+#[path = "view_dml.rs"]
+mod view_dml;
+
 /// Catalog metadata file for user relations, stored in `global/`.
 const RELATIONS_FILE: &str = "relations.catalog";
 /// File holding the next transaction id, stored in `global/`.
@@ -16695,6 +16698,36 @@ impl EngineInner {
         database: &str,
         command_counter: &mut u32,
     ) -> Result<QueryResult, DbError> {
+        if let Some(outcome) = self.handle_view_dml(
+            statement,
+            params,
+            snapshot,
+            xid,
+            command_id,
+            batch_size,
+            session_id,
+            access_method,
+            user,
+            database,
+            command_counter,
+        )? {
+            return match outcome {
+                view_dml::ViewDmlOutcome::Executed(result) => Ok(result),
+                view_dml::ViewDmlOutcome::Rewritten(rewritten) => self.modify(
+                    &rewritten,
+                    params,
+                    snapshot,
+                    xid,
+                    command_id,
+                    batch_size,
+                    session_id,
+                    access_method,
+                    user,
+                    database,
+                    command_counter,
+                ),
+            };
+        }
         self.reject_system_modification(statement)?;
         self.check_identity_insert(statement)?;
         if let Statement::Update(update) = statement {
