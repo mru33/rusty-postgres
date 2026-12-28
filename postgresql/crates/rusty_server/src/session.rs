@@ -2742,7 +2742,7 @@ impl Session {
             }
             TransactionKind::Commit => self.end_transaction(engine, true),
             TransactionKind::Rollback => self.end_transaction(engine, false),
-            TransactionKind::Savepoint => self.create_savepoint(transaction),
+            TransactionKind::Savepoint => self.create_savepoint(engine, transaction),
             TransactionKind::Release => self.release_savepoint(transaction),
             TransactionKind::RollbackTo => self.rollback_to_savepoint(engine, transaction),
         }
@@ -2814,6 +2814,7 @@ impl Session {
 
     fn create_savepoint(
         &mut self,
+        engine: &Engine,
         transaction: &rusty_sql::ast::TransactionStmt,
     ) -> Result<QueryResult, DbError> {
         self.require_transaction("SAVEPOINT")?;
@@ -2822,6 +2823,7 @@ impl Session {
             .as_ref()
             .map(|ident| ident.value.clone())
             .ok_or_else(|| DbError::new(sqlstate::SYNTAX_ERROR, "SAVEPOINT requires a name"))?;
+        engine.snapshot_savepoint(&self.txn, self.txn.command_id)?;
         self.txn.savepoints.begin(
             name,
             self.txn.command_id,
