@@ -32,7 +32,8 @@ use rusty_types::datum::Datum;
 use rusty_types::oid::{
     OID_BIT, OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2,
     OID_INT4, OID_INT8, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_JSONPATH, OID_MACADDR,
-    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_REGCLASS, OID_TEXT, OID_TIME,
+    OID_TIMESTAMP,
     OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XML,
 };
 
@@ -3957,6 +3958,7 @@ fn resolve_type_name(type_name: &TypeName) -> Result<u32, PlannerError> {
         "interval" => Some(OID_INTERVAL),
         "bytea" => Some(OID_BYTEA),
         "oid" => Some(OID_OID),
+        "regclass" => Some(OID_REGCLASS),
         "inet" => Some(OID_INET),
         "cidr" => Some(OID_CIDR),
         "macaddr" => Some(OID_MACADDR),

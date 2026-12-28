@@ -77,7 +77,7 @@ use rusty_sql::ast::{
     CreateSubscriptionStmt, CreateTableAsStmt, CreateTableStmt, CreateTablespaceStmt, AlterTablespaceStmt, AlterTablespaceAction,
     CreateTransformStmt, CreateTriggerStmt, CreateTypeStmt, CreateViewStmt, DoStmt, DropObjectType, DropStmt, Expr,
     ExprKind, FromItem, FromRelation, FunctionParamMode, GrantObjects, GrantStmt, GrantTarget, IndexColumn,
-    InsertSource, ObjectName, PolicyCommand, RoleSpec,
+    InsertSource, Literal, ObjectName, PolicyCommand, RoleSpec,
     PublicationTarget, RawOption, RoleOption, SelectBody, SelectStmt, SequenceOptionKind,
     Statement, TruncateStmt, LockStmt, TypeName, VacuumStmt,
 };
@@ -184,6 +184,15 @@ impl TxnContext {
     }
 }
 
+/// Per-session sequence state used by `currval` and `lastval`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SequenceSessionState {
+    /// Last value returned by `nextval` for each sequence OID.
+    pub values: BTreeMap<u32, i64>,
+    /// Most recent value returned by `nextval` in the session.
+    pub last_value: Option<i64>,
+}
+
 /// The shared engine of one server.
 ///
 /// The engine state is owned by a dedicated thread because the commit log's
@@ -277,6 +286,8 @@ struct EngineInner {
     active: BTreeSet<u32>,
     temporary: BTreeMap<i32, BTreeSet<u32>>,
     temp_namespaces: BTreeMap<i32, String>,
+    /// Per-session sequence values for `currval` and `lastval`.
+    sequence_sessions: BTreeMap<i32, SequenceSessionState>,
     next_xid_path: PathBuf,
     relations_path: PathBuf,
     ddl_path: PathBuf,
@@ -494,6 +505,7 @@ impl Engine {
             active: BTreeSet::new(),
             temporary: BTreeMap::new(),
             temp_namespaces: BTreeMap::new(),
+            sequence_sessions: BTreeMap::new(),
             next_xid_path,
             relations_path,
             ddl_path,
@@ -4486,7 +4498,18 @@ impl EngineInner {
             Expr { kind: ExprKind::Default, span }
         };
 
-        if insert.columns.is_empty() {
+        if matches!(insert.source, InsertSource::DefaultValues) {
+            // Expand DEFAULT VALUES to an explicit row using column defaults.
+            insert.columns = attrs
+                .iter()
+                .map(|attr| rusty_sql::ast::Ident { value: attr.name.clone(), quoted: false, span: insert.span })
+                .collect();
+            let row: Vec<Expr> = attrs
+                .iter()
+                .map(|attr| default_expr_for(attr, insert.span))
+                .collect();
+            insert.source = InsertSource::Values(vec![row]);
+        } else if insert.columns.is_empty() {
             if let InsertSource::Values(rows) = &mut insert.source {
                 for row in rows.iter_mut() {
                     while row.len() < attrs.len() {
@@ -4544,17 +4567,6 @@ impl EngineInner {
                     }
                 }
             }
-        } else if matches!(insert.source, InsertSource::DefaultValues) {
-            // Expand DEFAULT VALUES to an explicit row using column defaults.
-            insert.columns = attrs
-                .iter()
-                .map(|attr| rusty_sql::ast::Ident { value: attr.name.clone(), quoted: false, span: insert.span })
-                .collect();
-            let row: Vec<Expr> = attrs
-                .iter()
-                .map(|attr| default_expr_for(attr, insert.span))
-                .collect();
-            insert.source = InsertSource::Values(vec![row]);
         }
         Ok(Statement::Insert(insert))
     }
@@ -4857,6 +4869,7 @@ impl EngineInner {
     }
 
     fn drop_temporary(&mut self, session_id: i32) -> Result<(), DbError> {
+        self.sequence_sessions.remove(&session_id);
         let Some(oids) = self.temporary.remove(&session_id) else {
             return Ok(());
         };
@@ -11352,7 +11365,8 @@ impl EngineInner {
         batch_size: usize,
         session_id: i32,
     ) -> Result<Vec<Vec<Datum>>, DbError> {
-        let plan = self.plan(&Statement::Select(query.clone()), session_id)?;
+        let query = self.rewrite_sequence_statement(&Statement::Select(query.clone()), session_id)?;
+        let plan = self.plan(&query, session_id)?;
         let (batches, _) = self.execute_plan(
             &plan,
             &[],
@@ -11980,6 +11994,689 @@ impl EngineInner {
         Ok(QueryResult::command("ALTER SEQUENCE"))
     }
 
+    /// Rewrites sequence function calls in a statement into literal values.
+    ///
+    /// The executor has no access to the engine's mutable DDL state, so
+    /// sequence calls are evaluated here, before planning, and replaced by a
+    /// `bigint` constant. `session_id` keys the per-session values used by
+    /// `currval` and `lastval`.
+    fn rewrite_sequence_statement(
+        &mut self,
+        statement: &Statement,
+        session_id: i32,
+    ) -> Result<Statement, DbError> {
+        let mut statement = statement.clone();
+        self.rewrite_sequence_in_statement(&mut statement, session_id)?;
+        Ok(statement)
+    }
+
+    fn rewrite_sequence_in_statement(
+        &mut self,
+        statement: &mut Statement,
+        session_id: i32,
+    ) -> Result<(), DbError> {
+        match statement {
+            Statement::Select(select) => self.rewrite_sequence_in_select(select, session_id),
+            Statement::Insert(insert) => {
+                if let Some(with) = &mut insert.with {
+                    self.rewrite_sequence_in_with(with, session_id)?;
+                }
+                match &mut insert.source {
+                    InsertSource::Values(rows) => {
+                        for row in rows {
+                            for expr in row {
+                                self.rewrite_sequence_in_expr(expr, session_id)?;
+                            }
+                        }
+                    }
+                    InsertSource::Select(select) => {
+                        self.rewrite_sequence_in_select(select, session_id)?;
+                    }
+                    InsertSource::DefaultValues => {}
+                }
+                if let Some(conflict) = &mut insert.on_conflict {
+                    if let Some(target_where) = &mut conflict.target_where {
+                        self.rewrite_sequence_in_expr(target_where, session_id)?;
+                    }
+                    match &mut conflict.action {
+                        rusty_sql::ast::ConflictAction::DoNothing => {}
+                        rusty_sql::ast::ConflictAction::DoUpdate {
+                            assignments,
+                            where_clause,
+                        } => {
+                            for assignment in assignments {
+                                self.rewrite_sequence_in_expr(&mut assignment.value, session_id)?;
+                            }
+                            if let Some(where_clause) = where_clause {
+                                self.rewrite_sequence_in_expr(where_clause, session_id)?;
+                            }
+                        }
+                    }
+                }
+                self.rewrite_sequence_in_targets(&mut insert.returning, session_id)
+            }
+            Statement::Update(update) => {
+                if let Some(with) = &mut update.with {
+                    self.rewrite_sequence_in_with(with, session_id)?;
+                }
+                for assignment in &mut update.assignments {
+                    self.rewrite_sequence_in_expr(&mut assignment.value, session_id)?;
+                    for subscript in &mut assignment.subscripts {
+                        if let Some(lower) = &mut subscript.lower {
+                            self.rewrite_sequence_in_expr(lower, session_id)?;
+                        }
+                        if let Some(upper) = &mut subscript.upper {
+                            self.rewrite_sequence_in_expr(upper, session_id)?;
+                        }
+                    }
+                }
+                for item in &mut update.from {
+                    self.rewrite_sequence_in_from_item(item, session_id)?;
+                }
+                if let Some(selection) = &mut update.selection {
+                    self.rewrite_sequence_in_expr(selection, session_id)?;
+                }
+                self.rewrite_sequence_in_targets(&mut update.returning, session_id)
+            }
+            Statement::Delete(delete) => {
+                if let Some(with) = &mut delete.with {
+                    self.rewrite_sequence_in_with(with, session_id)?;
+                }
+                for item in &mut delete.using {
+                    self.rewrite_sequence_in_from_item(item, session_id)?;
+                }
+                if let Some(selection) = &mut delete.selection {
+                    self.rewrite_sequence_in_expr(selection, session_id)?;
+                }
+                self.rewrite_sequence_in_targets(&mut delete.returning, session_id)
+            }
+            Statement::Merge(merge) => {
+                if let Some(with) = &mut merge.with {
+                    self.rewrite_sequence_in_with(with, session_id)?;
+                }
+                self.rewrite_sequence_in_from_relation(&mut merge.source, session_id)?;
+                self.rewrite_sequence_in_expr(&mut merge.on, session_id)?;
+                for when in &mut merge.whens {
+                    if let Some(condition) = &mut when.condition {
+                        self.rewrite_sequence_in_expr(condition, session_id)?;
+                    }
+                    match &mut when.action {
+                        rusty_sql::ast::MergeAction::Update { assignments } => {
+                            for assignment in assignments {
+                                self.rewrite_sequence_in_expr(&mut assignment.value, session_id)?;
+                            }
+                        }
+                        rusty_sql::ast::MergeAction::Insert { values, .. } => {
+                            for value in values {
+                                self.rewrite_sequence_in_expr(value, session_id)?;
+                            }
+                        }
+                        rusty_sql::ast::MergeAction::Delete
+                        | rusty_sql::ast::MergeAction::DoNothing => {}
+                    }
+                }
+                self.rewrite_sequence_in_targets(&mut merge.returning, session_id)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn rewrite_sequence_in_with(
+        &mut self,
+        with: &mut rusty_sql::ast::WithClause,
+        session_id: i32,
+    ) -> Result<(), DbError> {
+        for cte in &mut with.ctes {
+            self.rewrite_sequence_in_statement(&mut cte.query, session_id)?;
+        }
+        Ok(())
+    }
+
+    fn rewrite_sequence_in_select(
+        &mut self,
+        select: &mut SelectStmt,
+        session_id: i32,
+    ) -> Result<(), DbError> {
+        if let Some(with) = &mut select.with {
+            self.rewrite_sequence_in_with(with, session_id)?;
+        }
+        self.rewrite_sequence_in_body(&mut select.body, session_id)?;
+        for item in &mut select.order_by {
+            self.rewrite_sequence_in_expr(&mut item.expr, session_id)?;
+        }
+        if let Some(limit) = &mut select.limit {
+            self.rewrite_sequence_in_expr(limit, session_id)?;
+        }
+        if let Some(offset) = &mut select.offset {
+            self.rewrite_sequence_in_expr(offset, session_id)?;
+        }
+        if let Some(fetch) = &mut select.fetch
+            && let Some(count) = &mut fetch.count
+        {
+            self.rewrite_sequence_in_expr(count, session_id)?;
+        }
+        Ok(())
+    }
+
+    fn rewrite_sequence_in_body(
+        &mut self,
+        body: &mut SelectBody,
+        session_id: i32,
+    ) -> Result<(), DbError> {
+        match body {
+            SelectBody::Simple(simple) => {
+                for target in &mut simple.targets {
+                    if let rusty_sql::ast::SelectItemKind::Expr(expr) = &mut target.kind {
+                        self.rewrite_sequence_in_expr(expr, session_id)?;
+                    }
+                }
+                for item in &mut simple.from {
+                    self.rewrite_sequence_in_from_item(item, session_id)?;
+                }
+                if let Some(selection) = &mut simple.selection {
+                    self.rewrite_sequence_in_expr(selection, session_id)?;
+                }
+                for item in &mut simple.group_by {
+                    self.rewrite_sequence_in_group_by(item, session_id)?;
+                }
+                if let Some(having) = &mut simple.having {
+                    self.rewrite_sequence_in_expr(having, session_id)?;
+                }
+                for window in &mut simple.window {
+                    self.rewrite_sequence_in_window(&mut window.spec, session_id)?;
+                }
+                Ok(())
+            }
+            SelectBody::SetOp(set_op) => {
+                self.rewrite_sequence_in_body(&mut set_op.left, session_id)?;
+                self.rewrite_sequence_in_body(&mut set_op.right, session_id)
+            }
+            SelectBody::Nested(select) => self.rewrite_sequence_in_select(select, session_id),
+            SelectBody::Values { rows, .. } => {
+                for row in rows {
+                    for expr in row {
+                        self.rewrite_sequence_in_expr(expr, session_id)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn rewrite_sequence_in_targets(
+        &mut self,
+        targets: &mut [rusty_sql::ast::SelectItem],
+        session_id: i32,
+    ) -> Result<(), DbError> {
+        for target in targets {
+            if let rusty_sql::ast::SelectItemKind::Expr(expr) = &mut target.kind {
+                self.rewrite_sequence_in_expr(expr, session_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rewrite_sequence_in_group_by(
+        &mut self,
+        item: &mut rusty_sql::ast::GroupByItem,
+        session_id: i32,
+    ) -> Result<(), DbError> {
+        match &mut item.kind {
+            rusty_sql::ast::GroupByItemKind::Expr(expr) => {
+                self.rewrite_sequence_in_expr(expr, session_id)
+            }
+            rusty_sql::ast::GroupByItemKind::GroupingSets(items)
+            | rusty_sql::ast::GroupByItemKind::Rollup(items)
+            | rusty_sql::ast::GroupByItemKind::Cube(items) => {
+                for item in items {
+                    self.rewrite_sequence_in_group_by(item, session_id)?;
+                }
+                Ok(())
+            }
+            rusty_sql::ast::GroupByItemKind::Empty => Ok(()),
+        }
+    }
+
+    fn rewrite_sequence_in_window(
+        &mut self,
+        window: &mut rusty_sql::ast::WindowSpec,
+        session_id: i32,
+    ) -> Result<(), DbError> {
+        for expr in &mut window.partition_by {
+            self.rewrite_sequence_in_expr(expr, session_id)?;
+        }
+        for item in &mut window.order_by {
+            self.rewrite_sequence_in_expr(&mut item.expr, session_id)?;
+        }
+        Ok(())
+    }
+
+    fn rewrite_sequence_in_from_item(
+        &mut self,
+        item: &mut rusty_sql::ast::FromItem,
+        session_id: i32,
+    ) -> Result<(), DbError> {
+        self.rewrite_sequence_in_from_relation(&mut item.relation, session_id)?;
+        for join in &mut item.joins {
+            self.rewrite_sequence_in_from_relation(&mut join.relation, session_id)?;
+            if let rusty_sql::ast::JoinConstraint::On(condition) = &mut join.constraint {
+                self.rewrite_sequence_in_expr(condition, session_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rewrite_sequence_in_from_relation(
+        &mut self,
+        relation: &mut FromRelation,
+        session_id: i32,
+    ) -> Result<(), DbError> {
+        match relation {
+            FromRelation::Table { .. } => Ok(()),
+            FromRelation::Subquery { query, .. } => {
+                self.rewrite_sequence_in_select(query, session_id)
+            }
+            FromRelation::Function { call, .. } => {
+                self.rewrite_sequence_in_expr(call, session_id)
+            }
+            FromRelation::TableSample {
+                relation,
+                percent,
+                repeatable,
+                ..
+            } => {
+                self.rewrite_sequence_in_from_relation(relation, session_id)?;
+                self.rewrite_sequence_in_expr(percent, session_id)?;
+                if let Some(repeatable) = repeatable {
+                    self.rewrite_sequence_in_expr(repeatable, session_id)?;
+                }
+                Ok(())
+            }
+            FromRelation::RowsFrom { functions, .. } => {
+                for call in functions {
+                    self.rewrite_sequence_in_expr(call, session_id)?;
+                }
+                Ok(())
+            }
+            FromRelation::Join { item, .. } => self.rewrite_sequence_in_from_item(item, session_id),
+        }
+    }
+
+    fn rewrite_sequence_in_expr(
+        &mut self,
+        expr: &mut Expr,
+        session_id: i32,
+    ) -> Result<(), DbError> {
+        let sequence_call = match &mut expr.kind {
+            ExprKind::Function(call) => {
+                for arg in &mut call.args {
+                    let rusty_sql::ast::FunctionArg::Expr(arg_expr) = arg;
+                    self.rewrite_sequence_in_expr(arg_expr, session_id)?;
+                }
+                for item in &mut call.order_by {
+                    self.rewrite_sequence_in_expr(&mut item.expr, session_id)?;
+                }
+                for item in &mut call.within_group {
+                    self.rewrite_sequence_in_expr(&mut item.expr, session_id)?;
+                }
+                if let Some(filter) = &mut call.filter {
+                    self.rewrite_sequence_in_expr(filter, session_id)?;
+                }
+                if let Some(over) = &mut call.over
+                    && let rusty_sql::ast::WindowRef::Spec(spec) = over.as_mut()
+                {
+                    self.rewrite_sequence_in_window(spec, session_id)?;
+                }
+                let name = call
+                    .name
+                    .parts
+                    .last()
+                    .map(|ident| ident.value.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if is_sequence_function(&name) {
+                    Some((name, call.args.clone()))
+                } else {
+                    None
+                }
+            }
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::IsNull { expr: inner, .. }
+            | ExprKind::IsBool { expr: inner, .. }
+            | ExprKind::FieldAccess { expr: inner, .. }
+            | ExprKind::Collate { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Nested(inner) => {
+                self.rewrite_sequence_in_expr(inner, session_id)?;
+                None
+            }
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::IsDistinctFrom { left, right, .. }
+            | ExprKind::NullIf { left, right } => {
+                self.rewrite_sequence_in_expr(left, session_id)?;
+                self.rewrite_sequence_in_expr(right, session_id)?;
+                None
+            }
+            ExprKind::Between {
+                expr: inner,
+                low,
+                high,
+                ..
+            } => {
+                self.rewrite_sequence_in_expr(inner, session_id)?;
+                self.rewrite_sequence_in_expr(low, session_id)?;
+                self.rewrite_sequence_in_expr(high, session_id)?;
+                None
+            }
+            ExprKind::InList { expr: inner, list, .. } => {
+                self.rewrite_sequence_in_expr(inner, session_id)?;
+                for item in list {
+                    self.rewrite_sequence_in_expr(item, session_id)?;
+                }
+                None
+            }
+            ExprKind::InSubquery {
+                expr: inner,
+                subquery,
+                ..
+            } => {
+                self.rewrite_sequence_in_expr(inner, session_id)?;
+                self.rewrite_sequence_in_select(subquery, session_id)?;
+                None
+            }
+            ExprKind::Like {
+                expr: inner,
+                pattern,
+                escape,
+                ..
+            } => {
+                self.rewrite_sequence_in_expr(inner, session_id)?;
+                self.rewrite_sequence_in_expr(pattern, session_id)?;
+                if let Some(escape) = escape {
+                    self.rewrite_sequence_in_expr(escape, session_id)?;
+                }
+                None
+            }
+            ExprKind::Case(case) => {
+                if let Some(operand) = &mut case.operand {
+                    self.rewrite_sequence_in_expr(operand, session_id)?;
+                }
+                for when in &mut case.whens {
+                    self.rewrite_sequence_in_expr(&mut when.condition, session_id)?;
+                    self.rewrite_sequence_in_expr(&mut when.result, session_id)?;
+                }
+                if let Some(otherwise) = &mut case.else_result {
+                    self.rewrite_sequence_in_expr(otherwise, session_id)?;
+                }
+                None
+            }
+            ExprKind::Subscript {
+                expr: inner,
+                lower,
+                upper,
+                ..
+            } => {
+                self.rewrite_sequence_in_expr(inner, session_id)?;
+                if let Some(lower) = lower {
+                    self.rewrite_sequence_in_expr(lower, session_id)?;
+                }
+                if let Some(upper) = upper {
+                    self.rewrite_sequence_in_expr(upper, session_id)?;
+                }
+                None
+            }
+            ExprKind::Coalesce(items)
+            | ExprKind::Greatest(items)
+            | ExprKind::Least(items)
+            | ExprKind::Grouping(items)
+            | ExprKind::Array(items)
+            | ExprKind::Row(items) => {
+                for item in items {
+                    self.rewrite_sequence_in_expr(item, session_id)?;
+                }
+                None
+            }
+            ExprKind::ArraySubquery(subquery)
+            | ExprKind::Subquery(subquery)
+            | ExprKind::Exists(subquery) => {
+                self.rewrite_sequence_in_select(subquery, session_id)?;
+                None
+            }
+            ExprKind::AnyAll(anyall) => {
+                self.rewrite_sequence_in_expr(&mut anyall.left, session_id)?;
+                match &mut anyall.right {
+                    rusty_sql::ast::AnyAllRight::Array(expr) => {
+                        self.rewrite_sequence_in_expr(expr, session_id)?;
+                    }
+                    rusty_sql::ast::AnyAllRight::Subquery(select) => {
+                        self.rewrite_sequence_in_select(select, session_id)?;
+                    }
+                }
+                None
+            }
+            ExprKind::Interval(interval) => {
+                if let Some(precision) = &mut interval.precision {
+                    self.rewrite_sequence_in_expr(precision, session_id)?;
+                }
+                None
+            }
+            ExprKind::JsonFunction(function) => {
+                self.rewrite_sequence_in_expr(&mut function.context, session_id)?;
+                self.rewrite_sequence_in_expr(&mut function.path, session_id)?;
+                None
+            }
+            ExprKind::JsonTable(table) => {
+                self.rewrite_sequence_in_expr(&mut table.context, session_id)?;
+                self.rewrite_sequence_in_expr(&mut table.path, session_id)?;
+                for column in &mut table.columns {
+                    if let Some(path) = &mut column.path {
+                        self.rewrite_sequence_in_expr(path, session_id)?;
+                    }
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some((name, args)) = sequence_call
+            && let Some(value) = self.eval_sequence_call(&name, &args, session_id)?
+        {
+            expr.kind = sequence_value_literal(value, expr.span);
+        }
+        Ok(())
+    }
+
+    /// Resolves a sequence reference to its relation metadata, checking that
+    /// it is actually a sequence.
+    fn resolve_sequence_relation(&self, target: &SequenceTarget) -> Result<Relation, DbError> {
+        let relation = match target {
+            SequenceTarget::Name(text) => {
+                let name = parse_sequence_name(text);
+                self.resolve_relation(&name)?.clone()
+            }
+            SequenceTarget::Oid(value) => self
+                .catalog
+                .relation_by_oid(Oid::new(*value))
+                .map_err(|_| undefined_relation(&value.to_string()))?
+                .clone(),
+        };
+        if relation.relkind != RelKind::Sequence {
+            return Err(DbError::new(
+                "42809",
+                format!("\"{}\" is not a sequence", relation.name),
+            ));
+        }
+        Ok(relation)
+    }
+
+    /// Evaluates one sequence function call against the engine state.
+    fn eval_sequence_call(
+        &mut self,
+        name: &str,
+        args: &[rusty_sql::ast::FunctionArg],
+        session_id: i32,
+    ) -> Result<Option<i64>, DbError> {
+        match name {
+            "nextval" => {
+                if args.len() != 1 {
+                    return Ok(None);
+                }
+                let Some(target) = sequence_target_from_expr(function_arg_expr(&args[0])) else {
+                    return Ok(None);
+                };
+                let relation = self.resolve_sequence_relation(&target)?;
+                let oid = relation.oid.value();
+                let sequence_name = relation.name.clone();
+                let value = self.nextval_sequence(oid, &sequence_name)?;
+                let session = self.sequence_sessions.entry(session_id).or_default();
+                session.values.insert(oid, value);
+                session.last_value = Some(value);
+                Ok(Some(value))
+            }
+            "currval" => {
+                if args.len() != 1 {
+                    return Ok(None);
+                }
+                let Some(target) = sequence_target_from_expr(function_arg_expr(&args[0])) else {
+                    return Ok(None);
+                };
+                let relation = self.resolve_sequence_relation(&target)?;
+                let oid = relation.oid.value();
+                match self
+                    .sequence_sessions
+                    .get(&session_id)
+                    .and_then(|session| session.values.get(&oid))
+                {
+                    Some(value) => Ok(Some(*value)),
+                    None => Err(DbError::new(
+                        "55000",
+                        format!(
+                            "currval of sequence \"{}\" is not yet defined in this session",
+                            relation.name
+                        ),
+                    )),
+                }
+            }
+            "setval" => {
+                if args.len() != 2 && args.len() != 3 {
+                    return Ok(None);
+                }
+                let Some(target) = sequence_target_from_expr(function_arg_expr(&args[0])) else {
+                    return Ok(None);
+                };
+                let value_expr = function_arg_expr(&args[1]);
+                if !is_sequence_constant(value_expr) {
+                    return Ok(None);
+                }
+                let value = eval_i64_expr(value_expr)?;
+                let is_called = match args.get(2) {
+                    Some(arg) => {
+                        let expr = function_arg_expr(arg);
+                        if !is_sequence_constant(expr) {
+                            return Ok(None);
+                        }
+                        match sequence_bool_from_expr(expr) {
+                            Some(flag) => flag,
+                            None => return Ok(None),
+                        }
+                    }
+                    None => true,
+                };
+                let relation = self.resolve_sequence_relation(&target)?;
+                let oid = relation.oid.value();
+                let sequence_name = relation.name.clone();
+                let mut sequence = self
+                    .ddl
+                    .sequences
+                    .get(&oid)
+                    .cloned()
+                    .unwrap_or_else(|| SequenceMeta::new(oid));
+                if value < sequence.min_value || value > sequence.max_value {
+                    return Err(DbError::new(
+                        "22003",
+                        format!(
+                            "setval: value {value} is out of bounds for sequence \"{sequence_name}\" ({}..{})",
+                            sequence.min_value, sequence.max_value
+                        ),
+                    ));
+                }
+                sequence.last_value = value;
+                sequence.is_called = is_called;
+                self.ddl.sequences.insert(oid, sequence);
+                self.persist_ddl()?;
+                Ok(Some(value))
+            }
+            "lastval" => {
+                if !args.is_empty() {
+                    return Ok(None);
+                }
+                match self
+                    .sequence_sessions
+                    .get(&session_id)
+                    .and_then(|session| session.last_value)
+                {
+                    Some(value) => Ok(Some(value)),
+                    None => Err(DbError::new(
+                        "55000",
+                        "lastval is not yet defined in this session",
+                    )),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Advances a sequence and persists its new state.
+    fn nextval_sequence(&mut self, oid: u32, name: &str) -> Result<i64, DbError> {
+        let mut sequence = self
+            .ddl
+            .sequences
+            .get(&oid)
+            .cloned()
+            .unwrap_or_else(|| SequenceMeta::new(oid));
+        let value = if !sequence.is_called {
+            sequence.last_value
+        } else {
+            let next = match sequence.last_value.checked_add(sequence.increment) {
+                Some(next) => next,
+                None if sequence.increment > 0 => {
+                    if !sequence.cycle {
+                        return Err(sequence_limit_error(&sequence, name));
+                    }
+                    sequence.min_value
+                }
+                None => {
+                    if !sequence.cycle {
+                        return Err(sequence_limit_error(&sequence, name));
+                    }
+                    sequence.max_value
+                }
+            };
+            if sequence.increment > 0 {
+                if next > sequence.max_value {
+                    if sequence.cycle {
+                        sequence.min_value
+                    } else {
+                        return Err(sequence_limit_error(&sequence, name));
+                    }
+                } else {
+                    next
+                }
+            } else if next < sequence.min_value {
+                if sequence.cycle {
+                    sequence.max_value
+                } else {
+                    return Err(sequence_limit_error(&sequence, name));
+                }
+            } else {
+                next
+            }
+        };
+        sequence.last_value = value;
+        sequence.is_called = true;
+        self.ddl.sequences.insert(oid, sequence);
+        self.persist_ddl()?;
+        Ok(value)
+    }
+
     /// Drops index entries that do not point at a live row and rewrites each
     /// B-tree from the surviving entries.
     ///
@@ -12317,7 +13014,8 @@ impl EngineInner {
         batch_size: usize,
         session_id: i32,
     ) -> Result<QueryResult, DbError> {
-        let plan = self.plan(statement, session_id)?;
+        let statement = self.rewrite_sequence_statement(statement, session_id)?;
+        let plan = self.plan(&statement, session_id)?;
         let (batches, _) = self.execute_plan(
             &plan,
             params,
@@ -12440,6 +13138,7 @@ impl EngineInner {
     ) -> Result<QueryResult, DbError> {
         self.reject_system_modification(statement)?;
         let statement = self.normalize_insert(statement)?;
+        let statement = self.rewrite_sequence_statement(&statement, session_id)?;
         if let Statement::Insert(insert) = &statement
             && let Ok(relation) = self.resolve_relation(&insert.table)
             && relation.is_partitioned()
@@ -14560,6 +15259,468 @@ fn eval_i64_expr(expr: &Expr) -> Result<i64, DbError> {
             "22P02",
             format!("invalid input syntax for type bigint: \"{other}\""),
         )),
+    }
+}
+
+/// A sequence selected by name or OID in a sequence function call.
+enum SequenceTarget {
+    /// A possibly schema-qualified relation name.
+    Name(String),
+    /// A relation OID.
+    Oid(u32),
+}
+
+/// Returns `true` for the built-in sequence function names.
+fn is_sequence_function(name: &str) -> bool {
+    matches!(name, "nextval" | "currval" | "setval" | "lastval")
+}
+
+/// Extracts the expression of a function argument.
+fn function_arg_expr(arg: &rusty_sql::ast::FunctionArg) -> &Expr {
+    let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
+    expr
+}
+
+/// Builds a `bigint` constant expression for a sequence result.
+fn sequence_value_literal(value: i64, span: rusty_sql::Span) -> ExprKind {
+    ExprKind::Cast {
+        expr: Box::new(Expr {
+            kind: ExprKind::Literal(Literal::Number(value.to_string())),
+            span,
+        }),
+        type_name: TypeName {
+            words: vec!["bigint".to_owned()],
+            modifiers: Vec::new(),
+            array_dims: Vec::new(),
+            span,
+        },
+    }
+}
+
+/// Builds the error raised when `nextval` exhausts a sequence.
+fn sequence_limit_error(sequence: &SequenceMeta, name: &str) -> DbError {
+    if sequence.increment > 0 {
+        DbError::new(
+            "2200H",
+            format!(
+                "nextval: reached maximum value of sequence \"{name}\" ({})",
+                sequence.max_value
+            ),
+        )
+    } else {
+        DbError::new(
+            "2200H",
+            format!(
+                "nextval: reached minimum value of sequence \"{name}\" ({})",
+                sequence.min_value
+            ),
+        )
+    }
+}
+
+/// Parses a `regclass`-style relation name string into an [`ObjectName`].
+///
+/// Unquoted parts are folded to lower case and surrounding whitespace is
+/// ignored; double-quoted parts are kept verbatim, with `""` standing for a
+/// literal quote.
+fn parse_sequence_name(text: &str) -> ObjectName {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut was_quoted = false;
+    let mut chars = text.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    current.push('"');
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' {
+            quoted = true;
+            was_quoted = true;
+        } else if ch == '.' {
+            let value = if was_quoted {
+                std::mem::take(&mut current)
+            } else {
+                std::mem::take(&mut current).trim().to_ascii_lowercase()
+            };
+            parts.push(rusty_sql::ast::Ident {
+                value,
+                quoted: was_quoted,
+                span: rusty_sql::Span::default(),
+            });
+            was_quoted = false;
+        } else {
+            current.push(ch);
+        }
+    }
+    let value = if was_quoted {
+        current
+    } else {
+        current.trim().to_ascii_lowercase()
+    };
+    parts.push(rusty_sql::ast::Ident {
+        value,
+        quoted: was_quoted,
+        span: rusty_sql::Span::default(),
+    });
+    ObjectName {
+        parts,
+        span: rusty_sql::Span::default(),
+    }
+}
+
+/// Extracts a sequence reference from a constant argument expression.
+fn sequence_target_from_expr(expr: &Expr) -> Option<SequenceTarget> {
+    match &expr.kind {
+        ExprKind::Literal(Literal::String(text)) => {
+            let trimmed = text.trim();
+            match trimmed.parse::<u32>() {
+                Ok(oid) => Some(SequenceTarget::Oid(oid)),
+                Err(_) => Some(SequenceTarget::Name(text.clone())),
+            }
+        }
+        ExprKind::Literal(Literal::Number(text)) => {
+            text.trim().parse::<u32>().ok().map(SequenceTarget::Oid)
+        }
+        ExprKind::Cast { expr: inner, .. } | ExprKind::Nested(inner) => {
+            sequence_target_from_expr(inner)
+        }
+        _ => None,
+    }
+}
+
+/// Whether an expression is built only from constants and operators, so it
+/// can be evaluated once before planning.
+fn is_sequence_constant(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(_) => true,
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Nested(inner) => is_sequence_constant(inner),
+        ExprKind::Binary { left, right, .. } => {
+            is_sequence_constant(left) && is_sequence_constant(right)
+        }
+        _ => false,
+    }
+}
+
+/// Extracts a boolean constant from a `setval` flag argument.
+fn sequence_bool_from_expr(expr: &Expr) -> Option<bool> {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Boolean(value)) => Some(*value),
+        ExprKind::Literal(Literal::String(text)) => {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "t" | "true" | "on" | "1" | "yes" | "y" => Some(true),
+                "f" | "false" | "off" | "0" | "no" | "n" => Some(false),
+                _ => None,
+            }
+        }
+        ExprKind::Literal(Literal::Number(text)) => match text.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        },
+        ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Nested(inner)
+        | ExprKind::Unary { expr: inner, .. } => sequence_bool_from_expr(inner),
+        _ => None,
+    }
+}
+
+/// Whether a select statement contains a sequence function call.
+pub(crate) fn select_uses_sequence_function(select: &SelectStmt) -> bool {
+    select_query_uses_sequence(select)
+}
+
+/// Whether a query or its CTEs contain a sequence function call.
+fn select_query_uses_sequence(select: &SelectStmt) -> bool {
+    select
+        .with
+        .as_ref()
+        .is_some_and(with_uses_sequence)
+        || select_body_uses_sequence(&select.body)
+        || select
+            .order_by
+            .iter()
+            .any(|item| expr_uses_sequence_function(&item.expr))
+        || select
+            .limit
+            .as_ref()
+            .is_some_and(expr_uses_sequence_function)
+        || select
+            .offset
+            .as_ref()
+            .is_some_and(expr_uses_sequence_function)
+        || select
+            .fetch
+            .as_ref()
+            .and_then(|fetch| fetch.count.as_ref())
+            .is_some_and(expr_uses_sequence_function)
+}
+
+/// Whether a `WITH` clause contains a sequence function call.
+fn with_uses_sequence(with: &rusty_sql::ast::WithClause) -> bool {
+    with.ctes.iter().any(|cte| match cte.query.as_ref() {
+        Statement::Select(select) => select_query_uses_sequence(select),
+        other => statement_uses_sequence_function(other),
+    })
+}
+
+/// Whether a statement in a subquery contains a sequence function call.
+fn statement_uses_sequence_function(statement: &Statement) -> bool {
+    match statement {
+        Statement::Select(select) => select_query_uses_sequence(select),
+        _ => false,
+    }
+}
+
+/// Whether a query body contains a sequence function call.
+fn select_body_uses_sequence(body: &SelectBody) -> bool {
+    match body {
+        SelectBody::Simple(simple) => {
+            simple.targets.iter().any(|target| match &target.kind {
+                rusty_sql::ast::SelectItemKind::Expr(expr) => expr_uses_sequence_function(expr),
+                rusty_sql::ast::SelectItemKind::Wildcard { .. } => false,
+            }) || simple
+                .from
+                .iter()
+                .any(from_item_uses_sequence)
+            || simple
+                .selection
+                .as_ref()
+                .is_some_and(expr_uses_sequence_function)
+            || simple
+                .group_by
+                .iter()
+                .any(group_by_uses_sequence)
+            || simple
+                .having
+                .as_ref()
+                .is_some_and(expr_uses_sequence_function)
+            || simple
+                .window
+                .iter()
+                .any(|window| window_spec_uses_sequence(&window.spec))
+        }
+        SelectBody::SetOp(set_op) => {
+            select_body_uses_sequence(&set_op.left) || select_body_uses_sequence(&set_op.right)
+        }
+        SelectBody::Nested(select) => select_query_uses_sequence(select),
+        SelectBody::Values { rows, .. } => rows
+            .iter()
+            .any(|row| row.iter().any(expr_uses_sequence_function)),
+    }
+}
+
+/// Whether a `GROUP BY` item contains a sequence function call.
+fn group_by_uses_sequence(item: &rusty_sql::ast::GroupByItem) -> bool {
+    match &item.kind {
+        rusty_sql::ast::GroupByItemKind::Expr(expr) => expr_uses_sequence_function(expr),
+        rusty_sql::ast::GroupByItemKind::GroupingSets(items)
+        | rusty_sql::ast::GroupByItemKind::Rollup(items)
+        | rusty_sql::ast::GroupByItemKind::Cube(items) => items.iter().any(group_by_uses_sequence),
+        rusty_sql::ast::GroupByItemKind::Empty => false,
+    }
+}
+
+/// Whether a window specification contains a sequence function call.
+fn window_spec_uses_sequence(window: &rusty_sql::ast::WindowSpec) -> bool {
+    window
+        .partition_by
+        .iter()
+        .any(expr_uses_sequence_function)
+        || window
+            .order_by
+            .iter()
+            .any(|item| expr_uses_sequence_function(&item.expr))
+}
+
+/// Whether a `FROM` item contains a sequence function call.
+fn from_item_uses_sequence(item: &rusty_sql::ast::FromItem) -> bool {
+    from_relation_uses_sequence(&item.relation)
+        || item.joins.iter().any(|join| {
+            from_relation_uses_sequence(&join.relation)
+                || match &join.constraint {
+                    rusty_sql::ast::JoinConstraint::On(condition) => {
+                        expr_uses_sequence_function(condition)
+                    }
+                    rusty_sql::ast::JoinConstraint::None
+                    | rusty_sql::ast::JoinConstraint::Using(_) => false,
+                }
+        })
+}
+
+/// Whether a `FROM` relation contains a sequence function call.
+fn from_relation_uses_sequence(relation: &FromRelation) -> bool {
+    match relation {
+        FromRelation::Table { .. } => false,
+        FromRelation::Subquery { query, .. } => select_query_uses_sequence(query),
+        FromRelation::Function { call, .. } => expr_uses_sequence_function(call),
+        FromRelation::TableSample {
+            relation,
+            percent,
+            repeatable,
+            ..
+        } => {
+            from_relation_uses_sequence(relation)
+                || expr_uses_sequence_function(percent)
+                || repeatable
+                    .as_ref()
+                    .is_some_and(|expr| expr_uses_sequence_function(expr))
+        }
+        FromRelation::RowsFrom { functions, .. } => {
+            functions.iter().any(expr_uses_sequence_function)
+        }
+        FromRelation::Join { item, .. } => from_item_uses_sequence(item),
+    }
+}
+
+/// Whether an expression contains a sequence function call.
+fn expr_uses_sequence_function(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Function(call) => {
+            let name = call
+                .name
+                .parts
+                .last()
+                .map(|ident| ident.value.to_ascii_lowercase())
+                .unwrap_or_default();
+            is_sequence_function(&name)
+                || call.args.iter().any(|arg| {
+                    let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
+                    expr_uses_sequence_function(expr)
+                })
+                || call
+                    .order_by
+                    .iter()
+                    .any(|item| expr_uses_sequence_function(&item.expr))
+                || call
+                    .within_group
+                    .iter()
+                    .any(|item| expr_uses_sequence_function(&item.expr))
+                || call
+                    .filter
+                    .as_ref()
+                    .is_some_and(|filter| expr_uses_sequence_function(filter))
+                || call.over.as_ref().is_some_and(|over| match over.as_ref() {
+                    rusty_sql::ast::WindowRef::Named(_) => false,
+                    rusty_sql::ast::WindowRef::Spec(spec) => window_spec_uses_sequence(spec),
+                })
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::IsNull { expr: inner, .. }
+        | ExprKind::IsBool { expr: inner, .. }
+        | ExprKind::FieldAccess { expr: inner, .. }
+        | ExprKind::Collate { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Nested(inner) => expr_uses_sequence_function(inner),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::IsDistinctFrom { left, right, .. }
+        | ExprKind::NullIf { left, right } => {
+            expr_uses_sequence_function(left) || expr_uses_sequence_function(right)
+        }
+        ExprKind::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            expr_uses_sequence_function(inner)
+                || expr_uses_sequence_function(low)
+                || expr_uses_sequence_function(high)
+        }
+        ExprKind::InList { expr: inner, list, .. } => {
+            expr_uses_sequence_function(inner)
+                || list.iter().any(expr_uses_sequence_function)
+        }
+        ExprKind::InSubquery {
+            expr: inner,
+            subquery,
+            ..
+        } => expr_uses_sequence_function(inner) || select_query_uses_sequence(subquery),
+        ExprKind::Like {
+            expr: inner,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_uses_sequence_function(inner)
+                || expr_uses_sequence_function(pattern)
+                || escape
+                    .as_ref()
+                    .is_some_and(|escape| expr_uses_sequence_function(escape))
+        }
+        ExprKind::Case(case) => {
+            case.operand
+                .as_ref()
+                .is_some_and(|operand| expr_uses_sequence_function(operand))
+                || case.whens.iter().any(|when| {
+                    expr_uses_sequence_function(&when.condition)
+                        || expr_uses_sequence_function(&when.result)
+                })
+                || case
+                    .else_result
+                    .as_ref()
+                    .is_some_and(|otherwise| expr_uses_sequence_function(otherwise))
+        }
+        ExprKind::Subscript {
+            expr: inner,
+            lower,
+            upper,
+            ..
+        } => {
+            expr_uses_sequence_function(inner)
+                || lower
+                    .as_ref()
+                    .is_some_and(|expr| expr_uses_sequence_function(expr))
+                || upper
+                    .as_ref()
+                    .is_some_and(|expr| expr_uses_sequence_function(expr))
+        }
+        ExprKind::Coalesce(items)
+        | ExprKind::Greatest(items)
+        | ExprKind::Least(items)
+        | ExprKind::Grouping(items)
+        | ExprKind::Array(items)
+        | ExprKind::Row(items) => items.iter().any(expr_uses_sequence_function),
+        ExprKind::ArraySubquery(subquery)
+        | ExprKind::Subquery(subquery)
+        | ExprKind::Exists(subquery) => select_query_uses_sequence(subquery),
+        ExprKind::AnyAll(anyall) => {
+            expr_uses_sequence_function(&anyall.left)
+                || match &anyall.right {
+                    rusty_sql::ast::AnyAllRight::Array(expr) => expr_uses_sequence_function(expr),
+                    rusty_sql::ast::AnyAllRight::Subquery(select) => {
+                        select_query_uses_sequence(select)
+                    }
+                }
+        }
+        ExprKind::Interval(interval) => interval
+            .precision
+            .as_ref()
+            .is_some_and(|precision| expr_uses_sequence_function(precision)),
+        ExprKind::JsonFunction(function) => {
+            expr_uses_sequence_function(&function.context)
+                || expr_uses_sequence_function(&function.path)
+        }
+        ExprKind::JsonTable(table) => {
+            expr_uses_sequence_function(&table.context)
+                || expr_uses_sequence_function(&table.path)
+                || table.columns.iter().any(|column| {
+                    column
+                        .path
+                        .as_ref()
+                        .is_some_and(|path| expr_uses_sequence_function(path))
+                })
+        }
+        _ => false,
     }
 }
 
