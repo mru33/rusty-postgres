@@ -873,23 +873,19 @@ fn add_months_days_micros(
 }
 
 /// Parses `YYYY-MM-DD HH:MM:SS[.ffffff]` (a `T` separator is also accepted).
+/// A date without a time part denotes midnight.
 fn parse_timestamp_micros(input: &str) -> Result<i64, TypeError> {
     let text = input.trim();
-    let (date_part, time_part) = text
-        .split_once(' ')
-        .or_else(|| text.split_once('T'))
-        .ok_or_else(|| invalid_timestamp(input))?;
+    let (date_part, time_part) = match text.split_once(' ').or_else(|| text.split_once('T')) {
+        Some(parts) => parts,
+        None => (text, "00:00:00"),
+    };
     let date: Date = date_part.parse()?;
     let time: Time = time_part.parse()?;
     i64::from(date.days())
         .checked_mul(MICROS_PER_DAY)
         .and_then(|days| days.checked_add(time.micros()))
         .ok_or_else(|| TypeError::OutOfRange(format!("timestamp {input:?}")))
-}
-
-/// Builds an invalid-input error for a timestamp.
-fn invalid_timestamp(input: &str) -> TypeError {
-    TypeError::InvalidInput(format!("{input:?} is not a valid timestamp"))
 }
 
 /// A timestamp with time zone, stored as microseconds since

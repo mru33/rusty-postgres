@@ -19,7 +19,8 @@ use rusty_regex::{
     similar_to_regex_with_escape,
 };
 use rusty_sql::ast::{
-    BinaryOp, CaseExpr, Expr, ExprKind, FunctionArg, Literal, SelectStmt, UnaryOp,
+    AnyAllExpr, AnyAllRight, BinaryOp, CaseExpr, Expr, ExprKind, FunctionArg, Literal,
+    Quantifier, SelectStmt, UnaryOp,
 };
 use rusty_types::bitstring::BitString;
 use rusty_types::oid;
@@ -271,6 +272,25 @@ pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
                 .transpose()?;
             eval_subscript(base, lower.as_ref(), upper.as_ref(), *is_slice)
         }
+        ExprKind::AnyAll(any_all) => eval_any_all(state, any_all),
+        ExprKind::Row(items) => {
+            let mut datums = Vec::with_capacity(items.len());
+            let mut element_oid = None;
+            for item in items {
+                let value = eval_expr(state, item)?;
+                if !value.datum.is_null() && element_oid.is_none() {
+                    element_oid = Some(value.type_oid);
+                }
+                datums.push(value.datum);
+            }
+            let type_oid = element_oid
+                .and_then(rusty_types::typeio::array_type_oid)
+                .unwrap_or(oid::OID_TEXT_ARRAY);
+            Ok(Value {
+                datum: Datum::Array(datums),
+                type_oid,
+            })
+        }
         ExprKind::Nested(inner) => eval_expr(state, inner),
         ExprKind::Default => Err(DbError::new(
             crate::error::sqlstate::SYNTAX_ERROR,
@@ -506,6 +526,34 @@ fn eval_binary(op: &BinaryOp, left: Value, right: Value) -> Result<Value, DbErro
             }
             arithmetic(op, left, right)
         }
+        BinaryOp::Exp => {
+            let numeric = (matches!(left.datum, Datum::Numeric(_))
+                || matches!(right.datum, Datum::Numeric(_)))
+                && !matches!(left.datum, Datum::Float4(_) | Datum::Float8(_))
+                && !matches!(right.datum, Datum::Float4(_) | Datum::Float8(_));
+            let target = if numeric {
+                oid::OID_NUMERIC
+            } else {
+                oid::OID_FLOAT8
+            };
+            if left.datum.is_null() || right.datum.is_null() {
+                return Ok(Value::null(target));
+            }
+            let left_datum = if left.datum.type_oid() == target {
+                left.datum
+            } else {
+                rusty_funcs::cast(&left.datum, target).map_err(function_error)?
+            };
+            let right_datum = if right.datum.type_oid() == target {
+                right.datum
+            } else {
+                rusty_funcs::cast(&right.datum, target).map_err(function_error)?
+            };
+            let result = registry()
+                .call("power", &[left_datum, right_datum])
+                .map_err(function_error)?;
+            Ok(Value::from_datum(result))
+        }
         BinaryOp::Other(operator) => {
             let datums = [left.datum.clone(), right.datum.clone()];
             match registry().call(operator, &datums) {
@@ -732,6 +780,80 @@ fn eval_between(
     };
     let result = if negated { tri_not(result) } else { result };
     Ok(tri_bool(result))
+}
+
+/// Evaluates `expr op ANY/ALL (array)` with three-valued NULL semantics.
+fn eval_any_all(state: &SessionState, any_all: &AnyAllExpr) -> Result<Value, DbError> {
+    let comparison = match &any_all.op {
+        BinaryOp::Eq => "eq",
+        BinaryOp::NotEq => "ne",
+        BinaryOp::Lt => "lt",
+        BinaryOp::LtEq => "le",
+        BinaryOp::Gt => "gt",
+        BinaryOp::GtEq => "ge",
+        other => {
+            return Err(DbError::new(
+                "42804",
+                format!("operator {other:?} is not a comparison"),
+            ));
+        }
+    };
+    let all = match any_all.quantifier {
+        Quantifier::Any | Quantifier::Some => false,
+        Quantifier::All => true,
+    };
+    let left = eval_expr(state, &any_all.left)?;
+    let right = match &any_all.right {
+        AnyAllRight::Array(array) => eval_expr(state, array)?,
+        AnyAllRight::Subquery(_) => {
+            return Err(DbError::feature_not_supported(
+                "ANY/ALL with a subquery",
+            ));
+        }
+    };
+    if right.datum.is_null() {
+        return Ok(Value::null(oid::OID_BOOL));
+    }
+    let elements = match right.datum {
+        Datum::Array(elements) => elements,
+        other => {
+            return Err(DbError::new(
+                "42809",
+                format!("ANY/ALL expects an array, got {}", other.type_name()),
+            ));
+        }
+    };
+    let mut saw_null = false;
+    for element in elements {
+        match registry().call(comparison, &[left.datum.clone(), element]) {
+            Ok(Datum::Bool(true)) => {
+                if !all {
+                    return Ok(Value::from_datum(Datum::Bool(true)));
+                }
+            }
+            Ok(Datum::Bool(false)) => {
+                if all {
+                    return Ok(Value::from_datum(Datum::Bool(false)));
+                }
+            }
+            Ok(Datum::Null) => saw_null = true,
+            Ok(other) => {
+                return Err(DbError::new(
+                    "42804",
+                    format!(
+                        "comparison returned {} instead of boolean",
+                        other.type_name()
+                    ),
+                ));
+            }
+            Err(error) => return Err(function_error(error)),
+        }
+    }
+    if saw_null {
+        Ok(Value::null(oid::OID_BOOL))
+    } else {
+        Ok(Value::from_datum(Datum::Bool(all)))
+    }
 }
 
 /// Evaluates `LIKE`, `ILIKE` and `SIMILAR TO` with optional `ESCAPE`.
@@ -1595,7 +1717,9 @@ fn cast_value(value: Value, words: &[String], modifiers: &[String]) -> Result<Va
         | oid::OID_TIMETZ
         | oid::OID_TIMESTAMP
         | oid::OID_TIMESTAMPTZ
-        | oid::OID_INTERVAL => rusty_funcs::cast(&value.datum, target).map_err(function_error)?,
+        | oid::OID_INTERVAL
+        | oid::OID_BIT
+        | oid::OID_VARBIT => rusty_funcs::cast(&value.datum, target).map_err(function_error)?,
         other => {
             if is_enum {
                 rusty_funcs::cast(&value.datum, other).map_err(function_error)?
@@ -1749,6 +1873,20 @@ fn parse_i32(datum: &Datum) -> Result<i32, DbError> {
             text.parse::<i32>()
                 .map_err(|_| invalid_cast(datum, "integer"))
         }
+        Datum::Bit(bits) | Datum::VarBit(bits) => {
+            let value = bits.to_i64().ok_or_else(|| {
+                DbError::new(
+                    crate::error::sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+                    "integer out of range",
+                )
+            })?;
+            i32::try_from(value).map_err(|_| {
+                DbError::new(
+                    crate::error::sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+                    "integer out of range",
+                )
+            })
+        }
         _ => Err(invalid_cast(datum, "integer")),
     }
 }
@@ -1769,6 +1907,12 @@ fn parse_i64(datum: &Datum) -> Result<i64, DbError> {
             text.parse::<i64>()
                 .map_err(|_| invalid_cast(datum, "bigint"))
         }
+        Datum::Bit(bits) | Datum::VarBit(bits) => bits.to_i64().ok_or_else(|| {
+            DbError::new(
+                crate::error::sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+                "bigint out of range",
+            )
+        }),
         _ => Err(invalid_cast(datum, "bigint")),
     }
 }

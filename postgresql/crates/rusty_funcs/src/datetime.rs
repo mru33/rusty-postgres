@@ -184,6 +184,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         age,
     )?;
+    scalar(
+        registry,
+        "age",
+        &[OID_TIMESTAMPTZ, OID_TIMESTAMPTZ],
+        OID_INTERVAL,
+        true,
+        age_timestamptz,
+    )?;
     // Depends on the current date, so it is stable rather than immutable.
     registry.register_builtin(
         "age",
@@ -193,6 +201,15 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         Volatility::Stable,
         true,
         Implementation::Scalar(age_now),
+    )?;
+    registry.register_builtin(
+        "age",
+        &[OID_TIMESTAMPTZ],
+        OID_INTERVAL,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(age_now_timestamptz),
     )?;
 
     scalar(
@@ -1658,6 +1675,13 @@ fn age(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Interval(age_between(later, earlier)?))
 }
 
+/// `age(timestamptz, timestamptz)`, comparing the UTC instants.
+fn age_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
+    let later = timestamptz_arg(args, 0)?.as_timestamp();
+    let earlier = timestamptz_arg(args, 1)?.as_timestamp();
+    Ok(Datum::Interval(age_between(later, earlier)?))
+}
+
 /// `age(timestamp)`, measured from the current UTC date.
 /// Returns the current system time as microseconds since the PostgreSQL epoch
 /// (2000-01-01 00:00:00 UTC).
@@ -1707,6 +1731,22 @@ fn localtimestamp(_: &[Datum]) -> Result<Datum, FuncError> {
 
 fn age_now(args: &[Datum]) -> Result<Datum, FuncError> {
     let timestamp = timestamp_arg(args, 0)?;
+    Ok(Datum::Interval(age_between(
+        current_utc_date()?,
+        timestamp,
+    )?))
+}
+
+fn age_now_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
+    let timestamp = timestamptz_arg(args, 0)?.as_timestamp();
+    Ok(Datum::Interval(age_between(
+        current_utc_date()?,
+        timestamp,
+    )?))
+}
+
+/// Today's midnight as a timestamp in UTC.
+fn current_utc_date() -> Result<Timestamp, FuncError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| FuncError::InvalidArgument("system time is before 1970".into()))?;
@@ -1715,8 +1755,7 @@ fn age_now(args: &[Datum]) -> Result<Datum, FuncError> {
     let date = Date::UNIX_EPOCH
         .add_days(days)
         .map_err(|_| FuncError::Overflow)?;
-    let today = Timestamp::from_date_time(date, Time::MIDNIGHT).map_err(|_| FuncError::Overflow)?;
-    Ok(Datum::Interval(age_between(today, timestamp)?))
+    Timestamp::from_date_time(date, Time::MIDNIGHT).map_err(|_| FuncError::Overflow)
 }
 
 /// Extracts a timestamp argument.

@@ -6,8 +6,8 @@ use rusty_planner::{
     PlannerError, Query, SetOpStrategy, analyze_statement, explain, plan_query,
 };
 use rusty_types::oid::{
-    OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL,
-    OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
+    OID_BIT, OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
+    OID_INTERVAL, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
 };
 
 fn add_table(catalog: &mut Catalog, name: &str, columns: &[(&str, u32)]) {
@@ -1457,12 +1457,12 @@ fn typed_literals_get_their_oids() {
 }
 
 #[test]
-fn bit_and_hex_strings_map_to_text_and_bytea() {
+fn bit_and_hex_strings_map_to_bit_and_bytea() {
     let bit = analyze_one("SELECT B'1010'");
     let Query::Select(bit) = bit else {
         panic!("expected SELECT");
     };
-    assert_eq!(bit.target_list[0].type_oid(), OID_TEXT);
+    assert_eq!(bit.target_list[0].type_oid(), OID_BIT);
 
     let hex = analyze_one("SELECT X'FF'");
     let Query::Select(hex) = hex else {
