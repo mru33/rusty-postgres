@@ -366,7 +366,7 @@ fn uuid_comparisons_and_output() {
     let uuid = Uuid::parse("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").unwrap();
     assert_eq!(
         call(&registry, "uuid_send", &[Datum::Uuid(uuid)]),
-        text("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+        Datum::Bytea(uuid.as_bytes().to_vec())
     );
     assert_eq!(
         call(
