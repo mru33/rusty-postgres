@@ -96,7 +96,7 @@ Current measured result (2026-12-28):
 | Registered names not in PG18 `pg_proc` | 121 | n/a (operators and aliases) | n/a |
 | — operator names matched | 68 | 74 distinct `pg_operator` names | 91.9% |
 | SQL statement types handled by server | 89 / 90 | 90 statement types currently modeled in our AST | 98.9% |
-| Server end-to-end tests (`#[test]`) | 199 | PostgreSQL-shaped behavior checks (command tags, SQLSTATEs, results) where covered | n/a |
+| Server end-to-end tests (`#[test]`) | 203 | PostgreSQL-shaped behavior checks (command tags, SQLSTATEs, results) where covered | n/a |
 | Utility/DDL command e2e tests | 72 | Command-surface smoke/behavior checks | n/a |
 
 PostgreSQL reference numbers come from the official PostgreSQL 18 catalog sources (`pg_proc.dat` and `pg_operator.dat`, `REL_18_0`); the extracted name lists are checked in under `scripts/reference/`.
