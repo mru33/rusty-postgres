@@ -100,6 +100,18 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::CreateOperator(_) => Ok(QueryResult::command("CREATE OPERATOR")),
         Statement::CreateConversion(_) => Ok(QueryResult::command("CREATE CONVERSION")),
         Statement::CreateAccessMethod(_) => Ok(QueryResult::command("CREATE ACCESS METHOD")),
+        Statement::CreateForeignDataWrapper(_) => Ok(QueryResult::command("CREATE FOREIGN DATA WRAPPER")),
+        Statement::CreateServer(_) => Ok(QueryResult::command("CREATE SERVER")),
+        Statement::AlterServer(_) => Ok(QueryResult::command("ALTER SERVER")),
+        Statement::CreateUserMapping(_) => Ok(QueryResult::command("CREATE USER MAPPING")),
+        Statement::AlterUserMapping(_) => Ok(QueryResult::command("ALTER USER MAPPING")),
+        Statement::CreateForeignDataWrapper(_) => {
+            Ok(QueryResult::command("CREATE FOREIGN DATA WRAPPER"))
+        }
+        Statement::CreateServer(_) => Ok(QueryResult::command("CREATE SERVER")),
+        Statement::AlterServer(_) => Ok(QueryResult::command("ALTER SERVER")),
+        Statement::CreateUserMapping(_) => Ok(QueryResult::command("CREATE USER MAPPING")),
+        Statement::AlterUserMapping(_) => Ok(QueryResult::command("ALTER USER MAPPING")),
         Statement::CreateCollation(_) => Ok(QueryResult::command("CREATE COLLATION")),
         Statement::AlterCollation(_) => Ok(QueryResult::command("ALTER COLLATION")),
         Statement::Drop(drop)
@@ -140,6 +152,16 @@ pub fn describe(
         | Statement::CreateOperator(_)
         | Statement::CreateConversion(_)
         | Statement::CreateAccessMethod(_)
+        | Statement::CreateForeignDataWrapper(_)
+        | Statement::CreateServer(_)
+        | Statement::AlterServer(_)
+        | Statement::CreateUserMapping(_)
+        | Statement::AlterUserMapping(_)
+        | Statement::CreateForeignDataWrapper(_)
+        | Statement::CreateServer(_)
+        | Statement::AlterServer(_)
+        | Statement::CreateUserMapping(_)
+        | Statement::AlterUserMapping(_)
         | Statement::CreateCollation(_)
         | Statement::AlterCollation(_) => Ok(None),
         other => Err(DbError::feature_not_supported(statement_kind(other))),
@@ -436,6 +458,16 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::CreateOperator(_) => "CREATE OPERATOR",
         Statement::CreateConversion(_) => "CREATE CONVERSION",
         Statement::CreateAccessMethod(_) => "CREATE ACCESS METHOD",
+        Statement::CreateForeignDataWrapper(_) => "CREATE FOREIGN DATA WRAPPER",
+        Statement::CreateServer(_) => "CREATE SERVER",
+        Statement::AlterServer(_) => "ALTER SERVER",
+        Statement::CreateUserMapping(_) => "CREATE USER MAPPING",
+        Statement::AlterUserMapping(_) => "ALTER USER MAPPING",
+        Statement::CreateForeignDataWrapper(_) => "CREATE FOREIGN DATA WRAPPER",
+        Statement::CreateServer(_) => "CREATE SERVER",
+        Statement::AlterServer(_) => "ALTER SERVER",
+        Statement::CreateUserMapping(_) => "CREATE USER MAPPING",
+        Statement::AlterUserMapping(_) => "ALTER USER MAPPING",
         Statement::Grant(_) => "GRANT",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::Drop(_) => "DROP",
