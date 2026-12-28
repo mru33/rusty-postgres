@@ -26,7 +26,7 @@ use crate::guc::GucMap;
 use crate::state::SessionState;
 
 /// Maximum nesting depth of expanded function calls.
-pub(crate) const MAX_FUNCTION_DEPTH: usize = 32;
+pub(crate) const MAX_FUNCTION_DEPTH: usize = 8;
 
 /// The `record` type OID, used by `RETURNS TABLE` functions.
 const OID_RECORD: u32 = 2249;
