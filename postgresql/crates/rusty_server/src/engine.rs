@@ -4271,7 +4271,7 @@ impl EngineInner {
             self.transactions
                 .locks
                 .release_owner(LockOwner::transaction(context.backend_pid, xid.as_u32()));
-            self.publish_pending_relations(xid.as_u32());
+            self.rollback_pending_relations(xid.as_u32())?;
         }
         self.rollback_temporary_creations(context.xid)?;
         Ok(())
