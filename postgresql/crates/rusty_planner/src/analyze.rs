@@ -1844,8 +1844,7 @@ fn eval_constant_expression(expr: &Expr) -> Result<Option<Datum>, PlannerError> 
             let Some(value) = eval_constant_expression(expr)? else {
                 return Ok(None);
             };
-            if value.is_null()
-                || *target_type == OID_UNKNOWN
+            if *target_type == OID_UNKNOWN
                 || *target_type == OID_INVALID
                 || *target_type == rusty_funcs::OID_ANY
                 || (value.type_oid() == *target_type && *typmod < 0)
@@ -2742,7 +2741,7 @@ fn analyze_expr(
             type_name,
         } => {
             let analyzed = analyze_expr(inner, ctx, allow_aggregates)?;
-            let target = resolve_type_name(type_name)?;
+            let target = resolve_type_name(ctx.catalog, type_name)?;
             let typmod = resolve_cast_typmod(target, type_name)?;
             Ok(crate::types::coerce_explicit_typmod(
                 analyzed, target, typmod,
@@ -2826,7 +2825,7 @@ fn analyze_expr(
             const_type: OID_INTERVAL,
         })),
         ExprKind::TypedLiteral(typed) => {
-            let const_type = resolve_type_name(&typed.type_name)?;
+            let const_type = resolve_type_name(ctx.catalog, &typed.type_name)?;
             Ok(Expr::Const(Const {
                 value: ConstValue::String(typed.value.clone()),
                 const_type,
@@ -3121,8 +3120,22 @@ fn analyze_binary(
                 sql::BinaryOp::Mod => OpKind::Mod,
                 _ => OpKind::Exp,
             };
-            let (left_expr, right_expr, result_type) =
-                coerce_pair(left_expr, right_expr, position(span))?;
+            let (left_expr, right_expr, result_type) = match (
+                op,
+                left_expr.expr_type(),
+                right_expr.expr_type(),
+            ) {
+                (
+                    sql::BinaryOp::Add,
+                    OID_DATE | OID_INT4,
+                    OID_DATE | OID_INT4,
+                ) if left_expr.expr_type() != right_expr.expr_type() => {
+                    (left_expr, right_expr, OID_DATE)
+                }
+                (sql::BinaryOp::Sub, OID_DATE, OID_INT4) => (left_expr, right_expr, OID_DATE),
+                (sql::BinaryOp::Sub, OID_DATE, OID_DATE) => (left_expr, right_expr, OID_INT4),
+                _ => coerce_pair(left_expr, right_expr, position(span))?,
+            };
             let datetime = matches!(
                 result_type,
                 OID_DATE | OID_TIME | OID_TIMETZ | OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_INTERVAL
@@ -3463,7 +3476,7 @@ fn analyze_json_function(
     let result_type = match kind {
         JsonFuncKind::Exists => OID_BOOL,
         JsonFuncKind::Value | JsonFuncKind::Query => match &function.returning {
-            Some(type_name) => resolve_type_name(type_name)?,
+            Some(type_name) => resolve_type_name(ctx.catalog, type_name)?,
             None => kind.default_returning(),
         },
     };
@@ -4305,7 +4318,7 @@ fn window_result_type(name: &str, args: &[Expr], star: bool) -> Option<u32> {
 /// Built-in PostgreSQL spellings are recognized directly. Names outside this
 /// table are rejected until type lookup through the catalog is threaded into
 /// expression analysis. Array dimensions are not supported.
-fn resolve_type_name(type_name: &TypeName) -> Result<u32, PlannerError> {
+fn resolve_type_name(catalog: &Catalog, type_name: &TypeName) -> Result<u32, PlannerError> {
     if !type_name.array_dims.is_empty() {
         return Err(PlannerError::Unsupported {
             feature: "array types".to_owned(),
@@ -4375,6 +4388,22 @@ fn resolve_type_name(type_name: &TypeName) -> Result<u32, PlannerError> {
     };
     if let Some(oid) = builtin {
         return Ok(oid);
+    }
+    let entry = if let Some((schema, name)) = words.rsplit_once('.') {
+        catalog
+            .namespace(schema)
+            .ok()
+            .and_then(|namespace| catalog.type_in(namespace.oid, name).ok())
+    } else {
+        catalog.type_entry(&words).ok()
+    };
+    if let Some(entry) = entry {
+        // User enum types keep their catalog OID so typed enum values (and
+        // typed NULLs) reach enum helpers. Other user types execute as text.
+        if entry.category == rusty_catalog::TypeCategory::Enum {
+            return Ok(entry.oid.value());
+        }
+        return Ok(OID_TEXT);
     }
     Err(PlannerError::TypeMismatch {
         message: format!("type \"{words}\" does not exist"),
@@ -6042,7 +6071,7 @@ fn analyze_create_domain(
             position: position(stmt.span),
         });
     }
-    let base_type_oid = resolve_type_name(&stmt.type_name)?;
+    let base_type_oid = resolve_type_name(catalog, &stmt.type_name)?;
     Ok(CreateDomainQuery {
         name,
         namespace,
@@ -6270,7 +6299,7 @@ fn analyze_create_table(
         .unwrap_or_default();
     let mut columns = Vec::with_capacity(stmt.columns.len());
     for column in &stmt.columns {
-        let type_oid = resolve_type_name(&column.type_name)?;
+        let type_oid = resolve_type_name(catalog, &column.type_name)?;
         let not_null = column.constraints.iter().any(|constraint| {
             matches!(
                 constraint.kind,

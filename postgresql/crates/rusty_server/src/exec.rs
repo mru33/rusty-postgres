@@ -254,6 +254,23 @@ pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
                 type_oid,
             })
         }
+        ExprKind::Subscript {
+            expr,
+            lower,
+            upper,
+            is_slice,
+        } => {
+            let base = eval_expr(state, expr)?;
+            let lower = lower
+                .as_ref()
+                .map(|item| eval_expr(state, item))
+                .transpose()?;
+            let upper = upper
+                .as_ref()
+                .map(|item| eval_expr(state, item))
+                .transpose()?;
+            eval_subscript(base, lower.as_ref(), upper.as_ref(), *is_slice)
+        }
         ExprKind::Nested(inner) => eval_expr(state, inner),
         ExprKind::Default => Err(DbError::new(
             crate::error::sqlstate::SYNTAX_ERROR,
@@ -898,6 +915,97 @@ fn eval_in_subquery(
     Ok(tri_bool(result))
 }
 
+/// Evaluates an array subscript or slice on a constant array value.
+fn eval_subscript(
+    base: Value,
+    lower: Option<&Value>,
+    upper: Option<&Value>,
+    is_slice: bool,
+) -> Result<Value, DbError> {
+    let element_oid = rusty_types::typeio::array_element_oid(base.type_oid);
+    let result_type = if is_slice {
+        base.type_oid
+    } else {
+        element_oid.unwrap_or(base.type_oid)
+    };
+    if base.datum.is_null() {
+        return Ok(Value::null(result_type));
+    }
+    let Datum::Array(values) = base.datum else {
+        return Err(DbError::new(
+            "42804",
+            format!("cannot subscript type {}", base.datum.type_name()),
+        ));
+    };
+    let index = |value: Option<&Value>| -> Result<Option<i64>, DbError> {
+        match value {
+            Some(value) => subscript_index(&value.datum),
+            None => Ok(Some(0)),
+        }
+    };
+    if is_slice {
+        let start = match lower {
+            Some(_) => match index(lower)? {
+                Some(index) => index,
+                None => return Ok(Value::null(result_type)),
+            },
+            None => 1,
+        };
+        let end = match upper {
+            Some(_) => match index(upper)? {
+                Some(index) => index,
+                None => return Ok(Value::null(result_type)),
+            },
+            None => values.len() as i64,
+        };
+        let start = start.max(1);
+        let end = end.min(values.len() as i64);
+        let slice = if start > end {
+            Vec::new()
+        } else {
+            values[(start - 1) as usize..end as usize].to_vec()
+        };
+        Ok(Value {
+            datum: Datum::Array(slice),
+            type_oid: result_type,
+        })
+    } else {
+        let position = match lower {
+            Some(_) => index(lower)?,
+            None => Some(1),
+        };
+        match position {
+            Some(position) if position >= 1 && position <= values.len() as i64 => {
+                let value = values[(position - 1) as usize].clone();
+                if value.is_null() {
+                    Ok(Value::null(result_type))
+                } else {
+                    Ok(Value::from_datum(value))
+                }
+            }
+            _ => Ok(Value::null(result_type)),
+        }
+    }
+}
+
+/// Extracts an integer array subscript from a datum.
+fn subscript_index(value: &Datum) -> Result<Option<i64>, DbError> {
+    match value {
+        Datum::Null => Ok(None),
+        Datum::Int2(value) => Ok(Some(i64::from(*value))),
+        Datum::Int4(value) => Ok(Some(i64::from(*value))),
+        Datum::Int8(value) => Ok(Some(*value)),
+        Datum::Oid(value) => Ok(Some(i64::from(*value))),
+        other => Err(DbError::new(
+            "42804",
+            format!(
+                "array subscript must be an integer, got {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
 /// Evaluates `ARRAY(SELECT ...)` for a constant subquery.
 fn eval_array_subquery(state: &SessionState, select: &SelectStmt) -> Result<Value, DbError> {
     let targets = evaluate_subquery(state, select)?;
@@ -1044,7 +1152,21 @@ fn numeric_arithmetic(op: &BinaryOp, a: &Numeric, b: &Numeric) -> Result<Numeric
         BinaryOp::Add => numeric_add(a, b, false),
         BinaryOp::Sub => numeric_add(a, b, true),
         BinaryOp::Mul => numeric_mul(a, b),
-        BinaryOp::Div | BinaryOp::Mod => Err(DbError::feature_not_supported("numeric division")),
+        BinaryOp::Div | BinaryOp::Mod => {
+            let name = if matches!(op, BinaryOp::Div) {
+                "numeric_div"
+            } else {
+                "numeric_mod"
+            };
+            let args = [
+                Datum::Numeric(a.clone()),
+                Datum::Numeric(b.clone()),
+            ];
+            match registry().call(name, &args).map_err(function_error)? {
+                Datum::Numeric(value) => Ok(value),
+                _ => Err(operator_error(operator_symbol(op), &Value::from_datum(args[0].clone()))),
+            }
+        }
         _ => Err(DbError::feature_not_supported("numeric operator")),
     }
 }
@@ -1403,13 +1525,31 @@ fn cast_value(value: Value, words: &[String], modifiers: &[String]) -> Result<Va
     let target = match cast_target_oid(words) {
         Some(target) => target,
         None => {
-            return Err(DbError::feature_not_supported(&format!(
-                "cast to type {type_name}"
-            )));
+            let enum_oid = rusty_funcs::catalog_introspect()
+                .and_then(|data| data.enum_oid_by_name(&type_name));
+            match enum_oid {
+                Some(oid) => oid,
+                None => {
+                    return Err(DbError::feature_not_supported(&format!(
+                        "cast to type {type_name}"
+                    )));
+                }
+            }
         }
     };
+    let is_enum = rusty_funcs::catalog_introspect()
+        .is_some_and(|data| data.enum_by_oid(target).is_some());
 
     if value.datum.is_null() {
+        if is_enum {
+            return Ok(Value {
+                datum: Datum::Enum {
+                    oid: target,
+                    label: String::new(),
+                },
+                type_oid: target,
+            });
+        }
         return Ok(Value::null(target));
     }
 
@@ -1450,22 +1590,32 @@ fn cast_value(value: Value, words: &[String], modifiers: &[String]) -> Result<Va
                 Err(_) => return Err(invalid_cast(&value.datum, "numeric")),
             },
         },
+        oid::OID_DATE
+        | oid::OID_TIME
+        | oid::OID_TIMETZ
+        | oid::OID_TIMESTAMP
+        | oid::OID_TIMESTAMPTZ
+        | oid::OID_INTERVAL => rusty_funcs::cast(&value.datum, target).map_err(function_error)?,
         other => {
-            let source = value.datum.type_oid();
-            let compatible = matches!(value.datum, Datum::Text(_))
-                || source == other
-                || matches!(
-                    (source, other),
-                    (oid::OID_JSON, oid::OID_JSONB) | (oid::OID_JSONB, oid::OID_JSON)
-                );
-            if !compatible {
-                return Err(invalid_cast(&value.datum, rusty_funcs::type_name(other)));
-            }
-            let text = value.datum.to_string();
-            match TypeIo::from_text(other, &text) {
-                Ok(datum) => datum,
-                Err(error) => {
-                    return Err(DbError::new(error.sqlstate(), error.message().to_owned()));
+            if is_enum {
+                rusty_funcs::cast(&value.datum, other).map_err(function_error)?
+            } else {
+                let source = value.datum.type_oid();
+                let compatible = matches!(value.datum, Datum::Text(_))
+                    || source == other
+                    || matches!(
+                        (source, other),
+                        (oid::OID_JSON, oid::OID_JSONB) | (oid::OID_JSONB, oid::OID_JSON)
+                    );
+                if !compatible {
+                    return Err(invalid_cast(&value.datum, rusty_funcs::type_name(other)));
+                }
+                let text = value.datum.to_string();
+                match TypeIo::from_text(other, &text) {
+                    Ok(datum) => datum,
+                    Err(error) => {
+                        return Err(DbError::new(error.sqlstate(), error.message().to_owned()));
+                    }
                 }
             }
         }

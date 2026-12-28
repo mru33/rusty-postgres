@@ -2388,6 +2388,7 @@ fn arithmetic_name(op: OpKind, result_type: u32, left_type: u32, right_type: u32
     // Date/time operators have dedicated functions.
     match (op, left_type, right_type) {
         (OpKind::Add, OID_DATE, OID_INT4) => return "date_pli".into(),
+        (OpKind::Add, OID_INT4, OID_DATE) => return "integer_pl_date".into(),
         (OpKind::Sub, OID_DATE, OID_INT4) => return "date_mii".into(),
         (OpKind::Sub, OID_DATE, OID_DATE) => return "date_mi".into(),
         (OpKind::Add, OID_TIMESTAMP, OID_INTERVAL) => return "timestamp_pl_interval".into(),

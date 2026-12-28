@@ -221,6 +221,38 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "+",
+        &[OID_DATE, OID_INT4],
+        OID_DATE,
+        true,
+        date_plus_days,
+    )?;
+    scalar(
+        registry,
+        "+",
+        &[OID_INT4, OID_DATE],
+        OID_DATE,
+        true,
+        integer_plus_date,
+    )?;
+    scalar(
+        registry,
+        "-",
+        &[OID_DATE, OID_INT4],
+        OID_DATE,
+        true,
+        date_minus_days,
+    )?;
+    scalar(
+        registry,
+        "-",
+        &[OID_DATE, OID_DATE],
+        OID_INT4,
+        true,
+        date_minus_date,
+    )?;
+    scalar(
+        registry,
         "timestamp_pl_interval",
         &[OID_TIMESTAMP, OID_INTERVAL],
         OID_TIMESTAMP,

@@ -185,7 +185,7 @@ impl Registry {
             }
             FunctionKind::Scalar => {}
         }
-        if def.strict && args.iter().any(Datum::is_null) {
+        if def.strict && args.iter().any(|arg| matches!(arg, Datum::Null)) {
             return Ok(Datum::Null);
         }
         let mut cast_args = Vec::with_capacity(args.len());

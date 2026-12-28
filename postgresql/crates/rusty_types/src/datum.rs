@@ -162,9 +162,11 @@ pub enum Datum {
 }
 
 impl Datum {
-    /// Returns `true` for [`Datum::Null`].
-    pub const fn is_null(&self) -> bool {
+    /// Returns `true` for [`Datum::Null`] and for a typed null enum (an
+    /// [`Datum::Enum`] with an empty label).
+    pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
+            || matches!(self, Self::Enum { label, .. } if label.is_empty())
     }
 
     /// Returns the PostgreSQL type OID of this value.

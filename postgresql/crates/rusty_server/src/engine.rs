@@ -5555,6 +5555,12 @@ impl EngineInner {
         for ((relation, attnum), expr) in &self.ddl.defaults {
             data.column_defaults.insert((*relation, *attnum), expr.clone());
         }
+        for meta in self.ddl.types.values() {
+            if meta.kind == UserTypeKind::Enum {
+                data.enums.insert(meta.oid, meta.labels.clone());
+                data.enum_names.insert(meta.name.to_ascii_lowercase(), meta.oid);
+            }
+        }
         // Also include defaults visible in the catalog but not mirrored in DDL.
         for relation in self.catalog.relations() {
             for attr in relation.visible_attributes() {
