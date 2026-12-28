@@ -137,6 +137,7 @@ struct TableCounters {
     n_tup_upd: u64,
     n_tup_del: u64,
     live_tuples: i64,
+    dead_tuples: i64,
     last_seq_scan: Option<SystemTime>,
     last_idx_scan: Option<SystemTime>,
     blocks_cached: u64,
@@ -633,6 +634,31 @@ impl StatsShared {
             .saturating_add(i64::try_from(inserted).unwrap_or(i64::MAX))
             .saturating_sub(i64::try_from(deleted).unwrap_or(i64::MAX))
             .max(0);
+        entry.dead_tuples = entry
+            .dead_tuples
+            .saturating_add(i64::try_from(updated.saturating_add(deleted)).unwrap_or(i64::MAX));
+    }
+
+    /// Returns the activity counters of one relation:
+    /// `(live_tuples, inserted, updated, deleted)`.
+    pub(crate) fn table_activity(&self, oid: u32) -> Option<(i64, u64, u64, u64)> {
+        let data = self.lock();
+        data.tables.get(&oid).map(|entry| {
+            (
+                entry.live_tuples,
+                entry.n_tup_ins,
+                entry.n_tup_upd,
+                entry.n_tup_del,
+            )
+        })
+    }
+
+    /// Records that a vacuum pass removed the dead tuples of `oid`.
+    pub(crate) fn record_vacuum(&self, oid: u32) {
+        let mut data = self.lock();
+        if let Some(entry) = data.tables.get_mut(&oid) {
+            entry.dead_tuples = 0;
+        }
     }
 
     /// Records a function call.
@@ -771,7 +797,7 @@ impl StatsShared {
                         blocks_hit: counters.blocks_hit as i64,
                         lastscan: stat_micros(lastscan),
                         live_tuples: counters.live_tuples,
-                        dead_tuples: 0,
+                        dead_tuples: counters.dead_tuples,
                     }
                 }
             })
@@ -1433,7 +1459,7 @@ fn table_rows(data: &StatsData, user_only: bool) -> Vec<Vec<Datum>> {
                 Datum::Int8(0),
                 Datum::Int8(0),
                 Datum::Int8(counters.live_tuples),
-                Datum::Int8(0),
+                Datum::Int8(counters.dead_tuples),
                 Datum::Int8(modifications as i64),
                 Datum::Int8(counters.n_tup_ins as i64),
                 Datum::Null,
