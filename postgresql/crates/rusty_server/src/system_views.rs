@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use rusty_catalog::{
-    Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, Oid, PG_CATALOG_NAMESPACE,
-    PG_PROC_RELATION, RelKind, Relation, RelationOptions,
+    Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, ColumnStatistics, Oid,
+    PG_CATALOG_NAMESPACE, PG_PROC_RELATION, PG_STATISTIC_RELATION, RelKind, Relation,
+    RelationOptions,
 };
 use rusty_types::Datum;
 use rusty_types::catalog::{RegProc, RegType};
@@ -29,6 +30,7 @@ const PG_OPERATOR_OID: u32 = 13_407;
 const PG_OPCLASS_OID: u32 = 13_408;
 const PG_CAST_OID: u32 = 13_409;
 const PG_POLICIES_OID: u32 = 13_410;
+const PG_STATS_OID: u32 = 13_411;
 
 /// One column of a virtual catalog view.
 struct ViewColumn {
@@ -183,6 +185,23 @@ const PG_POLICIES_COLUMNS: &[ViewColumn] = &[
     column("with_check", oid::OID_TEXT),
 ];
 
+const PG_STATS_COLUMNS: &[ViewColumn] = &[
+    column("schemaname", oid::OID_NAME),
+    column("tablename", oid::OID_NAME),
+    column("attname", oid::OID_NAME),
+    column("inherited", oid::OID_BOOL),
+    column("null_frac", oid::OID_FLOAT4),
+    column("avg_width", oid::OID_INT4),
+    column("n_distinct", oid::OID_FLOAT4),
+    column("most_common_vals", oid::OID_TEXT),
+    column("most_common_freqs", oid::OID_TEXT),
+    column("histogram_bounds", oid::OID_TEXT),
+    column("correlation", oid::OID_FLOAT4),
+    column("most_common_elems", oid::OID_TEXT),
+    column("most_common_elem_freqs", oid::OID_TEXT),
+    column("elem_count_histogram", oid::OID_TEXT),
+];
+
 /// PostgreSQL 18's complete set of operator names, used to pick operator
 /// function definitions out of the built-in registry.
 const PG18_OPERATOR_NAMES: &[&str] = &[
@@ -248,6 +267,11 @@ const VIEW_RELATIONS: &[ViewRelation] = &[
         oid: PG_POLICIES_OID,
         name: "pg_policies",
         columns: PG_POLICIES_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_STATS_OID,
+        name: "pg_stats",
+        columns: PG_STATS_COLUMNS,
     },
 ];
 
@@ -495,6 +519,141 @@ fn pg_policies_rows(catalog: &Catalog, ddl: &DdlState) -> Vec<Vec<Datum>> {
     entries.into_iter().map(|entry| entry.3).collect()
 }
 
+/// Estimates the average stored width of a column from its statistics.
+fn estimated_width(column: &ColumnStatistics) -> i32 {
+    let total_weight: f64 = column
+        .common_values
+        .iter()
+        .map(|(_, frequency)| *frequency)
+        .sum();
+    let width = if total_weight > 0.0 {
+        column
+            .common_values
+            .iter()
+            .map(|(value, frequency)| value.len() as f64 * *frequency)
+            .sum::<f64>()
+            / total_weight
+    } else if let (Some(min), Some(max)) = (&column.min, &column.max) {
+        (min.len() + max.len()) as f64 / 2.0
+    } else {
+        0.0
+    };
+    width.round().clamp(0.0, f64::from(i32::MAX)) as i32
+}
+
+/// Renders the most-common values of a column as a comma-separated list.
+fn mcv_values(column: &ColumnStatistics) -> Option<String> {
+    if column.common_values.is_empty() {
+        None
+    } else {
+        Some(
+            column
+                .common_values
+                .iter()
+                .map(|(value, _)| value.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+}
+
+/// Renders the most-common value frequencies of a column.
+fn mcv_frequencies(column: &ColumnStatistics) -> Option<String> {
+    if column.common_values.is_empty() {
+        None
+    } else {
+        Some(
+            column
+                .common_values
+                .iter()
+                .map(|(_, frequency)| format!("{frequency:.6}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+}
+
+/// Renders the value range of a column from its minimum and maximum.
+fn histogram_bounds(column: &ColumnStatistics) -> Option<String> {
+    match (&column.min, &column.max) {
+        (Some(min), Some(max)) => Some(format!("{min} .. {max}")),
+        (Some(min), None) => Some(min.clone()),
+        (None, Some(max)) => Some(max.clone()),
+        (None, None) => None,
+    }
+}
+
+/// Builds the rows of `pg_statistic` from the statistics collected by
+/// `ANALYZE`.
+fn pg_statistic_rows(ddl: &DdlState) -> Vec<Vec<Datum>> {
+    let mut rows = Vec::new();
+    for (relation_oid, statistics) in &ddl.relation_statistics {
+        for (attnum, column) in &statistics.columns {
+            let values = mcv_values(column);
+            let frequencies = mcv_frequencies(column);
+            let bounds = histogram_bounds(column);
+            let stakind1 = if values.is_some() { 1 } else { 0 };
+            let stakind2 = if bounds.is_some() { 2 } else { 0 };
+            rows.push(vec![
+                Datum::Oid(*relation_oid),
+                Datum::Int2(*attnum),
+                Datum::Bool(false),
+                Datum::Float4(column.null_fraction as f32),
+                Datum::Int4(estimated_width(column)),
+                Datum::Float4(column.distinct_count as f32),
+                Datum::Int2(stakind1),
+                Datum::Int2(stakind2),
+                frequencies.map_or(Datum::Null, Datum::Text),
+                values.map_or(Datum::Null, Datum::Text),
+                Datum::Null,
+                bounds.map_or(Datum::Null, Datum::Text),
+            ]);
+        }
+    }
+    rows
+}
+
+/// Builds the rows of the `pg_stats` view from the statistics collected by
+/// `ANALYZE`.
+fn pg_stats_rows(catalog: &Catalog, ddl: &DdlState) -> Vec<Vec<Datum>> {
+    let mut entries: Vec<(String, String, i16, Vec<Datum>)> = Vec::new();
+    for (relation_oid, statistics) in &ddl.relation_statistics {
+        let Ok(relation) = catalog.relation_by_oid(Oid::new(*relation_oid)) else {
+            continue;
+        };
+        let Some(schema) = schema_name(catalog, relation) else {
+            continue;
+        };
+        for (attnum, column) in &statistics.columns {
+            let Ok(attribute) = relation.attribute_by_number(*attnum) else {
+                continue;
+            };
+            if attribute.dropped {
+                continue;
+            }
+            let row = vec![
+                Datum::Text(schema.clone()),
+                Datum::Text(relation.name.clone()),
+                Datum::Text(attribute.name.clone()),
+                Datum::Bool(false),
+                Datum::Float4(column.null_fraction as f32),
+                Datum::Int4(estimated_width(column)),
+                Datum::Float4(column.distinct_count as f32),
+                mcv_values(column).map_or(Datum::Null, Datum::Text),
+                mcv_frequencies(column).map_or(Datum::Null, Datum::Text),
+                histogram_bounds(column).map_or(Datum::Null, Datum::Text),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+            ];
+            entries.push((schema.clone(), relation.name.clone(), *attnum, row));
+        }
+    }
+    entries.sort_by(|left, right| (&left.0, &left.1, left.2).cmp(&(&right.0, &right.1, right.2)));
+    entries.into_iter().map(|entry| entry.3).collect()
+}
+
 /// Generates the rows of every virtual `pg_catalog` view.
 pub(crate) fn rows(catalog: &Catalog, ddl: &DdlState) -> BTreeMap<u32, Vec<Vec<Datum>>> {
     let mut out = BTreeMap::new();
@@ -724,5 +883,7 @@ pub(crate) fn rows(catalog: &Catalog, ddl: &DdlState) -> BTreeMap<u32, Vec<Vec<D
     out.insert(PG_OPCLASS_OID, Vec::new());
     out.insert(PG_CAST_OID, Vec::new());
     out.insert(PG_POLICIES_OID, pg_policies_rows(catalog, ddl));
+    out.insert(PG_STATISTIC_RELATION.value(), pg_statistic_rows(ddl));
+    out.insert(PG_STATS_OID, pg_stats_rows(catalog, ddl));
     out
 }
