@@ -1659,6 +1659,10 @@ impl Session {
             .clone()
             .ok_or_else(|| DbError::feature_not_supported("COPY without a data directory"))?;
         self.txn.user = self.state.effective_user();
+        if !self.txn.open {
+            self.txn.read_only =
+                self.state.gucs.get("default_transaction_read_only") == Some("on");
+        }
         let session = self.engine_session_context();
         let copy_format = crate::engine::copy_wire_format(copy)?;
         match (&copy.direction, &copy.target) {
@@ -2288,6 +2292,10 @@ impl Session {
         if let Some(engine) = self.engine.clone() {
             if let Statement::Transaction(transaction) = statement {
                 return self.execute_transaction(&engine, transaction);
+            }
+            if !self.txn.open {
+                self.txn.read_only =
+                    self.state.gucs.get("default_transaction_read_only") == Some("on");
             }
             let route_to_engine = needs_engine(statement)
                 || (matches!(statement, Statement::Select(_))

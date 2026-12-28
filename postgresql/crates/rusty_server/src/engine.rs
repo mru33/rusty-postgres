@@ -185,8 +185,6 @@ impl TxnContext {
         self.xid = None;
         self.snapshot = None;
         self.isolation = isolation;
-        self.read_only = false;
-        self.deferrable = false;
         self.command_id = 0;
         self.savepoints.clear();
         self.table_locks.clear();
@@ -4119,6 +4117,20 @@ impl EngineInner {
             }
             self.current_xid = TransactionId::INVALID;
             return (context, Err(error));
+        }
+        if context.read_only && is_write(&statement) {
+            let command = read_only_command_name(&statement);
+            if !context.explicit {
+                context.clear();
+            }
+            self.current_xid = TransactionId::INVALID;
+            return (
+                context,
+                Err(DbError::new(
+                    "25006",
+                    format!("cannot execute {command} in a read-only transaction"),
+                )),
+            );
         }
         let write = is_write(&statement);
         let (implicit, command_id, snapshot) = match self.begin_statement(&mut context, write) {
@@ -24351,6 +24363,18 @@ impl EngineInner {
         statement: &CopyStmt,
         data: &[u8],
     ) -> (TxnContext, Result<u64, DbError>) {
+        if context.read_only {
+            if !context.explicit {
+                context.clear();
+            }
+            return (
+                context,
+                Err(DbError::new(
+                    "25006",
+                    "cannot execute COPY in a read-only transaction",
+                )),
+            );
+        }
         if let Err(error) =
             self.check_table_privileges(&Statement::Copy(statement.clone()), &context.user)
         {
@@ -26326,6 +26350,24 @@ fn static_sqlstate(code: &str) -> &'static str {
         "P0004" => "P0004",
         "XX000" => "XX000",
         _ => sqlstate::INTERNAL_ERROR,
+    }
+}
+
+/// Command name reported when a write statement is rejected in a read-only
+/// transaction.
+fn read_only_command_name(statement: &Statement) -> String {
+    match statement {
+        Statement::Insert(_) => "INSERT".to_owned(),
+        Statement::Update(_) => "UPDATE".to_owned(),
+        Statement::Delete(_) => "DELETE".to_owned(),
+        Statement::Merge(_) => "MERGE".to_owned(),
+        Statement::Copy(copy)
+            if matches!(copy.direction, rusty_sql::ast::CopyDirection::From) =>
+        {
+            "COPY".to_owned()
+        }
+        Statement::Select(_) => "SELECT FOR UPDATE".to_owned(),
+        other => statement_name(other).to_owned(),
     }
 }
 
