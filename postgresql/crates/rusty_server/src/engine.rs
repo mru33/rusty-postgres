@@ -3667,6 +3667,10 @@ impl EngineInner {
                 if let Some(query) = &copy.query {
                     collect_select_relations(query, &mut read_names);
                 }
+                if let Some(inner) = &copy.statement {
+                    collect_statement_relations_impl(inner, &mut read_names, true);
+                    collect_dml_target_relations(inner, &mut write_names);
+                }
             }
             _ => {}
         }
@@ -19748,15 +19752,46 @@ impl EngineInner {
     }
 
     fn copy_columns(&self, statement: &CopyStmt, session_id: i32) -> Result<usize, DbError> {
+        copy_options(statement)?;
         if let Some(query) = &statement.query {
             let plan = self.plan(&Statement::Select((**query).clone()), session_id)?;
             return Ok(plan.schema().len());
+        }
+        if let Some(inner) = &statement.statement {
+            return self.copy_statement_returning_columns(inner, session_id);
         }
         if statement.table.is_none() {
             return Err(DbError::feature_not_supported("COPY of a statement"));
         }
         let (_, columns, _) = self.copy_shape(statement)?;
         Ok(columns.len())
+    }
+
+    /// Returns the number of `RETURNING` columns of a DML statement used as a
+    /// COPY source, without executing the statement.
+    fn copy_statement_returning_columns(
+        &self,
+        statement: &Statement,
+        session_id: i32,
+    ) -> Result<usize, DbError> {
+        if !is_data_modifying_statement(statement) {
+            return Err(DbError::feature_not_supported("COPY of a statement"));
+        }
+        let plan = self.plan(statement, session_id)?;
+        let returning = match &plan {
+            Plan::Insert(node) => node.returning.len(),
+            Plan::Update(node) => node.returning.len(),
+            Plan::Delete(node) => node.returning.len(),
+            Plan::Merge(node) => node.returning.len(),
+            _ => return Err(DbError::feature_not_supported("COPY of a statement")),
+        };
+        if returning == 0 {
+            return Err(DbError::new(
+                "0A000",
+                "COPY query must have a RETURNING clause",
+            ));
+        }
+        Ok(returning)
     }
 
     fn reindex_context(
@@ -19834,7 +19869,8 @@ impl EngineInner {
             }
             return (context, Err(error));
         }
-        let (implicit, command_id, snapshot) = match self.begin_statement(&mut context, false) {
+        let write = statement.statement.is_some();
+        let (implicit, command_id, snapshot) = match self.begin_statement(&mut context, write) {
             Ok(prepared) => prepared,
             Err(error) => {
                 if !context.explicit {
@@ -19844,13 +19880,17 @@ impl EngineInner {
             }
         };
         let xid = context.xid.unwrap_or(TransactionId::INVALID);
+        let user = context.user.clone();
+        let database = context.database.clone();
         let result = self.copy_rows_out(
             statement,
             &snapshot,
             xid,
             command_id,
             context.backend_pid,
-            &context.user,
+            &user,
+            &database,
+            &mut context.command_id,
         );
         self.end_statement(&mut context, implicit, result.is_ok());
         (context, result)
@@ -19941,7 +19981,11 @@ impl EngineInner {
         } else {
             let text = std::str::from_utf8(data)
                 .map_err(|_| DbError::new("22021", "COPY data is not valid UTF-8"))?;
-            parse_copy_records(text, options, columns.len())?
+            let column_names: Vec<String> = columns
+                .iter()
+                .map(|(_, _, name)| name.clone())
+                .collect();
+            parse_copy_records(text, &options, &column_names)?
                 .into_iter()
                 .map(|record| {
                     let mut full = vec![Datum::Null; visible_count];
@@ -20125,6 +20169,7 @@ impl EngineInner {
             .any(|row| key_matches(row, &foreign_key.parent_columns, key)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_rows_out(
         &mut self,
         statement: &CopyStmt,
@@ -20133,6 +20178,8 @@ impl EngineInner {
         command_id: CommandId,
         session_id: i32,
         user: &str,
+        database: &str,
+        command_counter: &mut u32,
     ) -> Result<(Vec<u8>, u64), DbError> {
         let options = copy_options(statement)?;
         let (rows, names, type_oids): (Vec<Vec<Datum>>, Vec<String>, Vec<u32>) =
@@ -20158,6 +20205,29 @@ impl EngineInner {
                     user,
                 )?;
                 (batch_rows(&batches), names, type_oids)
+            } else if let Some(inner) = &statement.statement {
+                self.copy_statement_returning_columns(inner, session_id)?;
+                let result = self.modify(
+                    inner,
+                    &[],
+                    snapshot,
+                    xid,
+                    command_id,
+                    1024,
+                    session_id,
+                    "rustycolumnar",
+                    user,
+                    database,
+                    command_counter,
+                )?;
+                let names: Vec<String> =
+                    result.fields.iter().map(|field| field.name.clone()).collect();
+                let type_oids: Vec<u32> = result
+                    .fields
+                    .iter()
+                    .map(|field| field.type_oid as u32)
+                    .collect();
+                (result.rows, names, type_oids)
             } else if statement.table.is_some() {
                 let (relation_oid, columns, _) = self.copy_shape(statement)?;
                 let method = self.relation_method(relation_oid)?;
@@ -20208,7 +20278,7 @@ impl EngineInner {
         if options.format == CopyFormatKind::Binary {
             return Ok((format_binary_records(&rows, &type_oids), count));
         }
-        Ok((format_copy_records(&rows, options, &names), count))
+        Ok((format_copy_records(&rows, &options, &names), count))
     }
 
     fn copy_shape(&self, statement: &CopyStmt) -> Result<CopyShape, DbError> {
@@ -20699,12 +20769,28 @@ enum CopyFormatKind {
     Binary,
 }
 
+/// How `FORCE_QUOTE` applies to CSV output columns.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ForceQuote {
+    #[default]
+    None,
+    All,
+    Columns(Vec<String>),
+}
+
 /// Parsed COPY options.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct CopyOptions {
     format: CopyFormatKind,
     delimiter: u8,
     header: bool,
+    null: String,
+    quote: char,
+    escape: char,
+    force_quote: ForceQuote,
+    force_not_null: Vec<String>,
+    force_null: Vec<String>,
+    encoding: Option<String>,
 }
 
 fn copy_option_text(value: Option<&rusty_sql::ast::CopyOptionValue>) -> Option<String> {
@@ -20726,13 +20812,39 @@ pub(crate) fn copy_wire_format(statement: &CopyStmt) -> Result<rusty_pgwire::Cop
     })
 }
 
+fn copy_option_char(value: Option<&str>, name: &str) -> Result<char, DbError> {
+    let value = value
+        .ok_or_else(|| DbError::new("42601", format!("COPY {name} requires a value")))?;
+    let bytes = value.as_bytes();
+    if bytes.len() != 1 {
+        return Err(DbError::new(
+            "22023",
+            format!("COPY {name} must be a single one-byte character"),
+        ));
+    }
+    Ok(bytes[0] as char)
+}
+
 fn copy_options(statement: &CopyStmt) -> Result<CopyOptions, DbError> {
     let mut options = CopyOptions {
         format: if statement.binary { CopyFormatKind::Binary } else { CopyFormatKind::Text },
         delimiter: b'\t',
         header: false,
+        null: String::new(),
+        quote: '"',
+        escape: '"',
+        force_quote: ForceQuote::None,
+        force_not_null: Vec::new(),
+        force_null: Vec::new(),
+        encoding: None,
     };
     let mut delimiter_set = false;
+    let mut null_set = false;
+    let mut quote_set = false;
+    let mut escape_set = false;
+    let mut force_quote_set = false;
+    let mut force_not_null_set = false;
+    let mut force_null_set = false;
     for option in &statement.options {
         let name = option.name.to_ascii_uppercase();
         let value_text = copy_option_text(option.value.as_ref());
@@ -20766,32 +20878,171 @@ fn copy_options(statement: &CopyStmt) -> Result<CopyOptions, DbError> {
                     .ok_or_else(|| DbError::new("42601", "COPY delimiter must not be empty"))?;
                 delimiter_set = true;
             }
+            "NULL" => {
+                let value = value
+                    .ok_or_else(|| DbError::new("42601", "COPY null requires a value"))?;
+                options.null = value.to_owned();
+                null_set = true;
+            }
+            "QUOTE" => {
+                options.quote = copy_option_char(value, "quote")?;
+                quote_set = true;
+            }
+            "ESCAPE" => {
+                options.escape = copy_option_char(value, "escape")?;
+                escape_set = true;
+            }
+            "FORCE_QUOTE" => match option.value.as_ref() {
+                Some(rusty_sql::ast::CopyOptionValue::Star) => {
+                    options.force_quote = ForceQuote::All;
+                }
+                Some(rusty_sql::ast::CopyOptionValue::Columns(columns))
+                    if !columns.is_empty() =>
+                {
+                    options.force_quote = ForceQuote::Columns(
+                        columns.iter().map(|column| column.value.clone()).collect(),
+                    );
+                }
+                _ => {
+                    return Err(DbError::new(
+                        "42601",
+                        "COPY force_quote requires * or a column list",
+                    ));
+                }
+            },
+            "FORCE_NOT_NULL" | "FORCE_NULL" => {
+                let Some(rusty_sql::ast::CopyOptionValue::Columns(columns)) =
+                    option.value.as_ref()
+                else {
+                    return Err(DbError::new(
+                        "42601",
+                        format!(
+                            "COPY {} requires a column list",
+                            name.to_ascii_lowercase()
+                        ),
+                    ));
+                };
+                if columns.is_empty() {
+                    return Err(DbError::new(
+                        "42601",
+                        format!(
+                            "COPY {} requires a column list",
+                            name.to_ascii_lowercase()
+                        ),
+                    ));
+                }
+                let columns: Vec<String> =
+                    columns.iter().map(|column| column.value.clone()).collect();
+                if name == "FORCE_NOT_NULL" {
+                    options.force_not_null = columns;
+                } else {
+                    options.force_null = columns;
+                }
+            }
+            "ENCODING" => {
+                let value = value
+                    .ok_or_else(|| DbError::new("42601", "COPY encoding requires a value"))?;
+                let normalized = value.to_ascii_uppercase();
+                if !matches!(
+                    normalized.as_str(),
+                    "UTF8" | "UTF-8" | "UNICODE" | "SQL_ASCII" | "SQLASCII"
+                ) {
+                    return Err(DbError::new(
+                        "22023",
+                        format!("COPY encoding \"{value}\" is not recognized"),
+                    ));
+                }
+                options.encoding = Some(value.to_owned());
+            }
             other => {
                 return Err(DbError::feature_not_supported(&format!(
                     "COPY option {other}"
                 )));
             }
         }
+        if name == "FORCE_QUOTE" {
+            force_quote_set = true;
+        } else if name == "FORCE_NOT_NULL" {
+            force_not_null_set = true;
+        } else if name == "FORCE_NULL" {
+            force_null_set = true;
+        }
     }
-    if options.format == CopyFormatKind::Csv && !delimiter_set {
-        options.delimiter = b',';
+    if options.format == CopyFormatKind::Csv {
+        if !delimiter_set {
+            options.delimiter = b',';
+        }
+        if !escape_set {
+            options.escape = options.quote;
+        }
+        if !null_set {
+            options.null = String::new();
+        }
+    } else {
+        if !null_set {
+            options.null = r"\N".to_owned();
+        }
+        if quote_set {
+            return Err(DbError::feature_not_supported("COPY quote requires CSV mode"));
+        }
+        if escape_set {
+            return Err(DbError::feature_not_supported("COPY escape requires CSV mode"));
+        }
+    }
+    if force_quote_set && options.format != CopyFormatKind::Csv {
+        return Err(DbError::feature_not_supported(
+            "COPY FORCE_QUOTE requires CSV mode",
+        ));
+    }
+    if force_not_null_set && options.format != CopyFormatKind::Csv {
+        return Err(DbError::feature_not_supported(
+            "COPY FORCE_NOT_NULL requires CSV mode",
+        ));
+    }
+    if force_null_set && options.format != CopyFormatKind::Csv {
+        return Err(DbError::feature_not_supported(
+            "COPY FORCE_NULL requires CSV mode",
+        ));
+    }
+    if options.format == CopyFormatKind::Csv {
+        if options.delimiter as char == options.quote {
+            return Err(DbError::feature_not_supported(
+                "COPY delimiter and quote must be different",
+            ));
+        }
+        if options.null.contains(options.delimiter as char) {
+            return Err(DbError::feature_not_supported(
+                "COPY null representation cannot use delimiter character",
+            ));
+        }
+        if options.null.contains(options.quote) {
+            return Err(DbError::feature_not_supported(
+                "COPY null representation cannot use quote character",
+            ));
+        }
+        if options.null.contains('\n') || options.null.contains('\r') {
+            return Err(DbError::feature_not_supported(
+                "COPY null representation cannot use newline or carriage return",
+            ));
+        }
     }
     Ok(options)
 }
 
 fn parse_copy_records(
     text: &str,
-    options: CopyOptions,
-    column_count: usize,
+    options: &CopyOptions,
+    column_names: &[String],
 ) -> Result<Vec<Vec<Option<String>>>, DbError> {
     let mut records = match options.format {
-        CopyFormatKind::Text => parse_text_records(text, options.delimiter),
-        CopyFormatKind::Csv => parse_csv_records(text, options.delimiter)?,
+        CopyFormatKind::Text => parse_text_records(text, options),
+        CopyFormatKind::Csv => parse_csv_records(text, options, column_names)?,
         CopyFormatKind::Binary => Vec::new(),
     };
     if options.header && !records.is_empty() {
         records.remove(0);
     }
+    let column_count = column_names.len();
     for record in &records {
         if record.len() != column_count {
             return Err(DbError::new(
@@ -20806,19 +21057,19 @@ fn parse_copy_records(
     Ok(records)
 }
 
-fn parse_text_records(text: &str, delimiter: u8) -> Vec<Vec<Option<String>>> {
-    let delimiter = delimiter as char;
+fn parse_text_records(text: &str, options: &CopyOptions) -> Vec<Vec<Option<String>>> {
+    let delimiter = options.delimiter as char;
     text.lines()
         .map(|line| {
             line.split(delimiter)
-                .map(copy_text_field)
+                .map(|field| copy_text_field(field, &options.null))
                 .collect::<Vec<Option<String>>>()
         })
         .collect()
 }
 
-fn copy_text_field(field: &str) -> Option<String> {
-    if field == r"\N" {
+fn copy_text_field(field: &str, null: &str) -> Option<String> {
+    if field == null {
         return None;
     }
     let mut out = String::new();
@@ -20842,8 +21093,14 @@ fn copy_text_field(field: &str) -> Option<String> {
     Some(out)
 }
 
-fn parse_csv_records(text: &str, delimiter: u8) -> Result<Vec<Vec<Option<String>>>, DbError> {
-    let delimiter = delimiter as char;
+fn parse_csv_records(
+    text: &str,
+    options: &CopyOptions,
+    column_names: &[String],
+) -> Result<Vec<Vec<Option<String>>>, DbError> {
+    let delimiter = options.delimiter as char;
+    let quote = options.quote;
+    let escape = options.escape;
     let mut chars = text.chars().peekable();
     let mut records = Vec::new();
     let mut record: Vec<Option<String>> = Vec::new();
@@ -20853,43 +21110,56 @@ fn parse_csv_records(text: &str, delimiter: u8) -> Result<Vec<Vec<Option<String>
 
     while let Some(character) = chars.next() {
         if in_quotes {
-            if character == '"' {
-                if chars.peek() == Some(&'"') {
+            if character == quote {
+                if chars.peek() == Some(&quote) {
                     chars.next();
-                    field.push('"');
+                    field.push(quote);
                 } else {
                     in_quotes = false;
+                }
+            } else if character == escape && escape != quote {
+                match chars.next() {
+                    Some(next) => field.push(next),
+                    None => field.push(escape),
                 }
             } else {
                 field.push(character);
             }
             continue;
         }
-        match character {
-            '"' if field.is_empty() => {
-                in_quotes = true;
-                quoted = true;
-            }
-            '\n' => {
-                record.push(csv_field(&mut field, quoted));
+        if character == quote && field.is_empty() && !quoted {
+            in_quotes = true;
+            quoted = true;
+        } else if character == '\n' {
+            push_csv_field(
+                &mut record,
+                &mut field,
+                quoted,
+                options,
+                column_names,
+            );
+            quoted = false;
+            records.push(std::mem::take(&mut record));
+        } else if character == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+                push_csv_field(
+                    &mut record,
+                    &mut field,
+                    quoted,
+                    options,
+                    column_names,
+                );
                 quoted = false;
                 records.push(std::mem::take(&mut record));
+            } else {
+                field.push('\r');
             }
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                    record.push(csv_field(&mut field, quoted));
-                    quoted = false;
-                    records.push(std::mem::take(&mut record));
-                } else {
-                    field.push('\r');
-                }
-            }
-            character if character == delimiter => {
-                record.push(csv_field(&mut field, quoted));
-                quoted = false;
-            }
-            other => field.push(other),
+        } else if character == delimiter {
+            push_csv_field(&mut record, &mut field, quoted, options, column_names);
+            quoted = false;
+        } else {
+            field.push(character);
         }
     }
     if in_quotes {
@@ -20899,19 +21169,46 @@ fn parse_csv_records(text: &str, delimiter: u8) -> Result<Vec<Vec<Option<String>
         ));
     }
     if !field.is_empty() || quoted || !record.is_empty() {
-        record.push(csv_field(&mut field, quoted));
+        push_csv_field(&mut record, &mut field, quoted, options, column_names);
         records.push(record);
     }
     Ok(records)
 }
 
-fn csv_field(field: &mut String, quoted: bool) -> Option<String> {
+fn push_csv_field(
+    record: &mut Vec<Option<String>>,
+    field: &mut String,
+    quoted: bool,
+    options: &CopyOptions,
+    column_names: &[String],
+) {
     let value = std::mem::take(field);
-    if !quoted && value.is_empty() {
-        None
-    } else {
-        Some(value)
+    let index = record.len();
+    record.push(csv_field(value, quoted, index, options, column_names));
+}
+
+fn csv_field(
+    value: String,
+    quoted: bool,
+    index: usize,
+    options: &CopyOptions,
+    column_names: &[String],
+) -> Option<String> {
+    let name = column_names.get(index).map_or("", String::as_str);
+    let matches_column = |columns: &[String]| {
+        columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(name))
+    };
+    let force_not_null = matches_column(&options.force_not_null);
+    let force_null = matches_column(&options.force_null);
+    if force_null && value == options.null {
+        return None;
     }
+    if !quoted && !force_not_null && value == options.null {
+        return None;
+    }
+    Some(value)
 }
 
 fn text_to_datum(value: Option<String>, type_oid: u32) -> Result<Datum, DbError> {
@@ -20980,36 +21277,55 @@ fn format_binary_records(rows: &[Vec<Datum>], type_oids: &[u32]) -> Vec<u8> {
     out
 }
 
-fn format_copy_records(rows: &[Vec<Datum>], options: CopyOptions, names: &[String]) -> Vec<u8> {
+fn format_copy_records(rows: &[Vec<Datum>], options: &CopyOptions, names: &[String]) -> Vec<u8> {
     let mut out = String::new();
+    let force_quote_flags = resolve_force_quote(options, names);
     if options.header {
         let header: Vec<Datum> = names.iter().cloned().map(Datum::Text).collect();
-        out.push_str(&format_copy_row(&header, options));
+        let header_flags = vec![false; names.len()];
+        out.push_str(&format_copy_row(&header, options, &header_flags));
         out.push('\n');
     }
     for row in rows {
-        out.push_str(&format_copy_row(row, options));
+        out.push_str(&format_copy_row(row, options, &force_quote_flags));
         out.push('\n');
     }
     out.into_bytes()
 }
 
-fn format_copy_row(row: &[Datum], options: CopyOptions) -> String {
+fn resolve_force_quote(options: &CopyOptions, names: &[String]) -> Vec<bool> {
+    names
+        .iter()
+        .map(|name| match &options.force_quote {
+            ForceQuote::None => false,
+            ForceQuote::All => true,
+            ForceQuote::Columns(columns) => columns
+                .iter()
+                .any(|column| column.eq_ignore_ascii_case(name)),
+        })
+        .collect()
+}
+
+fn format_copy_row(row: &[Datum], options: &CopyOptions, force_quote_flags: &[bool]) -> String {
     row.iter()
-        .map(|value| format_copy_value(value, options))
+        .enumerate()
+        .map(|(index, value)| {
+            let force_quote = force_quote_flags.get(index).copied().unwrap_or(false);
+            format_copy_value(value, options, force_quote)
+        })
         .collect::<Vec<String>>()
         .join(&(options.delimiter as char).to_string())
 }
 
-fn format_copy_value(value: &Datum, options: CopyOptions) -> String {
+fn format_copy_value(value: &Datum, options: &CopyOptions, force_quote: bool) -> String {
     match options.format {
         CopyFormatKind::Text => match value {
-            Datum::Null => r"\N".to_owned(),
+            Datum::Null => options.null.clone(),
             other => escape_copy_text(&other.to_string(), options.delimiter),
         },
         CopyFormatKind::Csv => match value {
-            Datum::Null => String::new(),
-            other => escape_copy_csv(&other.to_string(), options.delimiter),
+            Datum::Null => options.null.clone(),
+            other => escape_copy_csv(&other.to_string(), options, force_quote),
         },
         CopyFormatKind::Binary => String::new(),
     }
@@ -21033,19 +21349,30 @@ fn escape_copy_text(value: &str, delimiter: u8) -> String {
     out
 }
 
-fn escape_copy_csv(value: &str, delimiter: u8) -> String {
-    let needs_quotes = value.is_empty()
+fn escape_copy_csv(value: &str, options: &CopyOptions, force_quote: bool) -> String {
+    let quote = options.quote;
+    let escape = options.escape;
+    let needs_quotes = force_quote
+        || value == options.null
         || value.chars().any(|character| {
-            character == delimiter as char
-                || character == '"'
+            character == options.delimiter as char
+                || character == quote
                 || character == '\n'
                 || character == '\r'
         });
-    if needs_quotes {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_owned()
+    if !needs_quotes {
+        return value.to_owned();
     }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push(quote);
+    for character in value.chars() {
+        if character == quote || character == escape {
+            out.push(escape);
+        }
+        out.push(character);
+    }
+    out.push(quote);
+    out
 }
 
 /// Computes the `pg_trigger.tgtype` bitmask for a trigger.
@@ -23670,7 +23997,13 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         Statement::Cluster(_) => Some(TxnLockMode::AccessExclusive),
         Statement::Copy(copy) => Some(match copy.direction {
             rusty_sql::ast::CopyDirection::From => TxnLockMode::RowExclusive,
-            rusty_sql::ast::CopyDirection::To => TxnLockMode::AccessShare,
+            rusty_sql::ast::CopyDirection::To => {
+                if copy.statement.is_some() {
+                    TxnLockMode::RowExclusive
+                } else {
+                    TxnLockMode::AccessShare
+                }
+            }
         }),
         Statement::Comment(_) => Some(TxnLockMode::AccessShare),
         Statement::SecurityLabel(_) => Some(TxnLockMode::AccessShare),
