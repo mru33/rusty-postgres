@@ -14,9 +14,11 @@ use rusty_types::oid::{
     OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT2VECTOR, OID_INT4, OID_INT8,
     OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_LINE, OID_LSEG, OID_MACADDR, OID_MACADDR8,
     OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_OIDVECTOR, OID_PATH, OID_PG_LSN, OID_POINT,
-    OID_POLYGON, OID_REGCLASS, OID_REGNAMESPACE, OID_REGPROC, OID_REGROLE, OID_REGTYPE, OID_TEXT,
-    OID_TEXT_ARRAY, OID_TID, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY,
-    OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_VARCHAR, OID_XID, OID_XID8, OID_XML,
+    OID_POLYGON, OID_REGCLASS, OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY,
+    OID_REGNAMESPACE, OID_REGOPER, OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE,
+    OID_REGTYPE, OID_TEXT, OID_TEXT_ARRAY, OID_TID, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
+    OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_VARCHAR, OID_XID, OID_XID8,
+    OID_XML,
 };
 use rusty_types::typeio::{TypeIo, TypeIoError};
 
@@ -126,6 +128,12 @@ input_fn!(pg_lsn_in, OID_PG_LSN);
 input_fn!(regclassin, OID_REGCLASS);
 input_fn!(regtypein, OID_REGTYPE);
 input_fn!(regprocin, OID_REGPROC);
+input_fn!(regprocedurein, OID_REGPROCEDURE);
+input_fn!(regoperin, OID_REGOPER);
+input_fn!(regoperatorin, OID_REGOPERATOR);
+input_fn!(regconfigin, OID_REGCONFIG);
+input_fn!(regdictionaryin, OID_REGDICTIONARY);
+input_fn!(regcollationin, OID_REGCOLLATION);
 input_fn!(regnamespacein, OID_REGNAMESPACE);
 input_fn!(regrolein, OID_REGROLE);
 
@@ -501,6 +509,48 @@ const TYPES: &[TypeIoEntry] = &[
         type_oid: OID_REGPROC,
         output_args: &[OID_REGPROC],
         input_fn: regprocin,
+    },
+    TypeIoEntry {
+        input: "regprocedurein",
+        output: "regprocedureout",
+        type_oid: OID_REGPROCEDURE,
+        output_args: &[OID_REGPROCEDURE],
+        input_fn: regprocedurein,
+    },
+    TypeIoEntry {
+        input: "regoperin",
+        output: "regoperout",
+        type_oid: OID_REGOPER,
+        output_args: &[OID_REGOPER],
+        input_fn: regoperin,
+    },
+    TypeIoEntry {
+        input: "regoperatorin",
+        output: "regoperatorout",
+        type_oid: OID_REGOPERATOR,
+        output_args: &[OID_REGOPERATOR],
+        input_fn: regoperatorin,
+    },
+    TypeIoEntry {
+        input: "regconfigin",
+        output: "regconfigout",
+        type_oid: OID_REGCONFIG,
+        output_args: &[OID_REGCONFIG],
+        input_fn: regconfigin,
+    },
+    TypeIoEntry {
+        input: "regdictionaryin",
+        output: "regdictionaryout",
+        type_oid: OID_REGDICTIONARY,
+        output_args: &[OID_REGDICTIONARY],
+        input_fn: regdictionaryin,
+    },
+    TypeIoEntry {
+        input: "regcollationin",
+        output: "regcollationout",
+        type_oid: OID_REGCOLLATION,
+        output_args: &[OID_REGCOLLATION],
+        input_fn: regcollationin,
     },
     TypeIoEntry {
         input: "regnamespacein",

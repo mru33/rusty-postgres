@@ -13,8 +13,9 @@ use rusty_types::oid::{
 use rusty_types::oid::{
     OID_BIT, OID_BOX, OID_CID, OID_CIRCLE, OID_INT2VECTOR, OID_LINE, OID_LSEG, OID_MACADDR8,
     OID_OIDVECTOR, OID_PATH, OID_POINT, OID_POLYGON, OID_REGCLASS, OID_REGCLASS_ARRAY,
-    OID_REGCOLLATION, OID_REGNAMESPACE, OID_REGOPER, OID_REGOPERATOR, OID_REGPROC,
-    OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE, OID_TID, OID_VARBIT, OID_XID,
+    OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY, OID_REGNAMESPACE, OID_REGOPER,
+    OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE, OID_TID,
+    OID_VARBIT, OID_XID,
 };
 
 /// `text[]`, the array type used by JSON path and key-set arguments.
@@ -87,6 +88,8 @@ pub const fn type_name(oid: u32) -> &'static str {
         OID_REGPROCEDURE => "regprocedure",
         OID_REGOPER => "regoper",
         OID_REGOPERATOR => "regoperator",
+        OID_REGCONFIG => "regconfig",
+        OID_REGDICTIONARY => "regdictionary",
         OID_REGNAMESPACE => "regnamespace",
         OID_REGROLE => "regrole",
         OID_REGCOLLATION => "regcollation",

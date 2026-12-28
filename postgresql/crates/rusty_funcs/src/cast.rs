@@ -11,9 +11,11 @@ use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BIT, OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_CHAR, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8,
     OID_INET, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_MACADDR,
-    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN, OID_TEXT, OID_TIME,
-    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT,
-    OID_XID8, OID_XML,
+    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN, OID_REGCLASS,
+    OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY, OID_REGNAMESPACE, OID_REGOPER,
+    OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE, OID_TEXT,
+    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID,
+    OID_VARBIT, OID_XID8, OID_XML,
 };
 use rusty_types::tsquery::TsQuery;
 use rusty_types::tsvector::TsVector;
@@ -57,7 +59,18 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
         OID_NAME => to_name(value),
         OID_BPCHAR => to_bpchar(value),
         OID_CHAR => to_char_value(value),
-        OID_OID => to_oid(value),
+        OID_OID
+        | OID_REGCLASS
+        | OID_REGTYPE
+        | OID_REGPROC
+        | OID_REGPROCEDURE
+        | OID_REGOPER
+        | OID_REGOPERATOR
+        | OID_REGCONFIG
+        | OID_REGDICTIONARY
+        | OID_REGCOLLATION
+        | OID_REGNAMESPACE
+        | OID_REGROLE => to_oid(value),
         OID_BOOL => to_bool(value),
         OID_INT2 => to_integer(value, OID_INT2, i128::from(i16::MIN), i128::from(i16::MAX)),
         OID_INT4 => to_integer(value, OID_INT4, i128::from(i32::MIN), i128::from(i32::MAX)),

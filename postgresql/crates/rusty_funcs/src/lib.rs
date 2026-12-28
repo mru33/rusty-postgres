@@ -103,6 +103,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod advisory;
 mod aggregate;
 mod arithmetic;
 mod array;
