@@ -3042,3 +3042,41 @@ fn access_method_commands_return_command_tags() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn operator_class_family_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(&mut client, "CREATE OPERATOR FAMILY myfam USING btree");
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("CREATE OPERATOR FAMILY")
+    );
+
+    let results = run(&mut client, "DROP OPERATOR FAMILY myfam USING btree");
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("DROP OPERATOR FAMILY")
+    );
+
+    let results = run(
+        &mut client,
+        "CREATE OPERATOR CLASS myclass FOR TYPE int4 USING btree AS OPERATOR 1 < (int4, int4)",
+    );
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("CREATE OPERATOR CLASS")
+    );
+
+    let results = run(&mut client, "DROP OPERATOR CLASS myclass USING btree");
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("DROP OPERATOR CLASS")
+    );
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

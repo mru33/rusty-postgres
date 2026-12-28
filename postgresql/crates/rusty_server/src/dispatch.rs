@@ -98,8 +98,12 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::CreateAggregate(_) => Ok(QueryResult::command("CREATE AGGREGATE")),
         Statement::CreateEventTrigger(_) => Ok(QueryResult::command("CREATE EVENT TRIGGER")),
         Statement::CreateOperator(_) => Ok(QueryResult::command("CREATE OPERATOR")),
+        Statement::CreateOperatorClass(_) => Ok(QueryResult::command("CREATE OPERATOR CLASS")),
+        Statement::CreateOperatorFamily(_) => Ok(QueryResult::command("CREATE OPERATOR FAMILY")),
         Statement::CreateConversion(_) => Ok(QueryResult::command("CREATE CONVERSION")),
         Statement::CreateAccessMethod(_) => Ok(QueryResult::command("CREATE ACCESS METHOD")),
+        Statement::CreateOperatorClass(_) => Ok(QueryResult::command("CREATE OPERATOR CLASS")),
+        Statement::CreateOperatorFamily(_) => Ok(QueryResult::command("CREATE OPERATOR FAMILY")),
         Statement::CreateCollation(_) => Ok(QueryResult::command("CREATE COLLATION")),
         Statement::AlterCollation(_) => Ok(QueryResult::command("ALTER COLLATION")),
         Statement::Drop(drop)
@@ -138,8 +142,12 @@ pub fn describe(
         | Statement::CreateEventTrigger(_)
         | Statement::AlterEventTrigger(_)
         | Statement::CreateOperator(_)
+        | Statement::CreateOperatorClass(_)
+        | Statement::CreateOperatorFamily(_)
         | Statement::CreateConversion(_)
         | Statement::CreateAccessMethod(_)
+        | Statement::CreateOperatorClass(_)
+        | Statement::CreateOperatorFamily(_)
         | Statement::CreateCollation(_)
         | Statement::AlterCollation(_) => Ok(None),
         other => Err(DbError::feature_not_supported(statement_kind(other))),
@@ -434,8 +442,12 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::CreateEventTrigger(_) => "CREATE EVENT TRIGGER",
         Statement::AlterEventTrigger(_) => "ALTER EVENT TRIGGER",
         Statement::CreateOperator(_) => "CREATE OPERATOR",
+        Statement::CreateOperatorClass(_) => "CREATE OPERATOR CLASS",
+        Statement::CreateOperatorFamily(_) => "CREATE OPERATOR FAMILY",
         Statement::CreateConversion(_) => "CREATE CONVERSION",
         Statement::CreateAccessMethod(_) => "CREATE ACCESS METHOD",
+        Statement::CreateOperatorClass(_) => "CREATE OPERATOR CLASS",
+        Statement::CreateOperatorFamily(_) => "CREATE OPERATOR FAMILY",
         Statement::Grant(_) => "GRANT",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::Drop(_) => "DROP",
