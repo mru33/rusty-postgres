@@ -29,6 +29,7 @@ use crate::text;
 use crate::textsearch;
 use crate::typeinfo;
 use crate::uuid;
+use crate::wal;
 use crate::xml;
 
 /// Registers every built-in scalar, aggregate and window function.
@@ -57,6 +58,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     hooks::register(registry)?;
     misc::register(registry)?;
     crate::pg_catalog_intro::register(registry)?;
+    wal::register(registry)?;
     session::register(registry)?;
     aggregate::register(registry)?;
     register_windows(registry)?;
