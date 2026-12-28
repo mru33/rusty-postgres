@@ -59,7 +59,7 @@ use rusty_exec::{
 use rusty_funcs::{
     CatalogIntrospectData, Registry, SessionContext, cast, set_catalog_introspect_provider,
 };
-use rusty_heap::{HeapTable, Tid};
+use rusty_heap::{HEAP_RMID, HeapPageImageRedo, HeapRedo, HeapTable, Tid};
 use rusty_index::{BTreeIndex, OrdComparator};
 use rusty_initdb::{CatalogSnapshot, read_snapshot, write_snapshot};
 use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus};
@@ -99,7 +99,10 @@ use rusty_types::oid;
 use rusty_vacuum::{
     AutoVacuumAction, AutoVacuumConfig, TableActivity, VacuumDriver, VacuumOptions, VacuumParams,
 };
-use rusty_wal::{WalConfig, WalWriter};
+use rusty_wal::{
+    DEFAULT_SEGMENT_SIZE, Lsn, PAGE_IMAGE_RMID, ResourceManager, SegmentNaming, TimelineId,
+    WalConfig, WalReader, WalWriter,
+};
 
 use crate::ddl::{
     DDL_FILE, DatabaseMeta, DdlState, DomainCheck, FunctionMeta, LanguageMeta, NamespaceMeta,
@@ -750,14 +753,11 @@ impl Engine {
             let storage = match method {
                 AccessMethod::Heap => {
                     let path = relation_path(&data_dir, oid);
-                    let table = if path.exists() {
-                        HeapTable::open(&path).map_err(heap_error)?
-                    } else {
-                        HeapTable::create(&path).map_err(heap_error)?
-                    };
+                    let table = open_heap_storage(&data_dir, oid, &path)?;
                     TableStorage::Heap(Box::new(table))
                 }
                 AccessMethod::Columnar => {
+                    // Columnar storage has no WAL support; recovery is heap-only.
                     let path = columnar_path(&data_dir, oid);
                     let columns = relation.visible_attributes().count();
                     let table = if path.exists() {
@@ -5329,9 +5329,11 @@ impl EngineInner {
             let storage = match method {
                 AccessMethod::Heap => {
                     let path = relation_path(&self.data_dir, oid.value());
-                    TableStorage::Heap(Box::new(HeapTable::create(&path).map_err(heap_error)?))
+                    let table = create_heap_storage(&self.data_dir, oid.value(), &path)?;
+                    TableStorage::Heap(Box::new(table))
                 }
                 AccessMethod::Columnar => {
+                    // Columnar storage has no WAL support; recovery is heap-only.
                     let path = columnar_path(&self.data_dir, oid.value());
                     TableStorage::Columnar(Box::new(
                         ColumnarTable::create(
@@ -8728,7 +8730,7 @@ impl EngineInner {
                 for suffix in [".fsm", ".vm", ".toast"] {
                     let _ = fs::remove_file(format!("{}{suffix}", path.display()));
                 }
-                let table = HeapTable::create(&path).map_err(heap_error)?;
+                let table = create_heap_storage(&self.data_dir, oid.value(), &path)?;
                 self.relations
                     .insert(oid.value(), TableStorage::Heap(Box::new(table)));
             }
@@ -8973,6 +8975,9 @@ impl EngineInner {
                 let params = VacuumParams::new(snapshot, &self.clog, xid, oldest_xmin);
                 let outcome = driver.vacuum(&params).map_err(vacuum_error)?;
                 let table = HeapTable::open(&path).map_err(heap_error)?;
+                // Vacuum rewrote the heap without WAL; start a fresh log so
+                // stale pre-vacuum page images are not replayed over it.
+                enable_heap_wal(&self.data_dir, oid.value(), &table)?;
                 self.relations
                     .insert(oid.value(), TableStorage::Heap(Box::new(table)));
                 let dead: BTreeSet<u64> = outcome
@@ -11158,7 +11163,7 @@ impl EngineInner {
         let storage = match method {
             AccessMethod::Heap => {
                 let path = relation_path(&self.data_dir, oid.value());
-                let table = HeapTable::create(&path).map_err(heap_error)?;
+                let table = create_heap_storage(&self.data_dir, oid.value(), &path)?;
                 for row in &new_rows {
                     table
                         .insert(HeapTupleHeader::new(xid, command_id), row)
@@ -11325,6 +11330,7 @@ impl EngineInner {
                     for suffix in [".fsm", ".vm", ".toast"] {
                         let _ = fs::remove_file(format!("{}{suffix}", path.display()));
                     }
+                    let _ = fs::remove_dir_all(relation_wal_path(&self.data_dir, oid.value()));
                 }
                 TableStorage::Columnar(_) => {
                     let _ = fs::remove_dir_all(columnar_path(&self.data_dir, oid.value()));
@@ -16269,7 +16275,8 @@ impl EngineInner {
         let storage = match method {
             AccessMethod::Heap => {
                 let path = relation_path(&self.data_dir, oid.value());
-                TableStorage::Heap(Box::new(HeapTable::create(&path).map_err(heap_error)?))
+                let table = create_heap_storage(&self.data_dir, oid.value(), &path)?;
+                TableStorage::Heap(Box::new(table))
             }
             AccessMethod::Columnar => {
                 let path = columnar_path(&self.data_dir, oid.value());
@@ -16380,7 +16387,8 @@ impl EngineInner {
         let storage = match method {
             AccessMethod::Heap => {
                 let path = relation_path(&self.data_dir, oid.value());
-                TableStorage::Heap(Box::new(HeapTable::create(&path).map_err(heap_error)?))
+                let table = create_heap_storage(&self.data_dir, oid.value(), &path)?;
+                TableStorage::Heap(Box::new(table))
             }
             AccessMethod::Columnar => {
                 let path = columnar_path(&self.data_dir, oid.value());
@@ -16577,7 +16585,8 @@ impl EngineInner {
         let storage = match method {
             AccessMethod::Heap => {
                 let path = relation_path(&self.data_dir, oid.value());
-                TableStorage::Heap(Box::new(HeapTable::create(&path).map_err(heap_error)?))
+                let table = create_heap_storage(&self.data_dir, oid.value(), &path)?;
+                TableStorage::Heap(Box::new(table))
             }
             AccessMethod::Columnar => {
                 let path = columnar_path(&self.data_dir, oid.value());
@@ -22395,6 +22404,101 @@ fn relation_path(data_dir: &Path, oid: u32) -> PathBuf {
     data_dir.join("base").join(oid.to_string())
 }
 
+/// Per-relation WAL directory for a user heap: `PGDATA/pg_wal/<oid>`.
+///
+/// System relations use OIDs below 16384 (`rusty_catalog`), so user WAL
+/// directories never collide with them.
+fn relation_wal_path(data_dir: &Path, oid: u32) -> PathBuf {
+    data_dir.join("pg_wal").join(oid.to_string())
+}
+
+/// Removes a relation's WAL directory and any segments in it.
+fn reset_relation_wal(data_dir: &Path, oid: u32) -> Result<(), DbError> {
+    let wal_dir = relation_wal_path(data_dir, oid);
+    match fs::remove_dir_all(&wal_dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(&wal_dir, &error)),
+    }
+}
+
+/// Replays a heap relation's WAL from LSN zero into `table`.
+///
+/// Every heap tuple record is dispatched to [`HeapRedo`] and every
+/// full-page image to [`HeapPageImageRedo`]. Records from other resource
+/// managers are ignored. A missing or empty WAL directory is a no-op.
+fn replay_heap_wal(data_dir: &Path, oid: u32, table: &Arc<HeapTable>) -> Result<(), DbError> {
+    let wal_dir = relation_wal_path(data_dir, oid);
+    let naming = SegmentNaming::new(TimelineId::FIRST, DEFAULT_SEGMENT_SIZE).map_err(wal_error)?;
+    let has_wal = wal_dir.join(naming.file_name(0)).exists()
+        || wal_dir.join(naming.sealed_file_name(0)).exists();
+    if !has_wal {
+        return Ok(());
+    }
+    let mut heap_redo = HeapRedo::new(Arc::clone(table));
+    let mut page_redo = HeapPageImageRedo::new(Arc::clone(table));
+    let mut reader = WalReader::open(
+        &wal_dir,
+        TimelineId::FIRST,
+        DEFAULT_SEGMENT_SIZE,
+        Lsn::ZERO,
+    )
+    .map_err(wal_error)?;
+    while let Some(record) = reader.next_record().map_err(wal_error)? {
+        match record.rmid {
+            HEAP_RMID => heap_redo.redo(&record).map_err(wal_error)?,
+            PAGE_IMAGE_RMID => page_redo.redo(&record).map_err(wal_error)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Replaces a relation's WAL with a fresh empty log and starts writing to it.
+fn enable_heap_wal(data_dir: &Path, oid: u32, table: &HeapTable) -> Result<(), DbError> {
+    reset_relation_wal(data_dir, oid)?;
+    table
+        .enable_wal(relation_wal_path(data_dir, oid))
+        .map_err(heap_error)
+}
+
+/// Opens or creates a user heap relation and enables WAL on it.
+///
+/// Existing WAL is replayed into the heap before a fresh writer is started,
+/// because `enable_wal` truncates segment 0. This also recovers a relation
+/// whose data file is missing or empty but whose WAL survived.
+fn open_heap_storage(data_dir: &Path, oid: u32, path: &Path) -> Result<HeapTable, DbError> {
+    let table = if path.exists() {
+        HeapTable::open(path).map_err(heap_error)?
+    } else {
+        HeapTable::create(path).map_err(heap_error)?
+    };
+    let shared = Arc::new(table);
+    replay_heap_wal(data_dir, oid, &shared)?;
+    let table = Arc::try_unwrap(shared).map_err(|_| {
+        DbError::new(
+            sqlstate::INTERNAL_ERROR,
+            format!("heap relation {oid} is still shared after WAL replay"),
+        )
+    })?;
+    enable_heap_wal(data_dir, oid, &table)?;
+    Ok(table)
+}
+
+/// Creates fresh heap storage for a user relation and starts a fresh WAL on it.
+///
+/// Any WAL from the relation's previous contents is discarded so it cannot
+/// resurrect rows after a truncate or rewrite.
+fn create_heap_storage(data_dir: &Path, oid: u32, path: &Path) -> Result<HeapTable, DbError> {
+    let table = HeapTable::create(path).map_err(heap_error)?;
+    enable_heap_wal(data_dir, oid, &table)?;
+    Ok(table)
+}
+
+fn wal_error(error: rusty_wal::WalError) -> DbError {
+    DbError::new(sqlstate::INTERNAL_ERROR, format!("WAL error: {error}"))
+}
+
 fn columnar_path(data_dir: &Path, oid: u32) -> PathBuf {
     data_dir.join("base").join(format!("{oid}_columnar"))
 }
@@ -24323,13 +24427,10 @@ fn ensure_storage<'a>(
         let storage = match method {
             AccessMethod::Heap => {
                 let path = relation_path(data_dir, oid);
-                TableStorage::Heap(Box::new(if path.exists() {
-                    HeapTable::open(&path).map_err(heap_error)?
-                } else {
-                    HeapTable::create(&path).map_err(heap_error)?
-                }))
+                TableStorage::Heap(Box::new(open_heap_storage(data_dir, oid, &path)?))
             }
             AccessMethod::Columnar => {
+                // Columnar storage has no WAL support; recovery is heap-only.
                 let path = columnar_path(data_dir, oid);
                 TableStorage::Columnar(Box::new(if path.exists() {
                     ColumnarTable::open(&path).map_err(columnar_error)?
