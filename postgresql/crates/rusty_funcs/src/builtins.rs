@@ -81,6 +81,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     crate::sequence::register(registry)?;
     stat_funcs::register(registry)?;
     large_object::register(registry)?;
+    crate::trigger_funcs::register(registry)?;
     Ok(())
 }
 

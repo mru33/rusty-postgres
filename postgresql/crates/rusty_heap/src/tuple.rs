@@ -33,8 +33,9 @@ use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
     OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME,
-    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSVECTOR,
 };
+use rusty_types::tsvector::TsVector;
 
 use crate::error::HeapError;
 use crate::toast::Compression;
@@ -249,6 +250,7 @@ fn encode_datum(datum: &Datum) -> Result<(u32, Vec<u8>), HeapError> {
         }
         Datum::Json(value) => Ok((OID_JSON, value.as_bytes().to_vec())),
         Datum::Jsonb(value) => Ok((OID_JSONB, value.as_bytes().to_vec())),
+        Datum::TsVector(value) => Ok((OID_TSVECTOR, value.to_string().into_bytes())),
         other => Err(HeapError::UnsupportedType(other.type_oid())),
     }
 }
@@ -319,6 +321,13 @@ fn decode_datum(type_oid: u32, payload: &[u8]) -> Result<Datum, HeapError> {
                 OID_JSON => Datum::Json(text),
                 _ => Datum::Jsonb(text),
             })
+        }
+        OID_TSVECTOR => {
+            let text = std::str::from_utf8(payload)
+                .map_err(|err| corrupt(format!("attribute text is not UTF-8: {err}")))?;
+            TsVector::parse(text)
+                .map(Datum::TsVector)
+                .map_err(|err| corrupt(format!("invalid tsvector: {err}")))
         }
         OID_BYTEA => Ok(Datum::Bytea(payload.to_vec())),
         OID_DATE => {

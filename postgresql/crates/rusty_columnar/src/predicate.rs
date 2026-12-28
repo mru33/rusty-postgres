@@ -45,7 +45,8 @@ impl Key {
             | ColumnKind::Text
             | ColumnKind::Json
             | ColumnKind::Jsonb
-            | ColumnKind::Bytea => None,
+            | ColumnKind::Bytea
+            | ColumnKind::TsVector => None,
         }
     }
 

@@ -1,6 +1,7 @@
 //! Column value kinds, zone maps and per-chunk encoding.
 
 use rusty_types::Datum;
+use rusty_types::tsvector::TsVector;
 
 use crate::error::TableError;
 use crate::predicate::{Key, Predicate};
@@ -168,6 +169,8 @@ pub enum ColumnKind {
     Jsonb = 9,
     /// `bytea`.
     Bytea = 10,
+    /// `tsvector`.
+    TsVector = 11,
 }
 
 impl ColumnKind {
@@ -191,6 +194,7 @@ impl ColumnKind {
             8 => Ok(Self::Json),
             9 => Ok(Self::Jsonb),
             10 => Ok(Self::Bytea),
+            11 => Ok(Self::TsVector),
             other => Err(TableError::corrupt(format!("unknown column kind {other}"))),
         }
     }
@@ -209,6 +213,7 @@ impl ColumnKind {
             Datum::Json(_) => Ok(Some(Self::Json)),
             Datum::Jsonb(_) => Ok(Some(Self::Jsonb)),
             Datum::Bytea(_) => Ok(Some(Self::Bytea)),
+            Datum::TsVector(_) => Ok(Some(Self::TsVector)),
             other => Err(TableError::UnsupportedType(other.type_name().to_owned())),
         }
     }
@@ -223,7 +228,7 @@ impl ColumnKind {
             Self::Int8 => Datum::Int8(code as i64),
             Self::Float4 => Datum::Float4(f32::from_bits(code as u32)),
             Self::Float8 => Datum::Float8(f64::from_bits(code)),
-            Self::Text | Self::Json | Self::Jsonb | Self::Bytea => Datum::Null,
+            Self::Text | Self::Json | Self::Jsonb | Self::Bytea | Self::TsVector => Datum::Null,
         }
     }
 }
@@ -348,6 +353,7 @@ fn logical_size(datum: &Datum) -> usize {
     match datum {
         Datum::Null => 0,
         Datum::Text(value) | Datum::Json(value) | Datum::Jsonb(value) => value.len(),
+        Datum::TsVector(value) => value.to_string().len(),
         Datum::Bytea(value) => value.len(),
         _ => 8,
     }
@@ -439,7 +445,7 @@ fn zone_map(kind: ColumnKind, values: &[&Datum]) -> ZoneMap {
                 max: max.map(ZoneValue::Text),
             }
         }
-        ColumnKind::Bytea | ColumnKind::Null => ZoneMap::default(),
+        ColumnKind::Bytea | ColumnKind::TsVector | ColumnKind::Null => ZoneMap::default(),
     }
 }
 
@@ -469,7 +475,7 @@ fn candidates(kind: ColumnKind) -> &'static [Recipe] {
         ColumnKind::Null => &EMPTY,
         ColumnKind::Bool | ColumnKind::Int2 | ColumnKind::Int4 | ColumnKind::Int8 => &INTEGER,
         ColumnKind::Float4 | ColumnKind::Float8 => &FLOAT,
-        ColumnKind::Text | ColumnKind::Json | ColumnKind::Jsonb => &TEXT,
+        ColumnKind::Text | ColumnKind::Json | ColumnKind::Jsonb | ColumnKind::TsVector => &TEXT,
         ColumnKind::Bytea => &BYTES,
     }
 }
@@ -481,14 +487,18 @@ fn encode_recipe(
 ) -> Result<Vec<u8>, TableError> {
     match recipe {
         Recipe::Fsst => {
-            let strings: Vec<&[u8]> = non_null
+            let strings: Vec<Vec<u8>> = non_null
                 .iter()
                 .map(|value| match value {
-                    Datum::Text(text) | Datum::Json(text) | Datum::Jsonb(text) => text.as_bytes(),
-                    _ => &[],
+                    Datum::Text(text) | Datum::Json(text) | Datum::Jsonb(text) => {
+                        text.as_bytes().to_vec()
+                    }
+                    Datum::TsVector(vector) => vector.to_string().into_bytes(),
+                    _ => Vec::new(),
                 })
                 .collect();
-            Ok(fsst::encode(&strings)?)
+            let references: Vec<&[u8]> = strings.iter().map(Vec::as_slice).collect();
+            Ok(fsst::encode(&references)?)
         }
         Recipe::Lz4 => {
             let mut bytes = Vec::new();
@@ -645,6 +655,11 @@ fn decode_all(
                         ColumnKind::Text => Ok(Datum::Text(text)),
                         ColumnKind::Json => Ok(Datum::Json(text)),
                         ColumnKind::Jsonb => Ok(Datum::Jsonb(text)),
+                        ColumnKind::TsVector => TsVector::parse(&text)
+                            .map(Datum::TsVector)
+                            .map_err(|error| {
+                                TableError::corrupt(format!("invalid tsvector: {error}"))
+                            }),
                         _ => Err(TableError::corrupt("text recipe in a non-text column")),
                     }
                 })

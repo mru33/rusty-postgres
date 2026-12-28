@@ -15769,17 +15769,25 @@ impl EngineInner {
                 format!("\"{}\" is not a table or view", relation.name),
             ));
         }
-        let Some(function_oid) = self.function_oid_by_name(&create.function) else {
-            let function_name = create
-                .function
-                .parts
-                .last()
-                .map(|part| part.value.clone())
-                .unwrap_or_default();
-            return Err(DbError::new(
-                "42704",
-                format!("function {function_name}() does not exist"),
-            ));
+        let function_oid = match self.function_oid_by_name(&create.function) {
+            Some(oid) => oid,
+            None => {
+                let function_name = create
+                    .function
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                match crate::builtin_triggers::oid_for_name(&function_name) {
+                    Some(oid) => oid,
+                    None => {
+                        return Err(DbError::new(
+                            "42704",
+                            format!("function {function_name}() does not exist"),
+                        ));
+                    }
+                }
+            }
         };
         if self.ddl.triggers.values().any(|trigger| {
             trigger.name == create.name.value && trigger.relation == relation.oid.value()
@@ -18897,6 +18905,12 @@ impl EngineInner {
                     }
                 }
                 let Some(meta) = self.ddl.functions.get(&trigger.function_oid).cloned() else {
+                    if let Some(name) = crate::builtin_triggers::name_for_oid(trigger.function_oid) {
+                        return Err(DbError::new(
+                            "39P01",
+                            format!("{name} must be fired FOR EACH ROW"),
+                        ));
+                    }
                     return Err(DbError::new(
                         "42883",
                         format!("function for trigger \"{}\" does not exist", trigger.name),
@@ -18980,12 +18994,15 @@ impl EngineInner {
                         continue;
                     }
                 }
-                let Some(meta) = self.ddl.functions.get(&trigger.function_oid).cloned() else {
+                let meta = self.ddl.functions.get(&trigger.function_oid).cloned();
+                if meta.is_none()
+                    && crate::builtin_triggers::name_for_oid(trigger.function_oid).is_none()
+                {
                     return Err(DbError::new(
                         "42883",
                         format!("function for trigger \"{}\" does not exist", trigger.name),
                     ));
-                };
+                }
                 let mut context = TriggerContext::new(
                     trigger.name.clone(),
                     when,
@@ -19004,17 +19021,23 @@ impl EngineInner {
                 if let Some(values) = current_new.as_deref() {
                     context = context.with_new(trigger_row_fields(names, values));
                 }
-                let outcome = self.invoke_trigger(
-                    &meta,
-                    &context,
-                    xid,
-                    batch_size,
-                    access_method,
-                    session_id,
-                    user,
-                    database,
-                    command_counter,
-                )?;
+                let outcome = if let Some(meta) = &meta {
+                    self.invoke_trigger(
+                        meta,
+                        &context,
+                        xid,
+                        batch_size,
+                        access_method,
+                        session_id,
+                        user,
+                        database,
+                        command_counter,
+                    )?
+                } else {
+                    let name = crate::builtin_triggers::name_for_oid(trigger.function_oid)
+                        .unwrap_or_default();
+                    crate::builtin_triggers::invoke(name, &context)?
+                };
                 if when == TriggerWhen::Before {
                     match outcome.row {
                         None => return Ok(None),
