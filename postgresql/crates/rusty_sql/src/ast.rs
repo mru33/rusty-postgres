@@ -1433,6 +1433,8 @@ pub enum DropObjectType {
     Server,
     /// `USER MAPPING`
     UserMapping,
+    /// `FOREIGN TABLE`
+    ForeignTable,
     /// `ACCESS METHOD`
     AccessMethod,
     /// `TABLESPACE`

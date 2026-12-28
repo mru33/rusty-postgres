@@ -3101,3 +3101,32 @@ fn foreign_server_commands_return_command_tags() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn foreign_table_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(
+        &mut client,
+        "CREATE FOREIGN TABLE ft1 (id int) SERVER s1",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE FOREIGN TABLE"));
+
+    let results = run(&mut client, "DROP FOREIGN TABLE ft1");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP FOREIGN TABLE"));
+
+    let results = run(&mut client, "DROP FOREIGN TABLE IF EXISTS ft1");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP FOREIGN TABLE"));
+
+    let results = run(
+        &mut client,
+        "IMPORT FOREIGN SCHEMA remote_schema FROM SERVER s1 INTO public",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("IMPORT FOREIGN SCHEMA"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

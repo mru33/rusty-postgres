@@ -112,6 +112,8 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::AlterServer(_) => Ok(QueryResult::command("ALTER SERVER")),
         Statement::CreateUserMapping(_) => Ok(QueryResult::command("CREATE USER MAPPING")),
         Statement::AlterUserMapping(_) => Ok(QueryResult::command("ALTER USER MAPPING")),
+        Statement::CreateForeignTable(_) => Ok(QueryResult::command("CREATE FOREIGN TABLE")),
+        Statement::ImportForeignSchema(_) => Ok(QueryResult::command("IMPORT FOREIGN SCHEMA")),
         Statement::CreateCollation(_) => Ok(QueryResult::command("CREATE COLLATION")),
         Statement::AlterCollation(_) => Ok(QueryResult::command("ALTER COLLATION")),
         Statement::Drop(drop)
@@ -162,6 +164,8 @@ pub fn describe(
         | Statement::AlterServer(_)
         | Statement::CreateUserMapping(_)
         | Statement::AlterUserMapping(_)
+        | Statement::CreateForeignTable(_)
+        | Statement::ImportForeignSchema(_)
         | Statement::CreateCollation(_)
         | Statement::AlterCollation(_) => Ok(None),
         other => Err(DbError::feature_not_supported(statement_kind(other))),
@@ -468,6 +472,8 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::AlterServer(_) => "ALTER SERVER",
         Statement::CreateUserMapping(_) => "CREATE USER MAPPING",
         Statement::AlterUserMapping(_) => "ALTER USER MAPPING",
+        Statement::CreateForeignTable(_) => "CREATE FOREIGN TABLE",
+        Statement::ImportForeignSchema(_) => "IMPORT FOREIGN SCHEMA",
         Statement::Grant(_) => "GRANT",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::Drop(_) => "DROP",

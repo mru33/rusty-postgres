@@ -7300,7 +7300,7 @@ impl<'a> Parser<'a> {
                 DropObjectType::ForeignDataWrapper
             } else {
                 self.expect_keyword(Keyword::Table)?;
-                DropObjectType::Table
+                DropObjectType::ForeignTable
             }
         } else if self.eat_word("procedure") {
             DropObjectType::Procedure

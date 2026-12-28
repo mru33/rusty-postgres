@@ -2400,6 +2400,8 @@ impl EngineInner {
             Statement::AlterServer(_) => Ok(QueryResult::command("ALTER SERVER")),
             Statement::CreateUserMapping(_) => Ok(QueryResult::command("CREATE USER MAPPING")),
             Statement::AlterUserMapping(_) => Ok(QueryResult::command("ALTER USER MAPPING")),
+            Statement::CreateForeignTable(_) => Ok(QueryResult::command("CREATE FOREIGN TABLE")),
+            Statement::ImportForeignSchema(_) => Ok(QueryResult::command("IMPORT FOREIGN SCHEMA")),
             Statement::CreateDatabase(create) => {
                 self.create_database(create, xid, command_id, &user)
             }
@@ -7736,6 +7738,7 @@ impl EngineInner {
                 }
                 Ok(QueryResult::command("DROP TRANSFORM"))
             }
+            DropObjectType::ForeignTable => Ok(QueryResult::command("DROP FOREIGN TABLE")),
             other => Ok(QueryResult::command(match other {
                 DropObjectType::Aggregate => "DROP AGGREGATE",
                 DropObjectType::Statistics => "DROP STATISTICS",
@@ -13965,6 +13968,8 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::AlterServer(_)
         | Statement::CreateUserMapping(_)
         | Statement::AlterUserMapping(_)
+        | Statement::CreateForeignTable(_)
+        | Statement::ImportForeignSchema(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
@@ -14207,6 +14212,8 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::AlterServer(_) => "ALTER SERVER",
         Statement::CreateUserMapping(_) => "CREATE USER MAPPING",
         Statement::AlterUserMapping(_) => "ALTER USER MAPPING",
+        Statement::CreateForeignTable(_) => "CREATE FOREIGN TABLE",
+        Statement::ImportForeignSchema(_) => "IMPORT FOREIGN SCHEMA",
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
         Statement::Grant(_) => "GRANT",
@@ -14700,6 +14707,8 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::AlterServer(_)
         | Statement::CreateUserMapping(_)
         | Statement::AlterUserMapping(_)
+        | Statement::CreateForeignTable(_)
+        | Statement::ImportForeignSchema(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::CreateTrigger(_)
