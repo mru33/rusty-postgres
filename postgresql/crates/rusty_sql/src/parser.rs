@@ -5511,6 +5511,7 @@ impl<'a> Parser<'a> {
             TokenKind::String(value) => value.clone(),
             TokenKind::Number(value) => value.clone(),
             TokenKind::Keyword(Keyword::Null) => "NULL".to_string(),
+            TokenKind::Keyword(keyword) => keyword.as_str().to_ascii_lowercase(),
             TokenKind::Ident(value) => value.clone(),
             _ => return None,
         };

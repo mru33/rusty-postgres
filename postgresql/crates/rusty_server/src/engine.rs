@@ -747,6 +747,28 @@ enum Request {
         user: String,
         reply: SyncSender<Result<(), DbError>>,
     },
+    ConnectionLimits {
+        database: String,
+        user: String,
+        reply: SyncSender<Result<ConnectionLimits, DbError>>,
+    },
+}
+
+/// Connection-time restrictions for a `(database, user)` pair.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectionLimits {
+    /// Whether the database accepts connections (`datallowconn`).
+    pub allow_connections: bool,
+    /// Maximum connections to the database (`datconnlimit`), `-1` unlimited.
+    pub database_limit: i32,
+    /// Maximum connections for the role (`rolconnlimit`), `-1` unlimited.
+    pub role_limit: i32,
+    /// Whether the role may log in (`rolcanlogin`).
+    pub role_login: bool,
+    /// Whether the role is a superuser (`rolsuper`).
+    pub role_superuser: bool,
+    /// Optional role password validity (`rolvaliduntil`).
+    pub role_valid_until: Option<String>,
 }
 
 /// Action taken for a temporary table at the end of its transaction.
@@ -1409,6 +1431,26 @@ impl Engine {
         reply_rx.recv().map_err(|_| engine_gone())?
     }
 
+    /// Returns the connection-time restrictions for `user` on `database`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `3D000` for an unknown database, or a [`DbError`] when the
+    /// engine is no longer running.
+    pub(crate) fn connection_limits(
+        &self,
+        database: &str,
+        user: &str,
+    ) -> Result<ConnectionLimits, DbError> {
+        let (reply_tx, reply_rx) = sync_channel(0);
+        self.send(Request::ConnectionLimits {
+            database: database.to_owned(),
+            user: user.to_owned(),
+            reply: reply_tx,
+        })?;
+        reply_rx.recv().map_err(|_| engine_gone())?
+    }
+
     /// Drops the temporary relations of a finished session.
     ///
     /// # Errors
@@ -1858,6 +1900,17 @@ fn engine_loop(requests: Receiver<Request>) {
             } => {
                 let result = match inner.as_ref() {
                     Some(inner) => inner.check_database_connect(&database, &user),
+                    None => Err(engine_gone()),
+                };
+                let _ = reply.send(result);
+            }
+            Request::ConnectionLimits {
+                database,
+                user,
+                reply,
+            } => {
+                let result = match inner.as_ref() {
+                    Some(inner) => inner.connection_limits(&database, &user),
                     None => Err(engine_gone()),
                 };
                 let _ = reply.send(result);
@@ -8340,6 +8393,54 @@ impl EngineInner {
                 format!("permission denied for database {}", database.name),
             ))
         }
+    }
+
+    /// Collects connection-time restrictions for `user` on `database_name`.
+    fn connection_limits(
+        &self,
+        database_name: &str,
+        user: &str,
+    ) -> Result<ConnectionLimits, DbError> {
+        let database = self.catalog.database(database_name).map_err(|_| {
+            DbError::new(
+                "3D000",
+                format!("database \"{database_name}\" does not exist"),
+            )
+        })?;
+        let allow_connections = database.allow_connections;
+        let database_limit = self
+            .ddl
+            .databases
+            .values()
+            .find(|meta| meta.oid == database.oid.value())
+            .map_or(-1, |meta| meta.connection_limit);
+
+        let role = self.catalog.role(user).ok();
+        let (role_login, role_superuser, role_limit, role_valid_until) = match role {
+            Some(entry) => {
+                let meta = self
+                    .ddl
+                    .roles
+                    .values()
+                    .find(|meta| meta.entry.oid == entry.oid);
+                (
+                    entry.login,
+                    entry.superuser,
+                    meta.map_or(entry.connection_limit, |meta| meta.entry.connection_limit),
+                    meta.and_then(|meta| meta.valid_until.clone()),
+                )
+            }
+            None => (true, false, -1, None),
+        };
+
+        Ok(ConnectionLimits {
+            allow_connections,
+            database_limit,
+            role_limit,
+            role_login,
+            role_superuser,
+            role_valid_until,
+        })
     }
 
     /// Persists engine DDL metadata to `global/ddl.catalog`.

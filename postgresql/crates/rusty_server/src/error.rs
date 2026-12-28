@@ -57,6 +57,10 @@ pub mod sqlstate {
     pub const CANT_CHANGE_RUNTIME_PARAM: &str = "55P02";
     /// `configuration_limit_exceeded`
     pub const CONFIGURATION_LIMIT_EXCEEDED: &str = "53400";
+    /// `too_many_connections`
+    pub const TOO_MANY_CONNECTIONS: &str = "53300";
+    /// `object_not_in_prerequisite_state`
+    pub const OBJECT_NOT_IN_PREREQUISITE_STATE: &str = "55000";
     /// `admin_shutdown`
     pub const ADMIN_SHUTDOWN: &str = "57P01";
     /// `internal_error`
