@@ -28,6 +28,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     register_path_ops(registry)?;
     register_polygon_ops(registry)?;
     register_circle_ops(registry)?;
+    register_geom_extras(registry)?;
     Ok(())
 }
 
@@ -1471,8 +1472,8 @@ fn circle_circle_distance(args: &[Datum]) -> Result<Datum, FuncError> {
 fn point_contained(args: &[Datum]) -> Result<Datum, FuncError> {
     let point = point_arg(args, 0)?;
     let contained = match args.get(1) {
-        Some(Datum::LineSegment(value)) => value.contains_point(point),
-        Some(Datum::Line(value)) => fuzzy_zero(value.a * point.x + value.b * point.y + value.c),
+        Some(Datum::LineSegment(value)) => lseg_contain_point(*value, point),
+        Some(Datum::Line(value)) => line_contain_point(*value, point),
         Some(Datum::Box(value)) => value.contains_point(point),
         Some(Datum::Path(value)) => value.contains_point(point),
         Some(Datum::Polygon(value)) => value.contains_point(point),
@@ -2137,4 +2138,723 @@ fn circle_div(args: &[Datum]) -> Result<Datum, FuncError> {
     Circle::new(center, circle.radius / scale)
         .map(Datum::Circle)
         .map_err(|error| FuncError::InvalidArgument(error.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// PostgreSQL named geometric distance, closest-point and intersection helpers
+// ---------------------------------------------------------------------------
+
+fn register_geom_extras(registry: &mut Registry) -> Result<(), FuncError> {
+    reg!(
+        registry,
+        "bound_box",
+        [OID_BOX, OID_BOX],
+        OID_BOX,
+        boxes_bound_box
+    );
+    reg!(
+        registry,
+        "slope",
+        [OID_POINT, OID_POINT],
+        OID_FLOAT8,
+        points_slope
+    );
+    reg!(registry, "npoints", [OID_LSEG], OID_INT4, lseg_npoints);
+
+    reg!(
+        registry,
+        "dist_pl",
+        [OID_POINT, OID_LINE],
+        OID_FLOAT8,
+        dist_point_line
+    );
+    reg!(
+        registry,
+        "dist_lp",
+        [OID_LINE, OID_POINT],
+        OID_FLOAT8,
+        dist_line_point
+    );
+    reg!(
+        registry,
+        "dist_ps",
+        [OID_POINT, OID_LSEG],
+        OID_FLOAT8,
+        dist_point_lseg
+    );
+    reg!(
+        registry,
+        "dist_sp",
+        [OID_LSEG, OID_POINT],
+        OID_FLOAT8,
+        dist_lseg_point
+    );
+    reg!(
+        registry,
+        "dist_ppath",
+        [OID_POINT, OID_PATH],
+        OID_FLOAT8,
+        dist_point_path
+    );
+    reg!(
+        registry,
+        "dist_pathp",
+        [OID_PATH, OID_POINT],
+        OID_FLOAT8,
+        dist_path_point
+    );
+    reg!(
+        registry,
+        "dist_pb",
+        [OID_POINT, OID_BOX],
+        OID_FLOAT8,
+        dist_point_box
+    );
+    reg!(
+        registry,
+        "dist_bp",
+        [OID_BOX, OID_POINT],
+        OID_FLOAT8,
+        dist_box_point
+    );
+    reg!(
+        registry,
+        "dist_sl",
+        [OID_LSEG, OID_LINE],
+        OID_FLOAT8,
+        dist_lseg_line
+    );
+    reg!(
+        registry,
+        "dist_ls",
+        [OID_LINE, OID_LSEG],
+        OID_FLOAT8,
+        dist_line_lseg
+    );
+    reg!(
+        registry,
+        "dist_sb",
+        [OID_LSEG, OID_BOX],
+        OID_FLOAT8,
+        dist_lseg_box
+    );
+    reg!(
+        registry,
+        "dist_bs",
+        [OID_BOX, OID_LSEG],
+        OID_FLOAT8,
+        dist_box_lseg
+    );
+    reg!(
+        registry,
+        "dist_cpoly",
+        [OID_CIRCLE, OID_POLYGON],
+        OID_FLOAT8,
+        dist_circle_polygon
+    );
+    reg!(
+        registry,
+        "dist_polyc",
+        [OID_POLYGON, OID_CIRCLE],
+        OID_FLOAT8,
+        dist_polygon_circle
+    );
+    reg!(
+        registry,
+        "dist_ppoly",
+        [OID_POINT, OID_POLYGON],
+        OID_FLOAT8,
+        dist_point_polygon
+    );
+    reg!(
+        registry,
+        "dist_polyp",
+        [OID_POLYGON, OID_POINT],
+        OID_FLOAT8,
+        dist_polygon_point
+    );
+    reg!(
+        registry,
+        "dist_pc",
+        [OID_POINT, OID_CIRCLE],
+        OID_FLOAT8,
+        dist_point_circle
+    );
+    reg!(
+        registry,
+        "dist_cpoint",
+        [OID_CIRCLE, OID_POINT],
+        OID_FLOAT8,
+        dist_circle_point
+    );
+
+    reg!(
+        registry,
+        "close_pl",
+        [OID_POINT, OID_LINE],
+        OID_POINT,
+        close_pl
+    );
+    reg!(
+        registry,
+        "close_ps",
+        [OID_POINT, OID_LSEG],
+        OID_POINT,
+        close_ps
+    );
+    reg!(
+        registry,
+        "close_pb",
+        [OID_POINT, OID_BOX],
+        OID_POINT,
+        close_pb
+    );
+    reg!(
+        registry,
+        "close_ls",
+        [OID_LINE, OID_LSEG],
+        OID_POINT,
+        close_ls
+    );
+    reg!(
+        registry,
+        "close_lseg",
+        [OID_LSEG, OID_LSEG],
+        OID_POINT,
+        close_lseg
+    );
+    reg!(
+        registry,
+        "close_sb",
+        [OID_LSEG, OID_BOX],
+        OID_POINT,
+        close_sb
+    );
+
+    reg!(registry, "on_sl", [OID_LSEG, OID_LINE], OID_BOOL, on_sl);
+    reg!(registry, "on_sb", [OID_LSEG, OID_BOX], OID_BOOL, on_sb);
+    reg!(
+        registry,
+        "inter_sl",
+        [OID_LSEG, OID_LINE],
+        OID_BOOL,
+        inter_sl
+    );
+    reg!(
+        registry,
+        "inter_sb",
+        [OID_LSEG, OID_BOX],
+        OID_BOOL,
+        inter_sb
+    );
+    reg!(
+        registry,
+        "inter_lb",
+        [OID_LINE, OID_BOX],
+        OID_BOOL,
+        inter_lb
+    );
+    Ok(())
+}
+
+/// Returns the smallest box containing both boxes.
+fn boxes_bound_box(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = box_arg(args, 0)?;
+    let right = box_arg(args, 1)?;
+    Ok(Datum::Box(GeoBox::new(
+        Point::new(left.high.x.max(right.high.x), left.high.y.max(right.high.y)),
+        Point::new(left.low.x.min(right.low.x), left.low.y.min(right.low.y)),
+    )))
+}
+
+/// Returns the slope between two points, infinity for a vertical pair.
+fn points_slope(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(float_datum(point_arg(args, 0)?.slope(point_arg(args, 1)?)))
+}
+
+/// `npoints(lseg)`: a line segment has two endpoints.
+fn lseg_npoints(args: &[Datum]) -> Result<Datum, FuncError> {
+    lseg_arg(args, 0)?;
+    Ok(Datum::Int4(2))
+}
+
+// ---------------------------------------------------------------------------
+// Geometric helpers mirroring PostgreSQL's geo_ops.c
+// ---------------------------------------------------------------------------
+
+/// Returns whether `point` lies on `segment` using PostgreSQL's triangle test.
+fn lseg_contain_point(segment: LineSegment, point: Point) -> bool {
+    fuzzy_eq(
+        point.distance(segment.start) + point.distance(segment.end),
+        segment.start.distance(segment.end),
+    )
+}
+
+/// Returns whether `point` satisfies the line equation.
+fn line_contain_point(line: Line, point: Point) -> bool {
+    fuzzy_zero(line.a * point.x + line.b * point.y + line.c)
+}
+
+/// Returns the slope of a line, matching PostgreSQL's `line_sl`.
+fn line_slope(line: Line) -> f64 {
+    if fuzzy_zero(line.a) {
+        0.0
+    } else if fuzzy_zero(line.b) {
+        f64::INFINITY
+    } else {
+        line.a / -line.b
+    }
+}
+
+/// Returns the inverse slope of a line, matching PostgreSQL's `line_invsl`.
+fn line_invslope(line: Line) -> f64 {
+    if fuzzy_zero(line.a) {
+        f64::INFINITY
+    } else if fuzzy_zero(line.b) {
+        0.0
+    } else {
+        line.b / line.a
+    }
+}
+
+/// Returns the slope of a segment, matching PostgreSQL's `lseg_sl`.
+fn lseg_slope(segment: LineSegment) -> f64 {
+    segment.start.slope(segment.end)
+}
+
+/// Returns the intersection of two lines, or `None` when they are parallel.
+///
+/// Mirrors PostgreSQL's `line_interpt_line`, including its parallel test.
+fn line_interpt_line(first: Line, second: Line) -> Option<Point> {
+    let x;
+    let y;
+    if !fuzzy_zero(first.b) {
+        if fuzzy_eq(second.a, first.a * (second.b / first.b)) {
+            return None;
+        }
+        let denominator = first.a * second.b - second.a * first.b;
+        x = (first.b * second.c - second.b * first.c) / denominator;
+        y = -(first.a * x + first.c) / first.b;
+    } else if !fuzzy_zero(second.b) {
+        if fuzzy_eq(first.a, second.a * (first.b / second.b)) {
+            return None;
+        }
+        let denominator = second.a * first.b - first.a * second.b;
+        x = (second.b * first.c - first.b * second.c) / denominator;
+        y = -(second.a * x + second.c) / second.b;
+    } else {
+        return None;
+    }
+    Some(Point::new(
+        if x == 0.0 { 0.0 } else { x },
+        if y == 0.0 { 0.0 } else { y },
+    ))
+}
+
+/// Finds a line through `segment` and intersects it with `line`, checking that
+/// the intersection lies on the segment.
+///
+/// Mirrors PostgreSQL's `lseg_interpt_line`; endpoints win over tiny rounding
+/// residue.
+fn lseg_interpt_line(segment: LineSegment, line: Line) -> Option<Point> {
+    let segment_line = Line::from_point_slope(segment.start, lseg_slope(segment));
+    let interpt = line_interpt_line(segment_line, line)?;
+    if !lseg_contain_point(segment, interpt) {
+        return None;
+    }
+    if segment.start.fuzzy_eq(interpt) {
+        Some(segment.start)
+    } else if segment.end.fuzzy_eq(interpt) {
+        Some(segment.end)
+    } else {
+        Some(interpt)
+    }
+}
+
+/// Returns the intersection of two segments, or `None` when they do not meet.
+///
+/// Mirrors PostgreSQL's `lseg_interpt_lseg`.
+fn lseg_interpt_lseg(first: LineSegment, second: LineSegment) -> Option<Point> {
+    let second_line = Line::from_point_slope(second.start, lseg_slope(second));
+    let interpt = lseg_interpt_line(first, second_line)?;
+    if !lseg_contain_point(second, interpt) {
+        return None;
+    }
+    Some(interpt)
+}
+
+/// Returns the closest point on `line` to `point` and the distance.
+///
+/// Mirrors PostgreSQL's `line_closept_point`; the point is `point` with a NaN
+/// distance when no perpendicular intersection can be computed.
+fn line_closept_point(line: Line, point: Point) -> (Point, f64) {
+    let perpendicular = Line::from_point_slope(point, line_invslope(line));
+    match line_interpt_line(perpendicular, line) {
+        Some(closept) => (closept, closept.distance(point)),
+        None => (point, f64::NAN),
+    }
+}
+
+/// Returns the closest point on `segment` to `point` and the distance.
+fn lseg_closept_point(segment: LineSegment, point: Point) -> (Point, f64) {
+    let closept = segment.closest_point(point);
+    (closept, closept.distance(point))
+}
+
+/// Returns the closest point on `segment` to `line` and the distance.
+///
+/// Mirrors PostgreSQL's `lseg_closept_line`.
+fn lseg_closept_line(segment: LineSegment, line: Line) -> (Point, f64) {
+    if let Some(point) = lseg_interpt_line(segment, line) {
+        return (point, 0.0);
+    }
+    let (_, dist1) = line_closept_point(line, segment.start);
+    let (_, dist2) = line_closept_point(line, segment.end);
+    if dist1 < dist2 {
+        (segment.start, dist1)
+    } else {
+        (segment.end, dist2)
+    }
+}
+
+/// Returns the closest point on `on_segment` to `to_segment` and the distance.
+///
+/// Mirrors PostgreSQL's `lseg_closept_lseg`.
+fn lseg_closept_lseg(on_segment: LineSegment, to_segment: LineSegment) -> (Point, f64) {
+    if let Some(point) = lseg_interpt_lseg(on_segment, to_segment) {
+        return (point, 0.0);
+    }
+    let (mut result, mut dist) = lseg_closept_point(on_segment, to_segment.start);
+    let (point, distance) = lseg_closept_point(on_segment, to_segment.end);
+    if distance < dist {
+        dist = distance;
+        result = point;
+    }
+    let (_, distance) = lseg_closept_point(to_segment, on_segment.start);
+    if distance < dist {
+        dist = distance;
+        result = on_segment.start;
+    }
+    let (_, distance) = lseg_closept_point(to_segment, on_segment.end);
+    if distance < dist {
+        dist = distance;
+        result = on_segment.end;
+    }
+    (result, dist)
+}
+
+/// Returns the closest point in or on `rect` to `point` and the distance.
+fn box_closept_point(rect: GeoBox, point: Point) -> (Point, f64) {
+    if rect.contains_point(point) {
+        return (point, 0.0);
+    }
+    let x = if point.x < rect.low.x {
+        rect.low.x
+    } else if point.x > rect.high.x {
+        rect.high.x
+    } else {
+        point.x
+    };
+    let y = if point.y < rect.low.y {
+        rect.low.y
+    } else if point.y > rect.high.y {
+        rect.high.y
+    } else {
+        point.y
+    };
+    let closept = Point::new(x, y);
+    (closept, closept.distance(point))
+}
+
+/// Returns the four boundary segments of a box.
+fn box_edges(rect: GeoBox) -> [LineSegment; 4] {
+    let top_left = Point::new(rect.low.x, rect.high.y);
+    let bottom_right = Point::new(rect.high.x, rect.low.y);
+    [
+        LineSegment::new(rect.low, top_left),
+        LineSegment::new(rect.high, top_left),
+        LineSegment::new(rect.low, bottom_right),
+        LineSegment::new(rect.high, bottom_right),
+    ]
+}
+
+/// Returns whether a segment intersects a box, including being inside it.
+fn box_interpt_lseg_exists(rect: GeoBox, segment: LineSegment) -> bool {
+    let segment_box = GeoBox::new(segment.start, segment.end);
+    if !segment_box.overlaps(rect) {
+        return false;
+    }
+    if rect.contains_point(segment.start) || rect.contains_point(segment.end) {
+        return true;
+    }
+    box_edges(rect)
+        .iter()
+        .any(|edge| lseg_interpt_lseg(*edge, segment).is_some())
+}
+
+/// Returns the closest point in or on `rect` to `segment` and the distance.
+///
+/// Mirrors PostgreSQL's `box_closept_lseg`. When they intersect, the result is
+/// the closest point on the segment to the box center and the distance is 0.
+fn box_closept_lseg(rect: GeoBox, segment: LineSegment) -> (Point, f64) {
+    if box_interpt_lseg_exists(rect, segment) {
+        return (segment.closest_point(rect.center()), 0.0);
+    }
+    let edges = box_edges(rect);
+    let (mut result, mut dist) = lseg_closept_lseg(edges[0], segment);
+    for edge in &edges[1..] {
+        let (point, distance) = lseg_closept_lseg(*edge, segment);
+        if distance < dist {
+            dist = distance;
+            result = point;
+        }
+    }
+    (result, dist)
+}
+
+/// Returns the distance from a point to a path, following PostgreSQL's
+/// `dist_ppath_internal` (a single-point open path has no segments, so 0).
+fn dist_ppath_internal(path: &Path, point: Point) -> f64 {
+    let mut result = 0.0;
+    let mut have_min = false;
+    for index in 0..path.points.len() {
+        let previous = if index > 0 {
+            index - 1
+        } else {
+            if !path.closed {
+                continue;
+            }
+            path.points.len() - 1
+        };
+        let segment = LineSegment::new(path.points[previous], path.points[index]);
+        let tmp = lseg_closept_point(segment, point).1;
+        if !have_min || tmp < result {
+            result = tmp;
+            have_min = true;
+        }
+    }
+    result
+}
+
+/// Returns whether a line intersects a box.
+fn line_interpt_box_exists(line: Line, rect: GeoBox) -> bool {
+    box_edges(rect)
+        .iter()
+        .any(|edge| lseg_interpt_line(*edge, line).is_some())
+}
+
+fn dist_point_line(args: &[Datum]) -> Result<Datum, FuncError> {
+    let point = point_arg(args, 0)?;
+    let line = line_arg(args, 1)?;
+    Ok(float_datum(line_closept_point(line, point).1))
+}
+
+fn dist_line_point(args: &[Datum]) -> Result<Datum, FuncError> {
+    let line = line_arg(args, 0)?;
+    let point = point_arg(args, 1)?;
+    Ok(float_datum(line_closept_point(line, point).1))
+}
+
+fn dist_point_lseg(args: &[Datum]) -> Result<Datum, FuncError> {
+    let point = point_arg(args, 0)?;
+    let segment = lseg_arg(args, 1)?;
+    Ok(float_datum(lseg_closept_point(segment, point).1))
+}
+
+fn dist_lseg_point(args: &[Datum]) -> Result<Datum, FuncError> {
+    let segment = lseg_arg(args, 0)?;
+    let point = point_arg(args, 1)?;
+    Ok(float_datum(lseg_closept_point(segment, point).1))
+}
+
+fn dist_point_path(args: &[Datum]) -> Result<Datum, FuncError> {
+    let point = point_arg(args, 0)?;
+    let path = path_arg(args, 1)?;
+    Ok(float_datum(dist_ppath_internal(&path, point)))
+}
+
+fn dist_path_point(args: &[Datum]) -> Result<Datum, FuncError> {
+    let path = path_arg(args, 0)?;
+    let point = point_arg(args, 1)?;
+    Ok(float_datum(dist_ppath_internal(&path, point)))
+}
+
+fn dist_point_box(args: &[Datum]) -> Result<Datum, FuncError> {
+    let point = point_arg(args, 0)?;
+    let rect = box_arg(args, 1)?;
+    Ok(float_datum(box_closept_point(rect, point).1))
+}
+
+fn dist_box_point(args: &[Datum]) -> Result<Datum, FuncError> {
+    let rect = box_arg(args, 0)?;
+    let point = point_arg(args, 1)?;
+    Ok(float_datum(box_closept_point(rect, point).1))
+}
+
+fn dist_lseg_line(args: &[Datum]) -> Result<Datum, FuncError> {
+    let segment = lseg_arg(args, 0)?;
+    let line = line_arg(args, 1)?;
+    Ok(float_datum(lseg_closept_line(segment, line).1))
+}
+
+fn dist_line_lseg(args: &[Datum]) -> Result<Datum, FuncError> {
+    let line = line_arg(args, 0)?;
+    let segment = lseg_arg(args, 1)?;
+    Ok(float_datum(lseg_closept_line(segment, line).1))
+}
+
+fn dist_lseg_box(args: &[Datum]) -> Result<Datum, FuncError> {
+    let segment = lseg_arg(args, 0)?;
+    let rect = box_arg(args, 1)?;
+    Ok(float_datum(box_closept_lseg(rect, segment).1))
+}
+
+fn dist_box_lseg(args: &[Datum]) -> Result<Datum, FuncError> {
+    let rect = box_arg(args, 0)?;
+    let segment = lseg_arg(args, 1)?;
+    Ok(float_datum(box_closept_lseg(rect, segment).1))
+}
+
+fn dist_circle_polygon(args: &[Datum]) -> Result<Datum, FuncError> {
+    let circle = circle_arg(args, 0)?;
+    let polygon = polygon_arg(args, 1)?;
+    Ok(float_datum(
+        (polygon.distance_to_point(circle.center) - circle.radius).max(0.0),
+    ))
+}
+
+fn dist_polygon_circle(args: &[Datum]) -> Result<Datum, FuncError> {
+    let polygon = polygon_arg(args, 0)?;
+    let circle = circle_arg(args, 1)?;
+    Ok(float_datum(
+        (polygon.distance_to_point(circle.center) - circle.radius).max(0.0),
+    ))
+}
+
+fn dist_point_polygon(args: &[Datum]) -> Result<Datum, FuncError> {
+    let point = point_arg(args, 0)?;
+    let polygon = polygon_arg(args, 1)?;
+    Ok(float_datum(polygon.distance_to_point(point)))
+}
+
+fn dist_polygon_point(args: &[Datum]) -> Result<Datum, FuncError> {
+    let polygon = polygon_arg(args, 0)?;
+    let point = point_arg(args, 1)?;
+    Ok(float_datum(polygon.distance_to_point(point)))
+}
+
+fn dist_point_circle(args: &[Datum]) -> Result<Datum, FuncError> {
+    let point = point_arg(args, 0)?;
+    let circle = circle_arg(args, 1)?;
+    Ok(float_datum(circle.distance_to_point(point)))
+}
+
+fn dist_circle_point(args: &[Datum]) -> Result<Datum, FuncError> {
+    let circle = circle_arg(args, 0)?;
+    let point = point_arg(args, 1)?;
+    Ok(float_datum(circle.distance_to_point(point)))
+}
+
+fn close_pl(args: &[Datum]) -> Result<Datum, FuncError> {
+    let point = point_arg(args, 0)?;
+    let line = line_arg(args, 1)?;
+    let (closept, distance) = line_closept_point(line, point);
+    if distance.is_nan() {
+        Ok(Datum::Null)
+    } else {
+        Ok(point_datum(closept))
+    }
+}
+
+fn close_ps(args: &[Datum]) -> Result<Datum, FuncError> {
+    let point = point_arg(args, 0)?;
+    let segment = lseg_arg(args, 1)?;
+    let (closept, distance) = lseg_closept_point(segment, point);
+    if distance.is_nan() {
+        Ok(Datum::Null)
+    } else {
+        Ok(point_datum(closept))
+    }
+}
+
+fn close_pb(args: &[Datum]) -> Result<Datum, FuncError> {
+    let point = point_arg(args, 0)?;
+    let rect = box_arg(args, 1)?;
+    let (closept, distance) = box_closept_point(rect, point);
+    if distance.is_nan() {
+        Ok(Datum::Null)
+    } else {
+        Ok(point_datum(closept))
+    }
+}
+
+fn close_ls(args: &[Datum]) -> Result<Datum, FuncError> {
+    let line = line_arg(args, 0)?;
+    let segment = lseg_arg(args, 1)?;
+    if lseg_slope(segment) == line_slope(line) {
+        return Ok(Datum::Null);
+    }
+    let (closept, distance) = lseg_closept_line(segment, line);
+    if distance.is_nan() {
+        Ok(Datum::Null)
+    } else {
+        Ok(point_datum(closept))
+    }
+}
+
+fn close_lseg(args: &[Datum]) -> Result<Datum, FuncError> {
+    let first = lseg_arg(args, 0)?;
+    let second = lseg_arg(args, 1)?;
+    if lseg_slope(first) == lseg_slope(second) {
+        return Ok(Datum::Null);
+    }
+    let (closept, distance) = lseg_closept_lseg(second, first);
+    if distance.is_nan() {
+        Ok(Datum::Null)
+    } else {
+        Ok(point_datum(closept))
+    }
+}
+
+fn close_sb(args: &[Datum]) -> Result<Datum, FuncError> {
+    let segment = lseg_arg(args, 0)?;
+    let rect = box_arg(args, 1)?;
+    let (closept, distance) = box_closept_lseg(rect, segment);
+    if distance.is_nan() {
+        Ok(Datum::Null)
+    } else {
+        Ok(point_datum(closept))
+    }
+}
+
+fn on_sl(args: &[Datum]) -> Result<Datum, FuncError> {
+    let segment = lseg_arg(args, 0)?;
+    let line = line_arg(args, 1)?;
+    Ok(bool_datum(
+        line_contain_point(line, segment.start) && line_contain_point(line, segment.end),
+    ))
+}
+
+fn on_sb(args: &[Datum]) -> Result<Datum, FuncError> {
+    let segment = lseg_arg(args, 0)?;
+    let rect = box_arg(args, 1)?;
+    Ok(bool_datum(rect.contains_lseg(segment)))
+}
+
+fn inter_sl(args: &[Datum]) -> Result<Datum, FuncError> {
+    let segment = lseg_arg(args, 0)?;
+    let line = line_arg(args, 1)?;
+    Ok(bool_datum(lseg_interpt_line(segment, line).is_some()))
+}
+
+fn inter_sb(args: &[Datum]) -> Result<Datum, FuncError> {
+    let segment = lseg_arg(args, 0)?;
+    let rect = box_arg(args, 1)?;
+    Ok(bool_datum(box_interpt_lseg_exists(rect, segment)))
+}
+
+fn inter_lb(args: &[Datum]) -> Result<Datum, FuncError> {
+    let line = line_arg(args, 0)?;
+    let rect = box_arg(args, 1)?;
+    Ok(bool_datum(line_interpt_box_exists(line, rect)))
 }
