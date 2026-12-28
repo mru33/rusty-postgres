@@ -709,6 +709,38 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "json_object_absent_on_null",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        json_object_absent_on_null,
+    )?;
+    scalar(
+        registry,
+        "json_object_absent_on_null_without_unique_keys",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        json_object_absent_on_null_without_unique_keys,
+    )?;
+    scalar(
+        registry,
+        "json_array_from_array",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        json_array_from_array,
+    )?;
+    scalar(
+        registry,
+        "json_array_from_array_absent_on_null",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        json_array_from_array_absent_on_null,
+    )?;
+    scalar(
+        registry,
         "jsonb_object",
         &[OID_ANY],
         OID_JSONB,
@@ -2070,6 +2102,24 @@ fn json_array_absent_on_null(args: &[Datum]) -> Result<Datum, FuncError> {
     sql_json_array(args, true, false)
 }
 
+/// Builds a JSON array from an array produced by a subquery.
+fn json_array_subquery(args: &[Datum], absent_on_null: bool) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Array(items)) => sql_json_array(items, absent_on_null, false),
+        other => Err(wrong_type("anyarray", other)),
+    }
+}
+
+/// `JSON_ARRAY(SELECT ...)`: `NULL ON NULL`.
+fn json_array_from_array(args: &[Datum]) -> Result<Datum, FuncError> {
+    json_array_subquery(args, false)
+}
+
+/// `JSON_ARRAY(SELECT ... ABSENT ON NULL)`.
+fn json_array_from_array_absent_on_null(args: &[Datum]) -> Result<Datum, FuncError> {
+    json_array_subquery(args, true)
+}
+
 /// `jsonb_array(...)`: `NULL ON NULL`.
 fn jsonb_array(args: &[Datum]) -> Result<Datum, FuncError> {
     sql_json_array(args, false, true)
@@ -2101,6 +2151,7 @@ fn json_key(value: &Datum) -> Result<String, FuncError> {
 fn build_sql_json_object(
     args: &[Datum],
     unique_keys: bool,
+    absent_on_null: bool,
     binary: bool,
 ) -> Result<Datum, FuncError> {
     if args.len() % 2 != 0 {
@@ -2110,6 +2161,9 @@ fn build_sql_json_object(
     }
     let mut entries: Vec<(String, JsonValue)> = Vec::with_capacity(args.len() / 2);
     for pair in args.chunks(2) {
+        if absent_on_null && pair[1].is_null() {
+            continue;
+        }
         let key = json_key(&pair[0])?;
         if unique_keys && entries.iter().any(|(existing, _)| *existing == key) {
             return Err(FuncError::InvalidArgument(
@@ -2128,22 +2182,32 @@ fn build_sql_json_object(
 
 /// `json_object(...)` with unique keys enforced.
 fn sql_json_object(args: &[Datum]) -> Result<Datum, FuncError> {
-    build_sql_json_object(args, true, false)
+    build_sql_json_object(args, true, false, false)
 }
 
 /// `json_object_without_unique_keys(...)`.
 fn json_object_without_unique_keys(args: &[Datum]) -> Result<Datum, FuncError> {
-    build_sql_json_object(args, false, false)
+    build_sql_json_object(args, false, false, false)
+}
+
+/// `json_object_absent_on_null(...)` with unique keys enforced.
+fn json_object_absent_on_null(args: &[Datum]) -> Result<Datum, FuncError> {
+    build_sql_json_object(args, true, true, false)
+}
+
+/// `json_object_absent_on_null_without_unique_keys(...)`.
+fn json_object_absent_on_null_without_unique_keys(args: &[Datum]) -> Result<Datum, FuncError> {
+    build_sql_json_object(args, false, true, false)
 }
 
 /// `jsonb_object(...)` with unique keys enforced.
 fn sql_jsonb_object(args: &[Datum]) -> Result<Datum, FuncError> {
-    build_sql_json_object(args, true, true)
+    build_sql_json_object(args, true, false, true)
 }
 
 /// `jsonb_object_without_unique_keys(...)`.
 fn jsonb_object_without_unique_keys(args: &[Datum]) -> Result<Datum, FuncError> {
-    build_sql_json_object(args, false, true)
+    build_sql_json_object(args, false, false, true)
 }
 
 /// Builds a JSON scalar from a SQL scalar.

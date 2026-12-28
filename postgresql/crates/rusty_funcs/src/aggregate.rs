@@ -561,6 +561,30 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     aggregate(
         registry,
+        "json_objectagg_strict",
+        &[OID_ANY, OID_ANY],
+        OID_JSON,
+        false,
+        AggregateKind::JsonObjectAggStrict,
+    )?;
+    aggregate(
+        registry,
+        "json_arrayagg",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        AggregateKind::JsonAgg,
+    )?;
+    aggregate(
+        registry,
+        "json_arrayagg_strict",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        AggregateKind::JsonAggStrict,
+    )?;
+    aggregate(
+        registry,
         "jsonb_objectagg",
         &[OID_ANY, OID_ANY],
         OID_JSONB,

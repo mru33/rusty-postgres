@@ -5,12 +5,13 @@ use std::f64::consts::PI;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusty_types::datetime::{Date, Time, Timestamp, TimestampTz};
+use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_BOOL, OID_DATE, OID_FLOAT8, OID_INT4, OID_INT4_ARRAY, OID_INTERVAL, OID_NUMERIC, OID_OID,
-    OID_TEXT, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_XID, OID_XID8,
+    OID_BOOL, OID_DATE, OID_FLOAT8, OID_INT4, OID_INT4_ARRAY, OID_INT8, OID_INT8_ARRAY,
+    OID_INTERVAL, OID_NUMERIC, OID_NUMERIC_ARRAY, OID_OID, OID_TEXT, OID_TIMESTAMP,
+    OID_TIMESTAMP_ARRAY, OID_TIMESTAMPTZ, OID_TIMESTAMPTZ_ARRAY, OID_XID, OID_XID8,
 };
 
 use crate::error::FuncError;
@@ -156,6 +157,54 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_INT4_ARRAY,
         true,
         generate_series,
+    )?;
+    scalar(
+        registry,
+        "generate_series",
+        &[OID_INT8, OID_INT8],
+        OID_INT8_ARRAY,
+        true,
+        generate_series_int8,
+    )?;
+    scalar(
+        registry,
+        "generate_series",
+        &[OID_INT8, OID_INT8, OID_INT8],
+        OID_INT8_ARRAY,
+        true,
+        generate_series_int8,
+    )?;
+    scalar(
+        registry,
+        "generate_series",
+        &[OID_NUMERIC, OID_NUMERIC],
+        OID_NUMERIC_ARRAY,
+        true,
+        generate_series_numeric,
+    )?;
+    scalar(
+        registry,
+        "generate_series",
+        &[OID_NUMERIC, OID_NUMERIC, OID_NUMERIC],
+        OID_NUMERIC_ARRAY,
+        true,
+        generate_series_numeric,
+    )?;
+    scalar(
+        registry,
+        "generate_series",
+        &[OID_TIMESTAMP, OID_TIMESTAMP, OID_INTERVAL],
+        OID_TIMESTAMP_ARRAY,
+        true,
+        generate_series_timestamp,
+    )?;
+    scalar(
+        registry,
+        "generate_series",
+        &[OID_TIMESTAMPTZ, OID_TIMESTAMPTZ, OID_INTERVAL],
+        OID_TIMESTAMPTZ_ARRAY,
+        true,
+        generate_series_timestamptz,
     )?;
     for (name, function) in [
         ("random", random as crate::function::ScalarFn),
@@ -1298,6 +1347,194 @@ fn generate_series(args: &[Datum]) -> Result<Datum, FuncError> {
             Some(next) => current = next,
             None => break,
         }
+    }
+    Ok(Datum::Array(values))
+}
+
+/// `generate_series(bigint, bigint [, bigint])`.
+fn generate_series_int8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let start = match args.first() {
+        Some(Datum::Int8(value)) => *value,
+        Some(Datum::Int4(value)) => i64::from(*value),
+        Some(Datum::Int2(value)) => i64::from(*value),
+        other => return Err(wrong_type("bigint", other)),
+    };
+    let stop = match args.get(1) {
+        Some(Datum::Int8(value)) => *value,
+        Some(Datum::Int4(value)) => i64::from(*value),
+        Some(Datum::Int2(value)) => i64::from(*value),
+        other => return Err(wrong_type("bigint", other)),
+    };
+    let step = match args.get(2) {
+        None => 1,
+        Some(Datum::Int8(value)) => *value,
+        Some(Datum::Int4(value)) => i64::from(*value),
+        Some(Datum::Int2(value)) => i64::from(*value),
+        Some(other) => return Err(wrong_type("bigint", Some(other))),
+    };
+    if step == 0 {
+        return Err(FuncError::InvalidArgument(
+            "step size cannot equal zero".into(),
+        ));
+    }
+    let mut values = Vec::new();
+    let mut current = start;
+    while (step > 0 && current <= stop) || (step < 0 && current >= stop) {
+        if values.len() >= MAX_SERIES {
+            return Err(FuncError::InvalidArgument(
+                "generate_series result is too large".into(),
+            ));
+        }
+        values.push(Datum::Int8(current));
+        match current.checked_add(step) {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    Ok(Datum::Array(values))
+}
+
+/// `generate_series(numeric, numeric [, numeric])`.
+fn generate_series_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
+    let start = match args.first() {
+        Some(Datum::Numeric(value)) => value.clone(),
+        other => return Err(wrong_type("numeric", other)),
+    };
+    let stop = match args.get(1) {
+        Some(Datum::Numeric(value)) => value.clone(),
+        other => return Err(wrong_type("numeric", other)),
+    };
+    let step = match args.get(2) {
+        None => Numeric::from_i64(1),
+        Some(Datum::Numeric(value)) => value.clone(),
+        Some(other) => return Err(wrong_type("numeric", Some(other))),
+    };
+    if step.is_zero() {
+        return Err(FuncError::InvalidArgument(
+            "step size cannot equal zero".into(),
+        ));
+    }
+    let positive = step.signum() > 0;
+    let mut values = Vec::new();
+    let mut current = start;
+    while (positive && current <= stop) || (!positive && current >= stop) {
+        if values.len() >= MAX_SERIES {
+            return Err(FuncError::InvalidArgument(
+                "generate_series result is too large".into(),
+            ));
+        }
+        values.push(Datum::Numeric(current.clone()));
+        let next = current.checked_add(&step).map_err(|_| FuncError::Overflow)?;
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    Ok(Datum::Array(values))
+}
+
+/// Returns the sign of an interval, comparing months, then days, then
+/// microseconds as PostgreSQL's `interval_cmp` does.
+fn interval_sign(interval: Interval) -> i32 {
+    if interval.months != 0 {
+        interval.months.signum()
+    } else if interval.days != 0 {
+        interval.days.signum()
+    } else if interval.micros != 0 {
+        if interval.micros < 0 { -1 } else { 1 }
+    } else {
+        0
+    }
+}
+
+/// `generate_series(timestamp, timestamp, interval)`.
+fn generate_series_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let start = match args.first() {
+        Some(Datum::Timestamp(value)) => *value,
+        other => return Err(wrong_type("timestamp", other)),
+    };
+    let stop = match args.get(1) {
+        Some(Datum::Timestamp(value)) => *value,
+        other => return Err(wrong_type("timestamp", other)),
+    };
+    let step = match args.get(2) {
+        Some(Datum::Interval(value)) => *value,
+        other => return Err(wrong_type("interval", other)),
+    };
+    let sign = interval_sign(step);
+    if sign == 0 {
+        return Err(FuncError::InvalidArgument(
+            "step size cannot equal zero".into(),
+        ));
+    }
+    let positive = sign > 0;
+    let mut values = Vec::new();
+    let mut current = start;
+    while (positive && current <= stop) || (!positive && current >= stop) {
+        if values.len() >= MAX_SERIES {
+            return Err(FuncError::InvalidArgument(
+                "generate_series result is too large".into(),
+            ));
+        }
+        values.push(Datum::Timestamp(current));
+        let next = current.add_interval(step).map_err(|error| match error {
+            rusty_types::TypeError::OutOfRange(_) => {
+                FuncError::InvalidArgument("timestamp out of range".into())
+            }
+            _ => FuncError::Overflow,
+        })?;
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    Ok(Datum::Array(values))
+}
+
+/// `generate_series(timestamptz, timestamptz, interval)`.
+fn generate_series_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
+    let start = match args.first() {
+        Some(Datum::TimestampTz(value)) => *value,
+        other => return Err(wrong_type("timestamp with time zone", other)),
+    };
+    let stop = match args.get(1) {
+        Some(Datum::TimestampTz(value)) => *value,
+        other => return Err(wrong_type("timestamp with time zone", other)),
+    };
+    let step = match args.get(2) {
+        Some(Datum::Interval(value)) => *value,
+        other => return Err(wrong_type("interval", other)),
+    };
+    let sign = interval_sign(step);
+    if sign == 0 {
+        return Err(FuncError::InvalidArgument(
+            "step size cannot equal zero".into(),
+        ));
+    }
+    let positive = sign > 0;
+    let mut values = Vec::new();
+    let mut current = start;
+    while (positive && current <= stop) || (!positive && current >= stop) {
+        if values.len() >= MAX_SERIES {
+            return Err(FuncError::InvalidArgument(
+                "generate_series result is too large".into(),
+            ));
+        }
+        values.push(Datum::TimestampTz(current));
+        let next = current
+            .as_timestamp()
+            .add_interval(step)
+            .map_err(|error| match error {
+                rusty_types::TypeError::OutOfRange(_) => {
+                    FuncError::InvalidArgument("timestamp out of range".into())
+                }
+                _ => FuncError::Overflow,
+            })?;
+        let next = TimestampTz::from_micros(next.micros());
+        if next == current {
+            break;
+        }
+        current = next;
     }
     Ok(Datum::Array(values))
 }
