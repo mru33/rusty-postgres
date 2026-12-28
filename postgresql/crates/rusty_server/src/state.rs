@@ -62,17 +62,29 @@ impl SessionState {
         self.stats.as_deref()
     }
 
+    /// Returns the session user name (`session_user` / `system_user`).
+    ///
+    /// `SET SESSION AUTHORIZATION` updates the `session_authorization` GUC;
+    /// otherwise the authenticated connection user is used.
+    #[must_use]
+    pub fn session_user(&self) -> String {
+        match self.gucs.get("session_authorization") {
+            Some(user) if !user.is_empty() => user.to_owned(),
+            _ => self.user.clone(),
+        }
+    }
+
     /// Returns the effective role name for the current statement.
     ///
     /// `SET ROLE` updates the `role` GUC; `none` (or an empty value) falls
-    /// back to the authenticated session user.
+    /// back to the session user.
     #[must_use]
     pub fn effective_user(&self) -> String {
         match self.gucs.get("role") {
             Some(role) if !role.is_empty() && !role.eq_ignore_ascii_case("none") => {
                 role.to_owned()
             }
-            _ => self.user.clone(),
+            _ => self.session_user(),
         }
     }
 

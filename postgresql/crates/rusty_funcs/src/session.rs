@@ -104,6 +104,15 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         Implementation::Scalar(session_user),
     )?;
     registry.register_builtin(
+        "system_user",
+        &[],
+        OID_NAME,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(system_user),
+    )?;
+    registry.register_builtin(
         "inet_server_addr",
         &[],
         OID_INET,
@@ -721,9 +730,17 @@ fn current_user(_: &[Datum]) -> Result<Datum, FuncError> {
 /// `session_user`: returns the session login role.
 fn session_user(_: &[Datum]) -> Result<Datum, FuncError> {
     if let Some(context) = session_context() {
+        if !context.session_user.is_empty() {
+            return Ok(Datum::Text(context.session_user));
+        }
         return Ok(Datum::Text(context.user));
     }
     Ok(Datum::Text("postgres".to_owned()))
+}
+
+/// `system_user`: returns the authentication user (same as `session_user`).
+fn system_user(args: &[Datum]) -> Result<Datum, FuncError> {
+    session_user(args)
 }
 
 /// Extracts schema names from a `search_path` value, ignoring `$user`.

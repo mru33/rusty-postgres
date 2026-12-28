@@ -10,6 +10,7 @@ use rusty_types::datum::Datum;
 use rusty_types::oid::{OID_BOOL, OID_INT4, OID_INT8, OID_OID, OID_TEXT};
 
 use crate::error::FuncError;
+use crate::oid_names::OID_TEXT_ARRAY;
 use crate::registry::{Registry, scalar};
 
 /// Name of the bootstrap superuser role.
@@ -569,7 +570,326 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     for args in PG_HAS_ROLE_SIGNATURES {
         scalar(registry, "pg_has_role", args, OID_BOOL, true, pg_has_role)?;
     }
+
+    scalar(
+        registry,
+        "acldefault",
+        &[OID_TEXT, OID_OID],
+        OID_TEXT_ARRAY,
+        true,
+        acl_default,
+    )?;
+    scalar(
+        registry,
+        "aclitemin",
+        &[OID_TEXT],
+        OID_TEXT,
+        true,
+        acl_item_in,
+    )?;
+    scalar(
+        registry,
+        "aclitemout",
+        &[OID_TEXT],
+        OID_TEXT,
+        true,
+        acl_item_out,
+    )?;
+    scalar(
+        registry,
+        "aclitemeq",
+        &[OID_TEXT, OID_TEXT],
+        OID_BOOL,
+        true,
+        acl_item_eq,
+    )?;
+    scalar(
+        registry,
+        "aclcontains",
+        &[OID_TEXT_ARRAY, OID_TEXT],
+        OID_BOOL,
+        true,
+        acl_contains,
+    )?;
+    scalar(
+        registry,
+        "aclinsert",
+        &[OID_TEXT_ARRAY, OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        acl_insert,
+    )?;
+    scalar(
+        registry,
+        "aclremove",
+        &[OID_TEXT_ARRAY, OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        acl_remove,
+    )?;
     Ok(())
+}
+
+/// Canonical order of PostgreSQL ACL privilege letters.
+const ACL_PRIVILEGE_ORDER: &str = "arwdDxtXUCTcsAm";
+
+/// The default privileges granted to an object's owner by `acldefault`.
+fn owner_default_privileges(object_type: &str) -> Option<&'static str> {
+    match object_type.trim() {
+        "r" => Some("arwdDxt"),
+        "s" => Some("rwU"),
+        "f" => Some("X"),
+        "d" => Some("CTc"),
+        "n" => Some("UC"),
+        "t" => Some("U"),
+        "l" => Some("U"),
+        "T" => Some("U"),
+        _ => None,
+    }
+}
+
+/// A parsed `aclitem` value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AclItem {
+    grantee: String,
+    grantor: String,
+    /// Privilege letters mapped to whether the grant option (`*`) is present.
+    privileges: Vec<(char, bool)>,
+}
+
+impl AclItem {
+    /// Returns the canonical `grantee=privs/grantor` text form.
+    fn render(&self) -> String {
+        let mut privileges = String::new();
+        for &(character, grant_option) in &self.privileges {
+            privileges.push(character);
+            if grant_option {
+                privileges.push('*');
+            }
+        }
+        format!("{}={}/{}", self.grantee, privileges, self.grantor)
+    }
+
+    /// Returns whether this item has the given privilege letter.
+    fn has_privilege(&self, character: char) -> bool {
+        self.privileges
+            .iter()
+            .any(|&(existing, _)| existing == character)
+    }
+
+    /// Returns whether this item has the grant option for a privilege.
+    fn has_grant_option(&self, character: char) -> bool {
+        self.privileges
+            .iter()
+            .any(|&(existing, grant)| existing == character && grant)
+    }
+}
+
+/// Parses an `aclitem` text value, normalizing privilege order.
+fn parse_acl_item(text: &str) -> Result<AclItem, FuncError> {
+    let Some((grantee, rest)) = text.split_once('=') else {
+        return Err(invalid_acl_item(text));
+    };
+    let (privileges_text, grantor) = match rest.rsplit_once('/') {
+        Some((privileges, grantor)) => (privileges, grantor),
+        None => (rest, ""),
+    };
+    let mut privileges: Vec<(char, bool)> = Vec::new();
+    let mut characters = privileges_text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '*' {
+            return Err(invalid_acl_item(text));
+        }
+        if !ACL_PRIVILEGE_ORDER.contains(character) {
+            return Err(invalid_acl_item(text));
+        }
+        let mut grant_option = false;
+        while characters.peek() == Some(&'*') {
+            characters.next();
+            grant_option = true;
+        }
+        match privileges
+            .iter_mut()
+            .find(|(existing, _)| *existing == character)
+        {
+            Some((_, existing_grant)) => *existing_grant |= grant_option,
+            None => privileges.push((character, grant_option)),
+        }
+    }
+    privileges.sort_by_key(|(character, _)| {
+        ACL_PRIVILEGE_ORDER
+            .find(*character)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(AclItem {
+        grantee: grantee.to_owned(),
+        grantor: grantor.to_owned(),
+        privileges,
+    })
+}
+
+/// Builds the invalid `aclitem` input error.
+fn invalid_acl_item(text: &str) -> FuncError {
+    FuncError::InvalidTextRepresentation(format!(
+        "invalid input syntax for type aclitem: \"{text}\""
+    ))
+}
+
+/// Extracts a text array argument.
+fn text_array_arg(args: &[Datum], index: usize) -> Result<Vec<String>, FuncError> {
+    let Some(Datum::Array(items)) = args.get(index) else {
+        return Err(wrong_type("text[]", args.get(index)));
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Datum::Text(value) => Ok(value.clone()),
+            other => Err(wrong_type("text", Some(other))),
+        })
+        .collect()
+}
+
+/// Maps an owner OID to the role name used in `aclitem` text.
+fn acl_role_name(oid: u32) -> String {
+    if oid == BOOTSTRAP_SUPERUSER_OID {
+        BOOTSTRAP_SUPERUSER_NAME.to_owned()
+    } else if oid == 0 {
+        String::new()
+    } else {
+        oid.to_string()
+    }
+}
+
+/// `acldefault(objtype, owner)`.
+fn acl_default(args: &[Datum]) -> Result<Datum, FuncError> {
+    let object_type = text_arg(args, 0)?;
+    let Some(privileges) = owner_default_privileges(object_type) else {
+        return Err(FuncError::InvalidArgument(format!(
+            "unrecognized object type abbreviation \"{object_type}\""
+        )));
+    };
+    let owner = match args.get(1) {
+        Some(Datum::Oid(value)) => *value,
+        other => return Err(wrong_type("oid", other)),
+    };
+    let owner_name = acl_role_name(owner);
+    let item = format!("{owner_name}={privileges}/{owner_name}");
+    Ok(Datum::Array(vec![Datum::Text(item)]))
+}
+
+/// `aclitemin(aclitem)`.
+fn acl_item_in(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    Ok(Datum::Text(parse_acl_item(text)?.render()))
+}
+
+/// `aclitemout(aclitem)`.
+fn acl_item_out(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    Ok(Datum::Text(parse_acl_item(text)?.render()))
+}
+
+/// `aclitemeq(aclitem, aclitem)`.
+fn acl_item_eq(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = parse_acl_item(text_arg(args, 0)?)?;
+    let right = parse_acl_item(text_arg(args, 1)?)?;
+    Ok(Datum::Bool(left == right))
+}
+
+/// `aclcontains(aclitem[], aclitem)`.
+fn acl_contains(args: &[Datum]) -> Result<Datum, FuncError> {
+    let items = text_array_arg(args, 0)?;
+    let requested = parse_acl_item(text_arg(args, 1)?)?;
+    for item in &items {
+        let existing = parse_acl_item(item)?;
+        if existing.grantee != requested.grantee || existing.grantor != requested.grantor {
+            continue;
+        }
+        let contains = requested.privileges.iter().all(|&(character, grant)| {
+            existing.has_privilege(character)
+                && (!grant || existing.has_grant_option(character))
+        });
+        if contains {
+            return Ok(Datum::Bool(true));
+        }
+    }
+    Ok(Datum::Bool(false))
+}
+
+/// `aclinsert(aclitem[], aclitem)`.
+fn acl_insert(args: &[Datum]) -> Result<Datum, FuncError> {
+    let items = text_array_arg(args, 0)?;
+    let inserted = parse_acl_item(text_arg(args, 1)?)?;
+    let mut result: Vec<AclItem> = Vec::with_capacity(items.len() + 1);
+    let mut merged = false;
+    for item in &items {
+        let mut existing = parse_acl_item(item)?;
+        if existing.grantee == inserted.grantee && existing.grantor == inserted.grantor {
+            for &(character, grant) in &inserted.privileges {
+                if let Some((_, existing_grant)) = existing
+                    .privileges
+                    .iter_mut()
+                    .find(|(existing, _)| *existing == character)
+                {
+                    *existing_grant |= grant;
+                } else {
+                    existing.privileges.push((character, grant));
+                }
+            }
+            existing.privileges.sort_by_key(|(character, _)| {
+                ACL_PRIVILEGE_ORDER
+                    .find(*character)
+                    .unwrap_or(usize::MAX)
+            });
+            merged = true;
+        }
+        result.push(existing);
+    }
+    if !merged {
+        result.push(inserted);
+    }
+    Ok(Datum::Array(
+        result
+            .into_iter()
+            .map(|item| Datum::Text(item.render()))
+            .collect(),
+    ))
+}
+
+/// `aclremove(aclitem[], aclitem)`.
+fn acl_remove(args: &[Datum]) -> Result<Datum, FuncError> {
+    let items = text_array_arg(args, 0)?;
+    let removed_text = text_arg(args, 1)?;
+    let removed = parse_acl_item(removed_text)?;
+    let mut result = Vec::with_capacity(items.len());
+    for item in &items {
+        let Ok(mut existing) = parse_acl_item(item) else {
+            if item != removed_text {
+                result.push(Datum::Text(item.clone()));
+            }
+            continue;
+        };
+        if existing.grantee != removed.grantee || existing.grantor != removed.grantor {
+            result.push(Datum::Text(item.clone()));
+            continue;
+        }
+        if removed.privileges.is_empty() {
+            if item != removed_text {
+                result.push(Datum::Text(existing.render()));
+            }
+            continue;
+        }
+        existing.privileges.retain(|&(character, _)| {
+            !removed
+                .privileges
+                .iter()
+                .any(|&(removed_character, _)| removed_character == character)
+        });
+        if !existing.privileges.is_empty() {
+            result.push(Datum::Text(existing.render()));
+        }
+    }
+    Ok(Datum::Array(result))
 }
 
 /// Validates a `pg_has_role` privilege keyword.
