@@ -5,8 +5,10 @@ use std::collections::HashMap;
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
     OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT8, OID_JSON,
-    OID_JSONB, OID_MACADDR, OID_MONEY, OID_NAME, OID_NUMERIC, OID_TEXT, OID_TIMESTAMP,
-    OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_XML,
+    OID_JSONB, OID_MACADDR, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_REGCLASS,
+    OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY, OID_REGNAMESPACE, OID_REGOPER,
+    OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE, OID_TEXT,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_XML,
 };
 
 use crate::aggregate::AggregateKind;
@@ -341,6 +343,32 @@ pub(crate) fn cast_cost(source: u32, target: u32) -> Option<i32> {
         (OID_TEXT, OID_TSVECTOR) => 6,
         (OID_TEXT, OID_TSQUERY) => 6,
         (OID_TEXT, OID_XML) => 6,
+        (
+            OID_OID,
+            OID_REGPROCEDURE
+            | OID_REGOPER
+            | OID_REGOPERATOR
+            | OID_REGCONFIG
+            | OID_REGDICTIONARY
+            | OID_REGCOLLATION,
+        ) => 1,
+        (
+            OID_TEXT,
+            OID_REGPROCEDURE
+            | OID_REGOPER
+            | OID_REGOPERATOR
+            | OID_REGCONFIG
+            | OID_REGDICTIONARY
+            | OID_REGCOLLATION,
+        ) => 6,
+        (
+            OID_OID,
+            OID_REGCLASS
+            | OID_REGTYPE
+            | OID_REGPROC
+            | OID_REGNAMESPACE
+            | OID_REGROLE,
+        ) => 1,
         (OID_INT2, OID_MONEY) | (OID_INT4, OID_MONEY) | (OID_INT8, OID_MONEY) => 6,
         (OID_NUMERIC, OID_MONEY) | (OID_FLOAT8, OID_MONEY) => 6,
         (OID_INET, OID_CIDR) => 1,

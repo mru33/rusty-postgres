@@ -206,6 +206,8 @@ pub(crate) fn resolve_type_name(name: &str) -> Option<u32> {
         "regprocedure" => OID_REGPROCEDURE,
         "regoper" => OID_REGOPER,
         "regoperator" => OID_REGOPERATOR,
+        "regconfig" => rusty_types::oid::OID_REGCONFIG,
+        "regdictionary" => rusty_types::oid::OID_REGDICTIONARY,
         "regnamespace" => OID_REGNAMESPACE,
         "regrole" => OID_REGROLE,
         "regcollation" => OID_REGCOLLATION,

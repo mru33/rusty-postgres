@@ -76,6 +76,12 @@ pub const OID_REGOPER: u32 = 2203;
 /// `regoperator`.
 pub const OID_REGOPERATOR: u32 = 2204;
 
+/// `regconfig`.
+pub const OID_REGCONFIG: u32 = 3734;
+
+/// `regdictionary`.
+pub const OID_REGDICTIONARY: u32 = 3769;
+
 /// `regcollation`.
 pub const OID_REGCOLLATION: u32 = 4191;
 

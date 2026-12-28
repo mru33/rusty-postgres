@@ -4,6 +4,8 @@
 //! psql introspection queries. Values that require server session context
 //! return small static placeholders.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
     OID_BOOL, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT8, OID_NAME, OID_NAME_ARRAY,
@@ -25,6 +27,9 @@ const RELATION_SIGNATURES: [&[u32]; 5] = [
     &[OID_INT8],
     &[OID_TEXT],
 ];
+
+/// In-process WAL replay pause flag shared by the replay control functions.
+static WAL_REPLAY_PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// `(relation, include_triggers)` signatures.
 const RELATION_BOOL_SIGNATURES: [&[u32]; 5] = [
@@ -115,6 +120,15 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         Implementation::Scalar(inet_server_port),
     )?;
     registry.register_builtin(
+        "inet_client_port",
+        &[],
+        OID_INT4,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        false,
+        Implementation::Scalar(inet_client_port),
+    )?;
+    registry.register_builtin(
         "inet_client_addr",
         &[],
         OID_INET,
@@ -167,6 +181,24 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         Volatility::Volatile,
         true,
         Implementation::Scalar(txid_current),
+    )?;
+    registry.register_builtin(
+        "txid_current_if_assigned",
+        &[],
+        rusty_types::oid::OID_INT8,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(txid_current_if_assigned),
+    )?;
+    registry.register_builtin(
+        "pg_export_snapshot",
+        &[],
+        OID_TEXT,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(pg_export_snapshot),
     )?;
     registry.register_builtin(
         "pg_backend_pid",
@@ -263,6 +295,80 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             Implementation::Scalar(function),
         )?;
     }
+    for (name, function) in [
+        ("pg_jit_available", pg_jit_available as crate::function::ScalarFn),
+        ("pg_numa_available", pg_numa_available),
+    ] {
+        registry.register_builtin(
+            name,
+            &[],
+            OID_BOOL,
+            FunctionKind::Scalar,
+            Volatility::Stable,
+            true,
+            Implementation::Scalar(function),
+        )?;
+    }
+    for (name, function) in [
+        (
+            "pg_wal_replay_pause",
+            pg_wal_replay_pause as crate::function::ScalarFn,
+        ),
+        ("pg_wal_replay_resume", pg_wal_replay_resume),
+    ] {
+        registry.register_builtin(
+            name,
+            &[],
+            OID_VOID,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            true,
+            Implementation::Scalar(function),
+        )?;
+    }
+    registry.register_builtin(
+        "pg_get_wal_replay_pause_state",
+        &[],
+        OID_TEXT,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(pg_get_wal_replay_pause_state),
+    )?;
+    registry.register_builtin(
+        "pg_stat_clear_snapshot",
+        &[],
+        OID_VOID,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        false,
+        Implementation::Scalar(pg_stat_clear_snapshot),
+    )?;
+    for (name, function) in [
+        (
+            "pg_collation_actual_version",
+            pg_collation_actual_version as crate::function::ScalarFn,
+        ),
+        (
+            "pg_database_collation_actual_version",
+            pg_database_collation_actual_version,
+        ),
+        ("pg_get_function_sqlbody", pg_get_function_sqlbody),
+        (
+            "pg_get_partition_constraintdef",
+            pg_get_partition_constraintdef,
+        ),
+    ] {
+        registry.register_builtin(
+            name,
+            &[OID_OID],
+            OID_TEXT,
+            FunctionKind::Scalar,
+            Volatility::Stable,
+            true,
+            Implementation::Scalar(function),
+        )?;
+    }
 
     // Row security and relation/column updatability.
     for args in [
@@ -302,6 +408,53 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             Volatility::Stable,
             true,
             Implementation::Scalar(pg_column_is_updatable),
+        )?;
+    }
+
+    for args in RELATION_SIGNATURES {
+        registry.register_builtin(
+            "pg_relation_is_publishable",
+            args,
+            OID_BOOL,
+            FunctionKind::Scalar,
+            Volatility::Stable,
+            true,
+            Implementation::Scalar(pg_relation_is_publishable),
+        )?;
+        registry.register_builtin(
+            "brin_summarize_new_values",
+            args,
+            OID_INT4,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            true,
+            Implementation::Scalar(brin_summarize_new_values),
+        )?;
+    }
+    for args in [
+        &[OID_REGCLASS, OID_INT8][..],
+        &[OID_OID, OID_INT8],
+        &[OID_INT4, OID_INT8],
+        &[OID_INT8, OID_INT8],
+        &[OID_TEXT, OID_INT8],
+    ] {
+        registry.register_builtin(
+            "brin_summarize_range",
+            args,
+            OID_INT8,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            true,
+            Implementation::Scalar(brin_summarize_range),
+        )?;
+        registry.register_builtin(
+            "brin_desummarize_range",
+            args,
+            OID_BOOL,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            true,
+            Implementation::Scalar(brin_desummarize_range),
         )?;
     }
 
@@ -444,6 +597,11 @@ fn inet_server_port(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Null)
 }
 
+/// `inet_client_port()`: client port, unavailable without session context.
+fn inet_client_port(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Int4(0))
+}
+
 /// `inet_client_addr()`: client address, unavailable without session context.
 fn inet_client_addr(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Null)
@@ -472,6 +630,16 @@ fn pg_current_xact_id_if_assigned(_: &[Datum]) -> Result<Datum, FuncError> {
 /// `txid_current()`: transaction IDs are server-owned.
 fn txid_current(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Null)
+}
+
+/// `txid_current_if_assigned()`: transaction IDs are server-owned.
+fn txid_current_if_assigned(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `pg_export_snapshot()`: constant exported snapshot identifier.
+fn pg_export_snapshot(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text("00000001-00000001-1".to_owned()))
 }
 
 /// `pg_backend_pid()`: backend process id, placeholder without session context.
@@ -599,6 +767,16 @@ fn int2_like_arg(args: &[Datum], index: usize) -> Result<i32, FuncError> {
     }
 }
 
+/// Extracts a `bigint` argument.
+fn int8_arg(args: &[Datum], index: usize) -> Result<i64, FuncError> {
+    match args.get(index) {
+        Some(Datum::Int2(value)) => Ok(i64::from(*value)),
+        Some(Datum::Int4(value)) => Ok(i64::from(*value)),
+        Some(Datum::Int8(value)) => Ok(*value),
+        other => Err(wrong_type("bigint", other)),
+    }
+}
+
 /// Returns whether `oid` is known to be a view from the installed catalog
 /// introspection snapshot.
 fn relation_is_view(oid: u32) -> bool {
@@ -638,8 +816,91 @@ fn pg_rotate_logfile(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Bool(false))
 }
 
-/// `pg_is_wal_replay_paused()`: WAL replay is not paused.
+/// `pg_is_wal_replay_paused()`: whether WAL replay is paused.
 fn pg_is_wal_replay_paused(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(WAL_REPLAY_PAUSED.load(Ordering::SeqCst)))
+}
+
+/// `pg_wal_replay_pause()`: pauses WAL replay.
+fn pg_wal_replay_pause(_: &[Datum]) -> Result<Datum, FuncError> {
+    WAL_REPLAY_PAUSED.store(true, Ordering::SeqCst);
+    Ok(Datum::Null)
+}
+
+/// `pg_wal_replay_resume()`: resumes WAL replay.
+fn pg_wal_replay_resume(_: &[Datum]) -> Result<Datum, FuncError> {
+    WAL_REPLAY_PAUSED.store(false, Ordering::SeqCst);
+    Ok(Datum::Null)
+}
+
+/// `pg_get_wal_replay_pause_state()`: current WAL replay pause state.
+fn pg_get_wal_replay_pause_state(_: &[Datum]) -> Result<Datum, FuncError> {
+    let state = if WAL_REPLAY_PAUSED.load(Ordering::SeqCst) {
+        "paused"
+    } else {
+        "not paused"
+    };
+    Ok(Datum::Text(state.to_owned()))
+}
+
+/// `pg_jit_available()`: JIT compilation is not available.
+fn pg_jit_available(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(false))
+}
+
+/// `pg_numa_available()`: NUMA support is not available.
+fn pg_numa_available(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(false))
+}
+
+/// `pg_stat_clear_snapshot()`: discards the statistics snapshot.
+fn pg_stat_clear_snapshot(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `pg_collation_actual_version(oid)`: unavailable without catalog state.
+fn pg_collation_actual_version(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `pg_database_collation_actual_version(oid)`: unavailable without state.
+fn pg_database_collation_actual_version(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `pg_get_function_sqlbody(oid)`: unavailable without catalog state.
+fn pg_get_function_sqlbody(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `pg_get_partition_constraintdef(oid)`: unavailable without catalog state.
+fn pg_get_partition_constraintdef(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `pg_relation_is_publishable(relation)`: every relation is publishable.
+fn pg_relation_is_publishable(args: &[Datum]) -> Result<Datum, FuncError> {
+    let _oid = relation_oid_arg(args, 0)?;
+    Ok(Datum::Bool(true))
+}
+
+/// `brin_summarize_new_values(relation)`: no BRIN index storage to scan.
+fn brin_summarize_new_values(args: &[Datum]) -> Result<Datum, FuncError> {
+    let _oid = relation_oid_arg(args, 0)?;
+    Ok(Datum::Int4(0))
+}
+
+/// `brin_summarize_range(relation, block)`.
+fn brin_summarize_range(args: &[Datum]) -> Result<Datum, FuncError> {
+    let _oid = relation_oid_arg(args, 0)?;
+    let _block = int8_arg(args, 1)?;
+    Ok(Datum::Int8(0))
+}
+
+/// `brin_desummarize_range(relation, block)`.
+fn brin_desummarize_range(args: &[Datum]) -> Result<Datum, FuncError> {
+    let _oid = relation_oid_arg(args, 0)?;
+    let _block = int8_arg(args, 1)?;
     Ok(Datum::Bool(false))
 }
 

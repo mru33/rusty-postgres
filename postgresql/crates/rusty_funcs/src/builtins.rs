@@ -2,6 +2,7 @@
 
 use rusty_types::oid::{OID_FLOAT8, OID_INT4, OID_INT8};
 
+use crate::advisory;
 use crate::aggregate;
 use crate::arithmetic;
 use crate::array;
@@ -68,6 +69,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     crate::pg_catalog_intro::register(registry)?;
     wal::register(registry)?;
     session::register(registry)?;
+    advisory::register(registry)?;
     aggregate::register(registry)?;
     register_windows(registry)?;
     crate::sequence::register(registry)?;
