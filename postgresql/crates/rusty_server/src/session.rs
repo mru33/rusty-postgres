@@ -50,7 +50,7 @@ use rusty_types::TypeIo;
 
 use crate::auth;
 use crate::dispatch::{self, QueryResult};
-use crate::engine::{Engine, TxnContext, set_catalog_introspect_dir};
+use crate::engine::{ConnectionLimits, Engine, TxnContext, set_catalog_introspect_dir};
 use crate::error::{DbError, sqlstate};
 use crate::guc::{GucError, GucMap, GucSource};
 use crate::notifications::{Notification, NotificationHub};
@@ -376,13 +376,31 @@ pub fn run<Stream: Connection + 'static>(
         return Ok(());
     }
 
-    if let Some(engine) = shared.engine()
-        && let Err(error) = engine.check_database_connect(&database, &user)
-    {
-        let error = error.fatal();
-        let _ = transport.write_all(&error_response(&error.to_fields()));
-        let _ = transport.flush();
-        return Ok(());
+    if let Some(engine) = shared.engine() {
+        if let Err(error) = engine.check_database_connect(&database, &user) {
+            let error = error.fatal();
+            let _ = transport.write_all(&error_response(&error.to_fields()));
+            let _ = transport.flush();
+            return Ok(());
+        }
+        match engine.connection_limits(&database, &user) {
+            Ok(limits) => {
+                if let Some(error) =
+                    connection_restriction_error(&limits, &user, &database, shared.stats())
+                {
+                    let error = error.fatal();
+                    let _ = transport.write_all(&error_response(&error.to_fields()));
+                    let _ = transport.flush();
+                    return Ok(());
+                }
+            }
+            Err(error) => {
+                let error = error.fatal();
+                let _ = transport.write_all(&error_response(&error.to_fields()));
+                let _ = transport.flush();
+                return Ok(());
+            }
+        }
     }
 
     if let Some(encoding) = client_encoding
@@ -868,6 +886,78 @@ struct BindData {
 struct CopyInState {
     statement: rusty_sql::ast::CopyStmt,
     data: Vec<u8>,
+}
+
+/// Checks connection-time restrictions for a new session.
+///
+/// Runs after authentication and before the session is registered in the
+/// statistics table, so rejected connections never count toward limits.
+fn connection_restriction_error(
+    limits: &ConnectionLimits,
+    user: &str,
+    database: &str,
+    stats: &StatsHandle,
+) -> Option<DbError> {
+    if !limits.role_login {
+        return Some(DbError::new(
+            sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+            format!("role \"{user}\" is not permitted to log in"),
+        ));
+    }
+    if role_valid_until_expired(limits.role_valid_until.as_deref()) {
+        return Some(DbError::new(
+            sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+            format!("user \"{user}\" has expired"),
+        ));
+    }
+    if !limits.allow_connections {
+        return Some(DbError::new(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("database \"{database}\" is not currently accepting connections"),
+        ));
+    }
+    if !limits.role_superuser {
+        if limits.role_limit >= 0
+            && stats.active_for_user(user) >= i64::from(limits.role_limit)
+        {
+            return Some(DbError::new(
+                sqlstate::TOO_MANY_CONNECTIONS,
+                format!("too many connections for role \"{user}\""),
+            ));
+        }
+        if limits.database_limit >= 0
+            && stats.active_for_database(database) >= i64::from(limits.database_limit)
+        {
+            return Some(DbError::new(
+                sqlstate::TOO_MANY_CONNECTIONS,
+                format!("too many connections for database \"{database}\""),
+            ));
+        }
+    }
+    None
+}
+
+/// Whether a role's `VALID UNTIL` timestamp has passed.
+fn role_valid_until_expired(valid_until: Option<&str>) -> bool {
+    let Some(text) = valid_until else {
+        return false;
+    };
+    let text = text.trim().trim_matches('\'');
+    if text.is_empty() || text.eq_ignore_ascii_case("infinity") {
+        return false;
+    }
+    let Ok(until) = text.parse::<rusty_types::datetime::TimestampTz>() else {
+        return false;
+    };
+    if !until.is_finite() {
+        return until == rusty_types::datetime::TimestampTz::NEG_INFINITY;
+    }
+    let now_micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_micros()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+        - 946_684_800_i64 * 1_000_000;
+    until.micros() < now_micros
 }
 
 /// Removes a session from `pg_stat_activity` when the connection ends.

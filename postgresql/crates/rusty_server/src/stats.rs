@@ -411,6 +411,24 @@ impl StatsShared {
             .map_or(0, |(oid, _)| *oid)
     }
 
+    /// Counts the active sessions connected to `database`.
+    pub(crate) fn active_for_database(&self, database: &str) -> i64 {
+        self.lock()
+            .sessions
+            .values()
+            .filter(|session| session.datname == database)
+            .count() as i64
+    }
+
+    /// Counts the active sessions logged in as `user`.
+    pub(crate) fn active_for_user(&self, user: &str) -> i64 {
+        self.lock()
+            .sessions
+            .values()
+            .filter(|session| session.usename == user)
+            .count() as i64
+    }
+
     /// Registers a new session before its first statement.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn session_connected(
