@@ -788,6 +788,15 @@ pub fn render_expr(expr: &Expr) -> String {
             "ROW({})",
             items.iter().map(render_expr).collect::<Vec<_>>().join(", ")
         ),
+        Expr::Composite { fields, .. } => format!(
+            "ROW({})",
+            fields
+                .iter()
+                .map(render_expr)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Expr::FieldAccess { expr, field, .. } => format!("({}).{}", render_expr(expr), field),
         Expr::Array { elements, .. } => format!(
             "ARRAY[{}]",
             elements

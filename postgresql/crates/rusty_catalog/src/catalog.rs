@@ -57,6 +57,8 @@ pub struct Catalog {
     relation_names: HashMap<Oid, HashMap<String, Oid>>,
     types: BTreeMap<Oid, TypeEntry>,
     type_names: HashMap<Oid, HashMap<String, Oid>>,
+    composite_fields: BTreeMap<Oid, Vec<(String, Oid)>>,
+    declared_types: BTreeMap<(Oid, i16), Oid>,
     functions: BTreeMap<Oid, FunctionEntry>,
     function_names: HashMap<Oid, HashMap<String, Vec<Oid>>>,
     constraints: BTreeMap<Oid, ConstraintEntry>,
@@ -84,6 +86,8 @@ impl Catalog {
             relation_names: HashMap::new(),
             types: BTreeMap::new(),
             type_names: HashMap::new(),
+            composite_fields: BTreeMap::new(),
+            declared_types: BTreeMap::new(),
             functions: BTreeMap::new(),
             function_names: HashMap::new(),
             constraints: BTreeMap::new(),
@@ -983,6 +987,38 @@ impl Catalog {
     /// Iterates over all types in OID order.
     pub fn types(&self) -> impl Iterator<Item = &TypeEntry> {
         self.types.values()
+    }
+
+    /// Records the attribute names and types of a composite type.
+    pub fn set_composite_fields(&mut self, type_oid: Oid, fields: Vec<(String, Oid)>) {
+        self.composite_fields.insert(type_oid, fields);
+    }
+
+    /// Returns the attributes of a composite type in declaration order.
+    ///
+    /// Each entry is `(attribute name, attribute type OID)`. Returns `None`
+    /// when `type_oid` is not a known composite type.
+    pub fn composite_fields(&self, type_oid: Oid) -> Option<&[(String, Oid)]> {
+        self.composite_fields.get(&type_oid).map(Vec::as_slice)
+    }
+
+    /// Records the declared (user-visible) type of one relation column.
+    ///
+    /// The stored catalog attribute keeps the executor's representation type
+    /// (for example `text` for composite columns); the planner uses this map
+    /// to recover the declared type when analyzing field access and DML.
+    pub fn set_declared_type(&mut self, relation: Oid, attnum: i16, type_oid: Oid) {
+        self.declared_types.insert((relation, attnum), type_oid);
+    }
+
+    /// Returns the declared type of one relation column, if known.
+    pub fn declared_type(&self, relation: Oid, attnum: i16) -> Option<Oid> {
+        self.declared_types.get(&(relation, attnum)).copied()
+    }
+
+    /// Removes the declared type of one relation column.
+    pub fn clear_declared_type(&mut self, relation: Oid, attnum: i16) {
+        self.declared_types.remove(&(relation, attnum));
     }
 
     // -----------------------------------------------------------------------

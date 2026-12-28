@@ -166,6 +166,7 @@ fn expression_output_name(expr: &Expr) -> String {
         Expr::JsonFunction { kind, .. } => kind.sql_name().to_owned(),
         Expr::Aggregate(aggregate) => aggregate.name.clone(),
         Expr::Cast { expr, .. } => expression_output_name(expr),
+        Expr::FieldAccess { field, .. } => field.clone(),
         Expr::ScalarSubquery(query) => query
             .target_list
             .first()
@@ -766,7 +767,8 @@ fn contains_subquery(expr: &Expr) -> bool {
         | Expr::Not(expr)
         | Expr::IsNull { expr, .. }
         | Expr::IsBool { expr, .. }
-        | Expr::Cast { expr, .. } => contains_subquery(expr),
+        | Expr::Cast { expr, .. }
+        | Expr::FieldAccess { expr, .. } => contains_subquery(expr),
         Expr::IsDistinctFrom { left, right, .. } => {
             contains_subquery(left) || contains_subquery(right)
         }
@@ -795,6 +797,7 @@ fn contains_subquery(expr: &Expr) -> bool {
         }
         Expr::Bool { args, .. }
         | Expr::Row(args)
+        | Expr::Composite { fields: args, .. }
         | Expr::Greatest { args, .. }
         | Expr::Least { args, .. }
         | Expr::Coalesce { args, .. }
@@ -2741,6 +2744,26 @@ fn analyze_expr(
             type_name,
         } => {
             let analyzed = analyze_expr(inner, ctx, allow_aggregates)?;
+            if let Some(composite) = resolve_composite_type(ctx.catalog, type_name) {
+                if let Expr::Row(items) = analyzed {
+                    let fields = ctx
+                        .catalog
+                        .composite_fields(composite)
+                        .unwrap_or(&[])
+                        .to_vec();
+                    return coerce_row_to_composite(
+                        composite.value(),
+                        &fields,
+                        items,
+                        position(expr.span),
+                    );
+                }
+                return Ok(crate::types::coerce_explicit_typmod(
+                    analyzed,
+                    OID_TEXT,
+                    -1,
+                ));
+            }
             let target = resolve_type_name(ctx.catalog, type_name)?;
             let typmod = resolve_cast_typmod(target, type_name)?;
             Ok(crate::types::coerce_explicit_typmod(
@@ -2977,10 +3000,50 @@ fn analyze_expr(
                 result_type,
             })
         }
-        ExprKind::FieldAccess { .. } => Err(PlannerError::Unsupported {
-            feature: "composite field access".to_owned(),
-            position: position(expr.span),
-        }),
+        ExprKind::FieldAccess { expr: inner, field } => {
+            let base = analyze_expr(inner, ctx, allow_aggregates)?;
+            let composite = composite_type_of_expr(ctx, &base)
+                .or_else(|| match &inner.kind {
+                    ExprKind::Cast { type_name, .. } => {
+                        resolve_composite_type(ctx.catalog, type_name)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| PlannerError::TypeMismatch {
+                    message: format!(
+                        "cannot extract field \"{}\" from type {}",
+                        field.value,
+                        type_name(base.expr_type())
+                    ),
+                    position: position(expr.span),
+                })?;
+            let fields = ctx.catalog.composite_fields(composite).ok_or_else(|| {
+                PlannerError::TypeMismatch {
+                    message: format!(
+                        "cannot extract field \"{}\" from type {}",
+                        field.value,
+                        type_name(base.expr_type())
+                    ),
+                    position: position(expr.span),
+                }
+            })?;
+            let Some((index, (_, result_type))) = fields
+                .iter()
+                .enumerate()
+                .find(|(_, (name, _))| *name == field.value)
+            else {
+                return Err(PlannerError::UndefinedColumn {
+                    name: field.value.clone(),
+                    position: position(field.span),
+                });
+            };
+            Ok(Expr::FieldAccess {
+                expr: Box::new(base),
+                index,
+                field: field.value.clone(),
+                result_type: result_type.value(),
+            })
+        }
         ExprKind::Grouping(args) => {
             let mut analyzed = Vec::with_capacity(args.len());
             for arg in args {
@@ -4310,6 +4373,127 @@ fn window_result_type(name: &str, args: &[Expr], star: bool) -> Option<u32> {
         }
         "sum" | "avg" | "min" | "max" => Some(aggregate_result_type(name, args)),
         _ => None,
+    }
+}
+
+/// Resolves a type name that refers to a composite type, if any.
+fn resolve_composite_type(catalog: &Catalog, type_name: &TypeName) -> Option<Oid> {
+    let words = type_name.words.join(" ");
+    let entry = if let Some((schema, name)) = words.rsplit_once('.') {
+        catalog
+            .namespace(schema)
+            .ok()
+            .and_then(|namespace| catalog.type_in(namespace.oid, name).ok())
+    } else {
+        catalog.type_entry(&words).ok()
+    }?;
+    catalog.composite_fields(entry.oid).map(|_| entry.oid)
+}
+
+/// Returns the composite type OID of an analyzed expression, if known.
+fn composite_type_of_expr(ctx: &Ctx<'_>, expr: &Expr) -> Option<Oid> {
+    match expr {
+        Expr::Var(var) => {
+            if let Some(rte) = ctx
+                .levels
+                .get(var.varlevelsup)
+                .and_then(|rtable| rtable.iter().find(|rte| rte.rte_index == var.varno))
+                && rte.relation_oid.is_valid()
+                && let Some(declared) = ctx
+                    .catalog
+                    .declared_type(rte.relation_oid, var.varattno)
+                && ctx.catalog.composite_fields(declared).is_some()
+            {
+                return Some(declared);
+            }
+            let oid = Oid::new(var.var_type);
+            ctx.catalog.composite_fields(oid).map(|_| oid)
+        }
+        Expr::Cast { target_type, .. } => {
+            let oid = Oid::new(*target_type);
+            ctx.catalog.composite_fields(oid).map(|_| oid)
+        }
+        Expr::Composite { result_type, .. } => {
+            let oid = Oid::new(*result_type);
+            ctx.catalog.composite_fields(oid).map(|_| oid)
+        }
+        other => {
+            let oid = Oid::new(other.expr_type());
+            ctx.catalog.composite_fields(oid).map(|_| oid)
+        }
+    }
+}
+
+/// Builds a composite value expression from the fields of a `ROW(...)`.
+fn coerce_row_to_composite(
+    composite_type: u32,
+    attributes: &[(String, Oid)],
+    items: Vec<Expr>,
+    position: Option<usize>,
+) -> Result<Expr, PlannerError> {
+    if items.len() != attributes.len() {
+        return Err(PlannerError::TypeMismatch {
+            message: format!(
+                "cannot cast type record to composite type with {} attributes: ROW has {} fields",
+                attributes.len(),
+                items.len()
+            ),
+            position,
+        });
+    }
+    let fields = items
+        .into_iter()
+        .zip(attributes)
+        .map(|(item, (_, type_oid))| coerce_to(item, type_oid.value(), position))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Expr::Composite {
+        fields,
+        result_type: composite_type,
+    })
+}
+
+/// Coerces an expression to a DML target column, building a composite value
+/// when the column has a composite type and the expression is a `ROW(...)`.
+fn coerce_to_target_column(
+    catalog: &Catalog,
+    relation_oid: Oid,
+    column: &ResolvedColumn,
+    expr: Expr,
+    position: Option<usize>,
+) -> Result<Expr, PlannerError> {
+    let composite = relation_oid
+        .is_valid()
+        .then(|| catalog.declared_type(relation_oid, column.attnum))
+        .flatten()
+        .filter(|oid| catalog.composite_fields(*oid).is_some());
+    match expr {
+        Expr::Default => Ok(Expr::Default),
+        Expr::Row(items) => {
+            if let Some(composite) = composite {
+                let attributes = catalog.composite_fields(composite).unwrap_or(&[]);
+                coerce_row_to_composite(composite.value(), attributes, items, position)
+            } else {
+                coerce_to(Expr::Row(items), column.type_oid, position)
+            }
+        }
+        Expr::Composite { fields, .. } => {
+            if let Some(composite) = composite {
+                Ok(Expr::Composite {
+                    fields,
+                    result_type: composite.value(),
+                })
+            } else {
+                coerce_to(
+                    Expr::Composite {
+                        fields,
+                        result_type: column.type_oid,
+                    },
+                    column.type_oid,
+                    position,
+                )
+            }
+        }
+        other => coerce_to(other, column.type_oid, position),
     }
 }
 
@@ -6456,11 +6640,13 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
                         });
                     }
                     let value = analyze_expr(&assignment.value, &update_ctx, false)?;
-                    let value = if matches!(value, Expr::Default) {
-                        value
-                    } else {
-                        coerce_to(value, column.type_oid, position(assignment.value.span))?
-                    };
+                    let value = coerce_to_target_column(
+                        catalog,
+                        target_column.relation_oid,
+                        &column,
+                        value,
+                        position(assignment.value.span),
+                    )?;
                     resolved.push(Assignment { column, value });
                 }
                 MergeActionPlan::Update(resolved)
@@ -6496,11 +6682,13 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
                 let mut analyzed_values = Vec::with_capacity(values.len());
                 for (value, column) in values.iter().zip(&target_columns) {
                     let analyzed = analyze_expr(value, &values_ctx, false)?;
-                    let analyzed = if matches!(analyzed, Expr::Default) {
-                        analyzed
-                    } else {
-                        coerce_to(analyzed, column.type_oid, position(value.span))?
-                    };
+                    let analyzed = coerce_to_target_column(
+                        catalog,
+                        target_column.relation_oid,
+                        column,
+                        analyzed,
+                        position(value.span),
+                    )?;
                     analyzed_values.push(analyzed);
                 }
                 MergeActionPlan::Insert {
@@ -6602,11 +6790,13 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
                 let mut analyzed_row = Vec::with_capacity(columns.len());
                 for (expr, column) in row.iter().zip(&columns) {
                     let analyzed = analyze_expr(expr, &ctx, false)?;
-                    let analyzed = if matches!(analyzed, Expr::Default) {
-                        analyzed
-                    } else {
-                        coerce_to(analyzed, column.type_oid, position(expr.span))?
-                    };
+                    let analyzed = coerce_to_target_column(
+                        catalog,
+                        rte.relation_oid,
+                        column,
+                        analyzed,
+                        position(expr.span),
+                    )?;
                     analyzed_row.push(analyzed);
                 }
                 // Without a column list, PostgreSQL lets a row name fewer
@@ -6634,7 +6824,8 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
             }
             for (entry, column) in analyzed.target_list.iter_mut().zip(&columns) {
                 let expr = entry.expr.clone();
-                entry.expr = coerce_to(expr, column.type_oid, None)?;
+                entry.expr =
+                    coerce_to_target_column(catalog, rte.relation_oid, column, expr, None)?;
             }
             InsertSource::Select(Box::new(analyzed))
         }
@@ -6739,11 +6930,13 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
                             });
                         }
                         let value = analyze_expr(&assignment.value, &conflict_ctx, false)?;
-                        let value = if matches!(value, Expr::Default) {
-                            value
-                        } else {
-                            coerce_to(value, column.type_oid, position(assignment.value.span))?
-                        };
+                        let value = coerce_to_target_column(
+                            catalog,
+                            rte.relation_oid,
+                            &column,
+                            value,
+                            position(assignment.value.span),
+                        )?;
                         resolved.push(Assignment { column, value });
                     }
                     let where_clause = match where_clause {
@@ -6918,11 +7111,13 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
             });
         }
         let value = analyze_expr(&assignment.value, &update_ctx, false)?;
-        let value = if matches!(value, Expr::Default) {
-            value
-        } else {
-            coerce_to(value, column.type_oid, position(assignment.value.span))?
-        };
+        let value = coerce_to_target_column(
+            catalog,
+            target_column.relation_oid,
+            &column,
+            value,
+            position(assignment.value.span),
+        )?;
         assignments.push(Assignment { column, value });
     }
 

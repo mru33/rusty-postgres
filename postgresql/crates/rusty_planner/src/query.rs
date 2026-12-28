@@ -480,6 +480,24 @@ pub enum Expr {
     },
     /// A row constructor.
     Row(Vec<Expr>),
+    /// A composite value built from field expressions.
+    Composite {
+        /// Field expressions, in attribute order.
+        fields: Vec<Expr>,
+        /// Result type OID (the composite type).
+        result_type: u32,
+    },
+    /// Access to one field of a composite value.
+    FieldAccess {
+        /// The composite expression.
+        expr: Box<Expr>,
+        /// Zero-based field index.
+        index: usize,
+        /// Field name, kept for `EXPLAIN` and error messages.
+        field: String,
+        /// Result type OID.
+        result_type: u32,
+    },
     /// An `ARRAY[...]` constructor.
     Array {
         /// Elements.
@@ -580,7 +598,9 @@ impl Expr {
             | Self::NullIf { result_type, .. }
             | Self::Greatest { result_type, .. }
             | Self::Least { result_type, .. }
-            | Self::JsonFunction { result_type, .. } => *result_type,
+            | Self::JsonFunction { result_type, .. }
+            | Self::Composite { result_type, .. }
+            | Self::FieldAccess { result_type, .. } => *result_type,
             Self::Aggregate(aggregate) => aggregate.result_type,
             Self::WindowFunc(window) => window.result_type,
             Self::Grouping { result_type, .. } => *result_type,
@@ -625,7 +645,8 @@ impl Expr {
             | Self::Not(expr)
             | Self::IsNull { expr, .. }
             | Self::IsBool { expr, .. }
-            | Self::Cast { expr, .. } => expr.contains_aggregate(),
+            | Self::Cast { expr, .. }
+            | Self::FieldAccess { expr, .. } => expr.contains_aggregate(),
             Self::IsDistinctFrom { left, right, .. } => {
                 left.contains_aggregate() || right.contains_aggregate()
             }
@@ -654,6 +675,7 @@ impl Expr {
             }
             Self::Bool { args, .. }
             | Self::Row(args)
+            | Self::Composite { fields: args, .. }
             | Self::Greatest { args, .. }
             | Self::Least { args, .. }
             | Self::Coalesce { args, .. } => args.iter().any(Self::contains_aggregate),
@@ -722,7 +744,8 @@ impl Expr {
             | Self::Not(expr)
             | Self::IsNull { expr, .. }
             | Self::IsBool { expr, .. }
-            | Self::Cast { expr, .. } => expr.collect_vars(out),
+            | Self::Cast { expr, .. }
+            | Self::FieldAccess { expr, .. } => expr.collect_vars(out),
             Self::IsDistinctFrom { left, right, .. } => {
                 left.collect_vars(out);
                 right.collect_vars(out);
@@ -765,6 +788,7 @@ impl Expr {
             }
             Self::Bool { args, .. }
             | Self::Row(args)
+            | Self::Composite { fields: args, .. }
             | Self::Greatest { args, .. }
             | Self::Least { args, .. }
             | Self::Coalesce { args, .. }
@@ -858,7 +882,8 @@ impl Expr {
             | Self::Not(expr)
             | Self::IsNull { expr, .. }
             | Self::IsBool { expr, .. }
-            | Self::Cast { expr, .. } => expr.collect_non_aggregate_vars(out),
+            | Self::Cast { expr, .. }
+            | Self::FieldAccess { expr, .. } => expr.collect_non_aggregate_vars(out),
             Self::IsDistinctFrom { left, right, .. } => {
                 left.collect_non_aggregate_vars(out);
                 right.collect_non_aggregate_vars(out);
@@ -901,6 +926,7 @@ impl Expr {
             }
             Self::Bool { args, .. }
             | Self::Row(args)
+            | Self::Composite { fields: args, .. }
             | Self::Greatest { args, .. }
             | Self::Least { args, .. }
             | Self::Coalesce { args, .. }
@@ -1011,7 +1037,8 @@ impl Expr {
             | Self::Not(expr)
             | Self::IsNull { expr, .. }
             | Self::IsBool { expr, .. }
-            | Self::Cast { expr, .. } => expr.collect_subqueries(out),
+            | Self::Cast { expr, .. }
+            | Self::FieldAccess { expr, .. } => expr.collect_subqueries(out),
             Self::IsDistinctFrom { left, right, .. } => {
                 left.collect_subqueries(out);
                 right.collect_subqueries(out);
@@ -1054,6 +1081,7 @@ impl Expr {
             }
             Self::Bool { args, .. }
             | Self::Row(args)
+            | Self::Composite { fields: args, .. }
             | Self::Greatest { args, .. }
             | Self::Least { args, .. }
             | Self::Coalesce { args, .. }
@@ -1173,7 +1201,8 @@ impl Expr {
             | Self::Not(expr)
             | Self::IsNull { expr, .. }
             | Self::IsBool { expr, .. }
-            | Self::Cast { expr, .. } => expr.collect_aggregates(out),
+            | Self::Cast { expr, .. }
+            | Self::FieldAccess { expr, .. } => expr.collect_aggregates(out),
             Self::IsDistinctFrom { left, right, .. } => {
                 left.collect_aggregates(out);
                 right.collect_aggregates(out);
@@ -1216,6 +1245,7 @@ impl Expr {
             }
             Self::Bool { args, .. }
             | Self::Row(args)
+            | Self::Composite { fields: args, .. }
             | Self::Greatest { args, .. }
             | Self::Least { args, .. }
             | Self::Coalesce { args, .. }
@@ -1306,7 +1336,8 @@ impl Expr {
             | Self::Not(expr)
             | Self::IsNull { expr, .. }
             | Self::IsBool { expr, .. }
-            | Self::Cast { expr, .. } => expr.collect_windows(out),
+            | Self::Cast { expr, .. }
+            | Self::FieldAccess { expr, .. } => expr.collect_windows(out),
             Self::Between {
                 expr, low, high, ..
             } => {
@@ -1345,6 +1376,7 @@ impl Expr {
             }
             Self::Bool { args, .. }
             | Self::Row(args)
+            | Self::Composite { fields: args, .. }
             | Self::Greatest { args, .. }
             | Self::Least { args, .. }
             | Self::Coalesce { args, .. }

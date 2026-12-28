@@ -6760,25 +6760,18 @@ impl EngineInner {
         crate::srf_target::rewrite_statement(&mut rewritten)?;
         let statement = &rewritten;
         let registry = self.index_registry();
-        match self.temp_namespaces.get(&session_id) {
-            Some(namespace) => {
-                let mut catalog = self.catalog.clone();
-                let mut path = vec![namespace.clone()];
-                path.extend(catalog.search_path().to_vec());
-                let path: Vec<&str> = path.iter().map(String::as_str).collect();
-                catalog.set_search_path(&path).map_err(catalog_error)?;
-                let query = analyze(&catalog, statement).map_err(planner_error)?;
-                Planner::with_indexes(&catalog, &registry)
-                    .plan(&query)
-                    .map_err(planner_error)
-            }
-            None => {
-                let query = analyze(&self.catalog, statement).map_err(planner_error)?;
-                Planner::with_indexes(&self.catalog, &registry)
-                    .plan(&query)
-                    .map_err(planner_error)
-            }
+        let mut catalog = self.catalog.clone();
+        if let Some(namespace) = self.temp_namespaces.get(&session_id) {
+            let mut path = vec![namespace.clone()];
+            path.extend(catalog.search_path().to_vec());
+            let path: Vec<&str> = path.iter().map(String::as_str).collect();
+            catalog.set_search_path(&path).map_err(catalog_error)?;
         }
+        apply_type_metadata_to_catalog(&mut catalog, &self.ddl);
+        let query = analyze(&catalog, statement).map_err(planner_error)?;
+        Planner::with_indexes(&catalog, &registry)
+            .plan(&query)
+            .map_err(planner_error)
     }
 
     fn rewrite_introspection_statement(&self, statement: &Statement) -> Statement {
@@ -21115,6 +21108,28 @@ fn is_alias_column(name: &str) -> bool {
 }
 
 /// Applies engine-persisted DDL metadata to a freshly loaded catalog image.
+/// Copies the user-visible type metadata needed by the planner into a
+/// catalog: composite type attributes and the declared type of each column
+/// whose execution type differs from what the user wrote.
+fn apply_type_metadata_to_catalog(catalog: &mut Catalog, ddl: &DdlState) {
+    for meta in ddl.types.values() {
+        if meta.kind == UserTypeKind::Composite {
+            catalog.set_composite_fields(
+                Oid::new(meta.oid),
+                meta.attributes
+                    .iter()
+                    .map(|attribute| {
+                        (attribute.name.clone(), Oid::new(attribute.type_oid))
+                    })
+                    .collect(),
+            );
+        }
+    }
+    for (&(relation, attnum), &type_oid) in &ddl.declared_types {
+        catalog.set_declared_type(Oid::new(relation), attnum, Oid::new(type_oid));
+    }
+}
+
 fn apply_ddl_metadata_to_catalog(catalog: &mut Catalog, ddl: &DdlState) -> Result<(), DbError> {
     for namespace in ddl.namespaces.values() {
         let entry = Namespace::new(
