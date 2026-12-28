@@ -71,7 +71,8 @@ use rusty_plpgsql::{
     TriggerContext, TriggerLevel, TriggerOp, TriggerResult, TriggerWhen,
 };
 use rusty_sql::ast::{
-    AlterDatabaseAction, AlterDatabaseStmt, AlterPolicyStmt, AlterPublicationAction,
+    AlterDatabaseAction, AlterDatabaseStmt, AlterDomainAction, AlterDomainStmt,
+    AlterPolicyStmt, AlterPublicationAction,
     AlterPublicationStmt, AlterRoleAction, AlterRoleStmt, AlterSchemaAction, AlterSchemaStmt,
     AlterSequenceStmt, AlterSubscriptionAction, AlterSubscriptionStmt, AlterTableAction,
     AlterTableStmt, AlterTypeAction, AlterTypeStmt, AnalyzeStmt, ColumnConstraintKind, ColumnDef,
@@ -1484,6 +1485,55 @@ impl CheckConstraint {
     }
 }
 
+/// A domain `NOT NULL` or `CHECK` constraint enforced against one column.
+#[derive(Clone, Debug)]
+struct DomainConstraint {
+    /// Zero-based position of the column among the relation's visible columns.
+    column: usize,
+    /// Domain name, used in error messages.
+    domain_name: String,
+    /// Check constraint name, or `None` for the domain's NOT NULL constraint.
+    check_name: Option<String>,
+    /// Check expression text over `VALUE`.
+    expression: String,
+}
+
+impl DomainConstraint {
+    fn validate(&self, values: &[Datum]) -> Result<(), DbError> {
+        let value = values.get(self.column).cloned().unwrap_or(Datum::Null);
+        match &self.check_name {
+            None => {
+                if value.is_null() {
+                    Err(DbError::new(
+                        "23502",
+                        format!("domain {} does not allow null values", self.domain_name),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            Some(check_name) => {
+                if evaluate_check_expression(
+                    &self.expression,
+                    &["value".to_owned()],
+                    &[value],
+                    check_name,
+                )? {
+                    Ok(())
+                } else {
+                    Err(DbError::new(
+                        "23514",
+                        format!(
+                            "value for domain {} violates check constraint \"{}\"",
+                            self.domain_name, check_name
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+}
+
 /// Runtime description of one relation used by foreign key enforcement.
 #[derive(Clone, Debug)]
 struct RelationRuntime {
@@ -1664,6 +1714,7 @@ struct HeapStore {
     relations: BTreeMap<u32, TableStorage>,
     indexes: BTreeMap<u32, IndexStorage>,
     check_constraints: BTreeMap<u32, Vec<CheckConstraint>>,
+    domain_constraints: BTreeMap<u32, Vec<DomainConstraint>>,
     generated_columns: BTreeMap<u32, Vec<GeneratedColumnDef>>,
     relation_runtime: BTreeMap<u32, RelationRuntime>,
     rls: BTreeMap<u32, RlsRelation>,
@@ -2432,6 +2483,11 @@ impl HeapStore {
         if let Some(checks) = self.check_constraints.get(&relation.value()) {
             for check in checks {
                 check.validate(values)?;
+            }
+        }
+        if let Some(domains) = self.domain_constraints.get(&relation.value()) {
+            for domain in domains {
+                domain.validate(values)?;
             }
         }
         Ok(())
@@ -3683,6 +3739,9 @@ impl EngineInner {
             Statement::CreateType(create) => self.create_type(create, xid, command_id, &user),
             Statement::AlterType(alter) => self.alter_type(alter, snapshot, xid, command_id),
             Statement::CreateDomain(create) => self.create_domain(create, xid, command_id, &user),
+            Statement::AlterDomain(alter) => {
+                self.alter_domain(alter, snapshot, xid, command_id)
+            }
             Statement::CreateFunction(create) => {
                 self.create_function(create, xid, command_id, &user)
             }
@@ -4394,13 +4453,8 @@ impl EngineInner {
                 }
                 if let Some(declared_oid) = declared {
                     if let Some(meta) = self.ddl.types.get(&declared_oid) {
-                        if meta.kind == UserTypeKind::Domain {
-                            if meta.not_null {
-                                attribute.not_null = true;
-                            }
-                            if attribute.default_expr.is_none() {
-                                attribute.default_expr = meta.default_expr.clone();
-                            }
+                        if meta.kind == UserTypeKind::Domain && meta.not_null {
+                            attribute.not_null = true;
                         }
                     }
                     declared_types.push((attnum, declared_oid));
@@ -4985,6 +5039,47 @@ impl EngineInner {
         }
     }
 
+    /// Returns the default expression that applies to a column, preferring the
+    /// current default of a declared domain over a possibly stale value
+    /// copied onto the attribute.
+    fn effective_column_default(&self, relation: Oid, attribute: &Attribute) -> Option<String> {
+        if let Some(default) = &attribute.default_expr {
+            return Some(default.clone());
+        }
+        let Some(&declared) = self
+            .ddl
+            .declared_types
+            .get(&(relation.value(), attribute.attnum))
+        else {
+            return None;
+        };
+        let mut current = declared;
+        for _ in 0..32 {
+            let Some(meta) = self.ddl.types.get(&current) else {
+                break;
+            };
+            if meta.kind != UserTypeKind::Domain {
+                break;
+            }
+            if let Some(default) = &meta.default_expr {
+                return Some(default.clone());
+            }
+            if meta.base_type == 0 || meta.base_type == current {
+                break;
+            }
+            let next_is_domain = self
+                .ddl
+                .types
+                .get(&meta.base_type)
+                .is_some_and(|base| base.kind == UserTypeKind::Domain);
+            if !next_is_domain {
+                break;
+            }
+            current = meta.base_type;
+        }
+        None
+    }
+
     /// Builds one catalog attribute from a column definition, including its
     /// type, `NOT NULL` and `DEFAULT`.
     fn build_column_attribute(
@@ -5032,13 +5127,9 @@ impl EngineInner {
         }
         if let Some(meta) = self.ddl.types.get(&declared_oid)
             && meta.kind == UserTypeKind::Domain
+            && meta.not_null
         {
-            if meta.not_null {
-                attribute.not_null = true;
-            }
-            if attribute.default_expr.is_none() {
-                attribute.default_expr = meta.default_expr.clone();
-            }
+            attribute.not_null = true;
         }
         Ok((attribute, declared))
     }
@@ -5071,6 +5162,60 @@ impl EngineInner {
             }
         }
         checks_by_relation
+    }
+
+    /// Collects the domain NOT NULL and CHECK constraints of every relation
+    /// for row-level enforcement during DML.
+    fn collect_domain_constraints(&self) -> BTreeMap<u32, Vec<DomainConstraint>> {
+        let mut constraints_by_relation = BTreeMap::new();
+        for relation in self.catalog.relations() {
+            if relation.is_system() {
+                continue;
+            }
+            let mut constraints = Vec::new();
+            for (position, attribute) in relation.visible_attributes().enumerate() {
+                let Some(&declared) = self
+                    .ddl
+                    .declared_types
+                    .get(&(relation.oid.value(), attribute.attnum))
+                else {
+                    continue;
+                };
+                let mut current = declared;
+                for _ in 0..32 {
+                    let Some(meta) = self.ddl.types.get(&current) else {
+                        break;
+                    };
+                    if meta.kind != UserTypeKind::Domain {
+                        break;
+                    }
+                    if meta.not_null {
+                        constraints.push(DomainConstraint {
+                            column: position,
+                            domain_name: meta.name.clone(),
+                            check_name: None,
+                            expression: String::new(),
+                        });
+                    }
+                    for check in &meta.checks {
+                        constraints.push(DomainConstraint {
+                            column: position,
+                            domain_name: meta.name.clone(),
+                            check_name: Some(check.name.clone()),
+                            expression: check.expr.clone(),
+                        });
+                    }
+                    if meta.base_type == 0 || meta.base_type == current {
+                        break;
+                    }
+                    current = meta.base_type;
+                }
+            }
+            if !constraints.is_empty() {
+                constraints_by_relation.insert(relation.oid.value(), constraints);
+            }
+        }
+        constraints_by_relation
     }
 
     /// Collects the generated column definitions of every relation for DML.
@@ -7333,8 +7478,9 @@ impl EngineInner {
         };
         let attrs: Vec<_> = relation.visible_attributes().cloned().collect();
         let mut insert = insert.clone();
+        let relation_oid = relation.oid;
         let default_expr_for = |attr: &Attribute, span| -> Expr {
-            if let Some(default) = &attr.default_expr {
+            if let Some(default) = self.effective_column_default(relation_oid, attr) {
                 if let Ok(stmts) = rusty_sql::parse_sql(&format!("SELECT {default}")) {
                     if let Some(Statement::Select(select)) = stmts.into_iter().next() {
                         if let SelectBody::Simple(simple) = select.body {
@@ -8889,13 +9035,8 @@ impl EngineInner {
                         self.build_column_attribute(column, attnum, &relation.name)?;
                     if let Some(declared_oid) = declared {
                         if let Some(meta) = self.ddl.types.get(&declared_oid) {
-                            if meta.kind == UserTypeKind::Domain {
-                                if meta.not_null {
-                                    attribute.not_null = true;
-                                }
-                                if attribute.default_expr.is_none() {
-                                    attribute.default_expr = meta.default_expr.clone();
-                                }
+                            if meta.kind == UserTypeKind::Domain && meta.not_null {
+                                attribute.not_null = true;
                             }
                         }
                     }
@@ -12622,6 +12763,284 @@ impl EngineInner {
         self.ddl.types.insert(array_oid.value(), array_meta);
         self.persist_ddl()?;
         Ok(QueryResult::command("CREATE DOMAIN"))
+    }
+
+    fn alter_domain(
+        &mut self,
+        alter: &AlterDomainStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<QueryResult, DbError> {
+        let entry = self.resolve_type_entry(&alter.name)?;
+        let type_oid = entry.oid.value();
+        let Some(mut meta) = self.ddl.types.get(&type_oid).cloned() else {
+            return Err(DbError::new(
+                "42809",
+                format!("\"{}\" is not a domain", entry.name),
+            ));
+        };
+        if meta.kind != UserTypeKind::Domain {
+            return Err(DbError::new(
+                "42809",
+                format!("\"{}\" is not a domain", meta.name),
+            ));
+        }
+        match &alter.action {
+            AlterDomainAction::SetDefault(expression) => {
+                meta.default_expr = Some(rusty_sql::deparse_expr(expression));
+            }
+            AlterDomainAction::DropDefault => {
+                meta.default_expr = None;
+            }
+            AlterDomainAction::SetNotNull => {
+                self.validate_domain_not_null(
+                    &meta,
+                    snapshot,
+                    xid,
+                )?;
+                meta.not_null = true;
+            }
+            AlterDomainAction::DropNotNull => {
+                meta.not_null = false;
+            }
+            AlterDomainAction::AddConstraint {
+                name,
+                expression,
+                not_valid,
+            } => {
+                let check_name = match name {
+                    Some(explicit) => {
+                        if meta.checks.iter().any(|check| check.name == explicit.value) {
+                            return Err(DbError::new(
+                                "42710",
+                                format!(
+                                    "constraint \"{}\" for domain \"{}\" already exists",
+                                    explicit.value, meta.name
+                                ),
+                            ));
+                        }
+                        explicit.value.clone()
+                    }
+                    None => {
+                        let base = format!("{}_check", meta.name);
+                        if !meta.checks.iter().any(|check| check.name == base) {
+                            base
+                        } else {
+                            let mut index = meta.checks.len();
+                            loop {
+                                let candidate = format!("{}_check{}", meta.name, index);
+                                if !meta.checks.iter().any(|check| check.name == candidate) {
+                                    break candidate;
+                                }
+                                index += 1;
+                            }
+                        }
+                    }
+                };
+                let expression = rusty_sql::deparse_expr(expression);
+                if !*not_valid {
+                    self.validate_domain_check(
+                        &meta,
+                        &check_name,
+                        &expression,
+                        snapshot,
+                        xid,
+                    )?;
+                }
+                meta.checks.push(DomainCheck {
+                    name: check_name,
+                    expr: expression,
+                });
+            }
+            AlterDomainAction::DropConstraint {
+                if_exists,
+                name,
+                cascade: _,
+            } => {
+                if let Some(position) = meta
+                    .checks
+                    .iter()
+                    .position(|check| check.name == name.value)
+                {
+                    meta.checks.remove(position);
+                } else if *if_exists {
+                    return Ok(QueryResult::command("ALTER DOMAIN"));
+                } else {
+                    return Err(DbError::new(
+                        "42704",
+                        format!(
+                            "constraint \"{}\" of domain \"{}\" does not exist",
+                            name.value, meta.name
+                        ),
+                    ));
+                }
+            }
+            AlterDomainAction::RenameConstraint { old, new } => {
+                let Some(position) = meta
+                    .checks
+                    .iter()
+                    .position(|check| check.name == old.value)
+                else {
+                    return Err(DbError::new(
+                        "42704",
+                        format!(
+                            "constraint \"{}\" of domain \"{}\" does not exist",
+                            old.value, meta.name
+                        ),
+                    ));
+                };
+                if meta.checks.iter().any(|check| check.name == new.value) {
+                    return Err(DbError::new(
+                        "42710",
+                        format!(
+                            "constraint \"{}\" for domain \"{}\" already exists",
+                            new.value, meta.name
+                        ),
+                    ));
+                }
+                meta.checks[position].name = new.value.clone();
+            }
+            AlterDomainAction::ValidateConstraint(name) => {
+                let Some(check) = meta
+                    .checks
+                    .iter()
+                    .find(|check| check.name == name.value)
+                    .cloned()
+                else {
+                    return Err(DbError::new(
+                        "42704",
+                        format!(
+                            "constraint \"{}\" of domain \"{}\" does not exist",
+                            name.value, meta.name
+                        ),
+                    ));
+                };
+                self.validate_domain_check(&meta, &check.name, &check.expr, snapshot, xid)?;
+            }
+            AlterDomainAction::OwnerTo(role) => {
+                meta.owner = self.require_role_oid(&role.value)?.value();
+            }
+            AlterDomainAction::SetSchema(schema) => {
+                let namespace = self.catalog.namespace(&schema.value).map_err(|_| {
+                    DbError::new(
+                        sqlstate::INVALID_SCHEMA_NAME,
+                        format!("schema \"{}\" does not exist", schema.value),
+                    )
+                })?;
+                meta.namespace = namespace.oid.value();
+            }
+        }
+        self.ddl.types.insert(type_oid, meta.clone());
+        self.update_type_row(&meta, snapshot, xid, command_id)?;
+        self.persist_ddl()?;
+        Ok(QueryResult::command("ALTER DOMAIN"))
+    }
+
+    /// Returns the relation columns whose declared type is a domain or is
+    /// derived from it.
+    fn domain_column_positions(&self, domain_oid: u32) -> Vec<(Oid, Vec<usize>)> {
+        let mut targets = Vec::new();
+        for relation in self.catalog.relations() {
+            if relation.is_system() {
+                continue;
+            }
+            let mut positions = Vec::new();
+            for (position, attribute) in relation.visible_attributes().enumerate() {
+                let Some(&declared) = self
+                    .ddl
+                    .declared_types
+                    .get(&(relation.oid.value(), attribute.attnum))
+                else {
+                    continue;
+                };
+                let mut current = declared;
+                for _ in 0..32 {
+                    if current == domain_oid {
+                        positions.push(position);
+                        break;
+                    }
+                    let Some(meta) = self.ddl.types.get(&current) else {
+                        break;
+                    };
+                    if meta.kind != UserTypeKind::Domain
+                        || meta.base_type == 0
+                        || meta.base_type == current
+                    {
+                        break;
+                    }
+                    current = meta.base_type;
+                }
+            }
+            if !positions.is_empty() {
+                targets.push((relation.oid, positions));
+            }
+        }
+        targets
+    }
+
+    /// Validates existing rows against one domain `CHECK` constraint.
+    fn validate_domain_check(
+        &mut self,
+        meta: &TypeMeta,
+        check_name: &str,
+        expression: &str,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<(), DbError> {
+        let targets = self.domain_column_positions(meta.oid);
+        for (relation_oid, positions) in targets {
+            let rows =
+                self.relation_rows_for_index(relation_oid, snapshot, xid)?;
+            for (values, _, _) in rows {
+                for position in &positions {
+                    let value = values
+                        .get(*position)
+                        .cloned()
+                        .unwrap_or(Datum::Null);
+                    if !evaluate_check_expression(
+                        expression,
+                        &["value".to_owned()],
+                        &[value],
+                        check_name,
+                    )? {
+                        return Err(DbError::new(
+                            "23514",
+                            format!(
+                                "value for domain {} violates check constraint \"{}\"",
+                                meta.name, check_name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates existing rows against a domain's `NOT NULL` constraint.
+    fn validate_domain_not_null(
+        &mut self,
+        meta: &TypeMeta,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<(), DbError> {
+        let targets = self.domain_column_positions(meta.oid);
+        for (relation_oid, positions) in targets {
+            let rows =
+                self.relation_rows_for_index(relation_oid, snapshot, xid)?;
+            for (values, _, _) in rows {
+                for position in &positions {
+                    if values.get(*position).is_none_or(Datum::is_null) {
+                        return Err(DbError::new(
+                            "23502",
+                            format!("domain {} does not allow null values", meta.name),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn insert_type_row(
@@ -17479,6 +17898,7 @@ impl EngineInner {
         let mut virtual_rows = self.information_schema_rows();
         virtual_rows.extend(crate::system_views::rows(&self.catalog, &self.ddl));
         let check_constraints = self.collect_check_constraints();
+        let domain_constraints = self.collect_domain_constraints();
         let generated_columns = self.collect_generated_columns();
         let relation_runtime = self.collect_relation_runtime();
         let foreign_keys = self.collect_foreign_keys(&relation_runtime);
@@ -17493,6 +17913,7 @@ impl EngineInner {
             relations,
             indexes,
             check_constraints,
+            domain_constraints,
             generated_columns,
             relation_runtime,
             rls,
@@ -17664,6 +18085,60 @@ impl EngineInner {
             }
             None => Err(missing_row()),
         }
+    }
+
+    fn check_row_domain_constraints(
+        &self,
+        relation: Oid,
+        values: &[Datum],
+    ) -> Result<(), DbError> {
+        let entry = self
+            .catalog
+            .relation_by_oid(relation)
+            .map_err(catalog_error)?;
+        let mut constraints = Vec::new();
+        for (position, attribute) in entry.visible_attributes().enumerate() {
+            let Some(&declared) = self
+                .ddl
+                .declared_types
+                .get(&(entry.oid.value(), attribute.attnum))
+            else {
+                continue;
+            };
+            let mut current = declared;
+            for _ in 0..32 {
+                let Some(meta) = self.ddl.types.get(&current) else {
+                    break;
+                };
+                if meta.kind != UserTypeKind::Domain {
+                    break;
+                }
+                if meta.not_null {
+                    constraints.push(DomainConstraint {
+                        column: position,
+                        domain_name: meta.name.clone(),
+                        check_name: None,
+                        expression: String::new(),
+                    });
+                }
+                for check in &meta.checks {
+                    constraints.push(DomainConstraint {
+                        column: position,
+                        domain_name: meta.name.clone(),
+                        check_name: Some(check.name.clone()),
+                        expression: check.expr.clone(),
+                    });
+                }
+                if meta.base_type == 0 || meta.base_type == current {
+                    break;
+                }
+                current = meta.base_type;
+            }
+        }
+        for constraint in &constraints {
+            constraint.validate(values)?;
+        }
+        Ok(())
     }
 
     fn check_row_check_constraints(
@@ -17860,6 +18335,7 @@ impl EngineInner {
                 .clone();
             self.compute_generated_columns_row(&relation, &mut full)?;
             self.check_row_check_constraints(relation_oid, &full)?;
+            self.check_row_domain_constraints(relation_oid, &full)?;
             self.check_unique_direct(relation_oid, &full, None)?;
             let mut raw_tid = {
                 let table =
@@ -18383,6 +18859,8 @@ fn exec_from_db(error: DbError) -> ExecError {
         ExecError::Plan(format!("foreign_key_violation:{}", error.message))
     } else if error.code == "42501" {
         ExecError::Plan(format!("rls_violation:{}", error.message))
+    } else if error.code == "23502" {
+        ExecError::Plan(format!("not_null_violation:{}", error.message))
     } else {
         ExecError::Plan(error.message)
     }
@@ -18416,6 +18894,9 @@ fn exec_error(error: ExecError) -> DbError {
         }
         if let Some(detail) = message.strip_prefix("rls_violation:") {
             return DbError::new("42501", detail.to_owned());
+        }
+        if let Some(detail) = message.strip_prefix("not_null_violation:") {
+            return DbError::new("23502", detail.to_owned());
         }
     }
     DbError::new(error.sqlstate(), error.to_string())
@@ -19178,6 +19659,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::AlterSchema(_)
         | Statement::AlterSequence(_)
         | Statement::AlterType(_)
+        | Statement::AlterDomain(_)
         | Statement::AlterDatabase(_)
         | Statement::AlterRole(_)
         | Statement::AlterPolicy(_)
@@ -19446,6 +19928,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::AlterSchema(_) => "ALTER SCHEMA",
         Statement::AlterSequence(_) => "ALTER SEQUENCE",
         Statement::AlterType(_) => "ALTER TYPE",
+        Statement::AlterDomain(_) => "ALTER DOMAIN",
         Statement::AlterDatabase(_) => "ALTER DATABASE",
         Statement::AlterRole(_) => "ALTER ROLE",
         Statement::AlterPolicy(_) => "ALTER POLICY",
@@ -20927,6 +21410,7 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::AlterSchema(_)
         | Statement::AlterSequence(_)
         | Statement::AlterType(_)
+        | Statement::AlterDomain(_)
         | Statement::AlterDatabase(_)
         | Statement::AlterRole(_)
         | Statement::AlterPolicy(_)

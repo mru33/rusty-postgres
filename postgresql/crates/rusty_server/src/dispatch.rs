@@ -89,6 +89,7 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::Show(show) => execute_show(state, show),
         Statement::Set(set) => execute_set(state, set),
         Statement::AlterSystem(_) => Ok(QueryResult::command("ALTER SYSTEM")),
+        Statement::AlterDomain(_) => Ok(QueryResult::command("ALTER DOMAIN")),
         Statement::Transaction(transaction) => execute_transaction(state, transaction),
         Statement::Call(_) => Ok(QueryResult::command("CALL")),
         Statement::Empty(_) => Ok(QueryResult::command("")),
@@ -154,6 +155,7 @@ pub fn describe(
         Statement::Show(show) => Ok(Some(show_fields(state, show)?)),
         Statement::Set(_)
         | Statement::AlterSystem(_)
+        | Statement::AlterDomain(_)
         | Statement::Transaction(_)
         | Statement::Call(_)
         | Statement::Empty(_)
@@ -563,6 +565,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::Call(_) => "CALL",
         Statement::Set(_) => "SET",
         Statement::AlterSystem(_) => "ALTER SYSTEM",
+        Statement::AlterDomain(_) => "ALTER DOMAIN",
         Statement::Show(_) => "SHOW",
         Statement::Explain(_) => "EXPLAIN",
         Statement::Copy(_) => "COPY",

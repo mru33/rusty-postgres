@@ -198,6 +198,8 @@ pub enum Statement {
     CreateForeignTable(CreateForeignTableStmt),
     /// An `ALTER TYPE`.
     AlterType(AlterTypeStmt),
+    /// An `ALTER DOMAIN`.
+    AlterDomain(AlterDomainStmt),
     /// An `ALTER ROLE`.
     AlterRole(AlterRoleStmt),
     /// An `ALTER DATABASE`.
@@ -323,6 +325,7 @@ impl Statement {
             Self::ImportForeignSchema(stmt) => stmt.span,
             Self::CreateForeignTable(stmt) => stmt.span,
             Self::AlterType(stmt) => stmt.span,
+            Self::AlterDomain(stmt) => stmt.span,
             Self::AlterRole(stmt) => stmt.span,
             Self::AlterDatabase(stmt) => stmt.span,
             Self::AlterSchema(stmt) => stmt.span,
@@ -2616,6 +2619,61 @@ pub struct CreateForeignTableStmt {
     pub options: Vec<RawOption>,
     /// Source span.
     pub span: Span,
+}
+
+/// An `ALTER DOMAIN` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterDomainStmt {
+    /// Domain name.
+    pub name: ObjectName,
+    /// The requested change.
+    pub action: AlterDomainAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterDomainStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterDomainAction {
+    /// `SET DEFAULT expr`
+    SetDefault(Expr),
+    /// `DROP DEFAULT`
+    DropDefault,
+    /// `SET NOT NULL`
+    SetNotNull,
+    /// `DROP NOT NULL`
+    DropNotNull,
+    /// `ADD [CONSTRAINT name] CHECK (expr) [NOT VALID]`
+    AddConstraint {
+        /// Optional explicit constraint name.
+        name: Option<Ident>,
+        /// Check expression over `VALUE`.
+        expression: Expr,
+        /// Whether `NOT VALID` was written.
+        not_valid: bool,
+    },
+    /// `DROP CONSTRAINT [IF EXISTS] name [RESTRICT|CASCADE]`
+    DropConstraint {
+        /// Whether `IF EXISTS` was written.
+        if_exists: bool,
+        /// Constraint name.
+        name: Ident,
+        /// Whether `CASCADE` was written.
+        cascade: bool,
+    },
+    /// `RENAME CONSTRAINT old TO new`
+    RenameConstraint {
+        /// Old constraint name.
+        old: Ident,
+        /// New constraint name.
+        new: Ident,
+    },
+    /// `VALIDATE CONSTRAINT name`
+    ValidateConstraint(Ident),
+    /// `OWNER TO role`
+    OwnerTo(Ident),
+    /// `SET SCHEMA name`
+    SetSchema(Ident),
 }
 
 /// An `ALTER TYPE` statement.
