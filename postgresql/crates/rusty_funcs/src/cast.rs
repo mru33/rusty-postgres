@@ -5,6 +5,7 @@ use rusty_types::bitstring::BitString;
 use rusty_types::catalog::{PgLsn, Xid8};
 use rusty_types::datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
+use rusty_types::json::JsonValue;
 use rusty_types::money::Money;
 use rusty_types::network::{Cidr, Inet, MacAddr, MacAddr8};
 use rusty_types::numeric::Numeric;
@@ -339,10 +340,14 @@ fn parse_bool(text: &str) -> Option<bool> {
 
 /// Converts a value to one of the integer types, checking its range.
 fn to_integer(value: &Datum, target: u32, min: i128, max: i128) -> Result<Datum, FuncError> {
+    if let Datum::Bytea(bytes) = value {
+        return bytea_to_integer(bytes, target);
+    }
     let rounded = match value {
         Datum::Int2(value) => i128::from(*value),
         Datum::Int4(value) => i128::from(*value),
         Datum::Int8(value) => i128::from(*value),
+        Datum::Oid(value) => i128::from(*value),
         Datum::Float4(value) => round_float(f64::from(*value))?,
         Datum::Float8(value) => round_float(*value)?,
         Datum::Numeric(value) => round_numeric(value)?,
@@ -352,6 +357,14 @@ fn to_integer(value: &Datum, target: u32, min: i128, max: i128) -> Result<Datum,
             .to_i64()
             .map(i128::from)
             .ok_or_else(|| FuncError::InvalidArgument("bit string too long".into()))?,
+        Datum::Jsonb(text) => {
+            let Some(number) = jsonb_number(text, integer_type_name(target))? else {
+                return Ok(Datum::Null);
+            };
+            let numeric = Numeric::parse(&number)
+                .map_err(|_| FuncError::InvalidTextRepresentation(number.clone()))?;
+            round_numeric(&numeric)?
+        }
         Datum::Text(text) => parse_integer_text(text, target)?,
         other => return Err(undefined_cast(other, target)),
     };
@@ -362,6 +375,37 @@ fn to_integer(value: &Datum, target: u32, min: i128, max: i128) -> Result<Datum,
         OID_INT2 => Datum::Int2(rounded as i16),
         OID_INT4 => Datum::Int4(rounded as i32),
         _ => Datum::Int8(rounded as i64),
+    })
+}
+
+/// The SQL type name used in jsonb-to-integer error messages.
+const fn integer_type_name(target: u32) -> &'static str {
+    match target {
+        OID_INT2 => "smallint",
+        OID_INT4 => "integer",
+        _ => "bigint",
+    }
+}
+
+/// Converts a `bytea` value to an integer, reading big-endian unsigned bytes
+/// exactly like PostgreSQL's `bytea_int2`, `bytea_int4` and `bytea_int8`.
+fn bytea_to_integer(bytes: &[u8], target: u32) -> Result<Datum, FuncError> {
+    let width = match target {
+        OID_INT2 => 2,
+        OID_INT4 => 4,
+        _ => 8,
+    };
+    if bytes.len() > width {
+        return Err(FuncError::Overflow);
+    }
+    let mut result: u64 = 0;
+    for byte in bytes {
+        result = (result << 8) | u64::from(*byte);
+    }
+    Ok(match target {
+        OID_INT2 => Datum::Int2(result as u16 as i16),
+        OID_INT4 => Datum::Int4(result as u32 as i32),
+        _ => Datum::Int8(result as i64),
     })
 }
 
@@ -419,12 +463,37 @@ fn to_numeric(value: &Datum) -> Result<Datum, FuncError> {
         Datum::Float8(value) => float_to_numeric(*value, &value.to_string())?,
         Datum::Numeric(value) => value.clone(),
         Datum::Money(value) => value.to_numeric(),
+        Datum::Jsonb(text) => {
+            let Some(number) = jsonb_number(text, "numeric")? else {
+                return Ok(Datum::Null);
+            };
+            Numeric::parse(&number)
+                .map_err(|_| FuncError::InvalidTextRepresentation(number.clone()))?
+        }
         Datum::Text(text) => {
             Numeric::parse(text).map_err(|error| map_type_error(error, "numeric", text))?
         }
         other => return Err(undefined_cast(other, OID_NUMERIC)),
     };
     Ok(Datum::Numeric(numeric))
+}
+
+/// Extracts a JSON number from a `jsonb` scalar for a cast to `target`.
+///
+/// JSON `null` returns `Ok(None)`, matching PostgreSQL's casts to numeric
+/// types which produce SQL NULL. Other non-number JSON values raise an error
+/// with PostgreSQL's wording.
+fn jsonb_number(text: &str, target: &str) -> Result<Option<String>, FuncError> {
+    let value = JsonValue::parse(text)
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    match value {
+        JsonValue::Number(number) => Ok(Some(number)),
+        JsonValue::Null => Ok(None),
+        other => Err(FuncError::InvalidArgument(format!(
+            "cannot cast jsonb {} to type {target}",
+            other.type_name()
+        ))),
+    }
 }
 
 /// Converts a float to numeric, rejecting infinities and NaN.
@@ -451,6 +520,14 @@ fn to_float4(value: &Datum) -> Result<Datum, FuncError> {
         Datum::Float4(value) => f64::from(*value),
         Datum::Float8(value) => *value,
         Datum::Numeric(value) => numeric_to_float(value)?,
+        Datum::Jsonb(text) => {
+            let Some(number) = jsonb_number(text, "real")? else {
+                return Ok(Datum::Null);
+            };
+            let numeric = Numeric::parse(&number)
+                .map_err(|_| FuncError::InvalidTextRepresentation(number.clone()))?;
+            numeric_to_float(&numeric)?
+        }
         Datum::Text(text) => parse_float_text(text, "real")?,
         other => return Err(undefined_cast(other, OID_FLOAT4)),
     };
@@ -470,6 +547,14 @@ fn to_float8(value: &Datum) -> Result<Datum, FuncError> {
         Datum::Float4(value) => f64::from(*value),
         Datum::Float8(value) => *value,
         Datum::Numeric(value) => numeric_to_float(value)?,
+        Datum::Jsonb(text) => {
+            let Some(number) = jsonb_number(text, "double precision")? else {
+                return Ok(Datum::Null);
+            };
+            let numeric = Numeric::parse(&number)
+                .map_err(|_| FuncError::InvalidTextRepresentation(number.clone()))?;
+            numeric_to_float(&numeric)?
+        }
         Datum::Text(text) => parse_float_text(text, "double precision")?,
         other => return Err(undefined_cast(other, OID_FLOAT8)),
     };
@@ -522,8 +607,29 @@ fn to_time(value: &Datum) -> Result<Datum, FuncError> {
     let time = match value {
         Datum::Time(time) => *time,
         Datum::TimeTz(time) => time.time(),
-        Datum::Timestamp(timestamp) => timestamp.time(),
-        Datum::TimestampTz(timestamp) => timestamp.as_timestamp().time(),
+        Datum::Timestamp(timestamp) => {
+            if !timestamp.is_finite() {
+                return Ok(Datum::Null);
+            }
+            timestamp.time()
+        }
+        Datum::TimestampTz(timestamp) => {
+            if !timestamp.is_finite() {
+                return Ok(Datum::Null);
+            }
+            timestamp.as_timestamp().time()
+        }
+        Datum::Interval(interval) => {
+            if !interval.is_finite() {
+                return Err(FuncError::OutOfRange(
+                    "cannot convert infinite interval to time".into(),
+                ));
+            }
+            let micros = interval.micros.rem_euclid(MICROS_PER_DAY);
+            Time::from_micros(micros).map_err(|_| FuncError::OutOfRange(
+                "cannot convert interval to time".into(),
+            ))?
+        }
         Datum::Text(text) => text
             .parse::<Time>()
             .map_err(|error| map_type_error(error, "time", text))?,
@@ -603,6 +709,7 @@ fn to_timestamptz(value: &Datum) -> Result<Datum, FuncError> {
 fn to_interval(value: &Datum) -> Result<Datum, FuncError> {
     let interval = match value {
         Datum::Interval(interval) => *interval,
+        Datum::Time(time) => Interval::new(0, 0, time.micros()),
         Datum::Text(text) => {
             Interval::parse(text).map_err(|error| map_type_error(error, "interval", text))?
         }
