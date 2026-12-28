@@ -125,6 +125,7 @@ mod json_query;
 mod jsonb;
 mod jsonpath;
 mod keywords;
+mod large_object;
 mod math;
 mod misc;
 mod money;

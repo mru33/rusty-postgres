@@ -48,11 +48,11 @@ use crate::oid::{
     OID_TIME_ARRAY,
     OID_TIMESTAMP, OID_TIMESTAMP_ARRAY, OID_TIMESTAMPTZ, OID_TIMESTAMPTZ_ARRAY, OID_TIMETZ,
     OID_TIMETZ_ARRAY, OID_TSMULTIRANGE, OID_TSQUERY, OID_TSRANGE, OID_TSRANGE_ARRAY, OID_TSVECTOR,
-    OID_UUID, OID_UUID_ARRAY, OID_VARBIT, OID_VARCHAR, OID_XID, OID_XID8, OID_XML,
+    OID_TSTZRANGE, OID_UUID, OID_UUID_ARRAY, OID_VARBIT, OID_VARCHAR, OID_XID, OID_XID8, OID_XML,
 };
 use crate::range::{
     DateRange, Int4Range, Int8Range, Multirange, MultirangeDatum, NumericRange, Range, RangeDatum,
-    TimestampRange,
+    TimestampRange, TimestampTzRange,
 };
 use crate::tsquery::{TsQuery, TsQueryLexeme};
 use crate::tsvector::{TsVector, Weight};
@@ -348,6 +348,9 @@ impl TypeIo {
             OID_TSRANGE => TimestampRange::from_str(text)
                 .map(|value| Datum::Range(Box::new(RangeDatum::Timestamp(value))))
                 .map_err(|error| convert_text_error(oid, text, error)),
+            OID_TSTZRANGE => TimestampTzRange::from_str(text)
+                .map(|value| Datum::Range(Box::new(RangeDatum::TimestampTz(value))))
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_INT4MULTIRANGE => text
                 .parse::<crate::range::Int4Multirange>()
                 .map(|value| Datum::Multirange(Box::new(MultirangeDatum::Int4(value))))
@@ -520,6 +523,9 @@ impl TypeIo {
             OID_TSRANGE => Datum::Range(Box::new(RangeDatum::Timestamp(decode_timestamp_range(
                 &mut reader,
             )?))),
+            OID_TSTZRANGE => Datum::Range(Box::new(RangeDatum::TimestampTz(
+                decode_timestamp_tz_range(&mut reader)?,
+            ))),
             OID_TSVECTOR => Datum::TsVector(decode_tsvector(&mut reader)?),
             OID_TSQUERY => Datum::TsQuery(decode_tsquery(&mut reader)?),
             OID_MONEY => Datum::Money(Money::from_cents(reader.read_i64()?)),
@@ -675,6 +681,10 @@ impl TypeIo {
             },
             (OID_TSRANGE, Datum::Range(value)) => match value.as_ref() {
                 RangeDatum::Timestamp(range) => encode_timestamp_range(range),
+                _ => Err(datum_mismatch(oid, datum)),
+            },
+            (OID_TSTZRANGE, Datum::Range(value)) => match value.as_ref() {
+                RangeDatum::TimestampTz(range) => encode_timestamp_tz_range(range),
                 _ => Err(datum_mismatch(oid, datum)),
             },
             (OID_TSVECTOR, Datum::TsVector(value)) => encode_tsvector(value),
@@ -2775,6 +2785,18 @@ fn decode_timestamp_range(reader: &mut Reader<'_>) -> Result<TimestampRange, Typ
     })
 }
 
+/// Encodes a `tstzrange`.
+fn encode_timestamp_tz_range(range: &TimestampTzRange) -> Result<Vec<u8>, TypeIoError> {
+    encode_range(range, |value| Ok(value.micros().to_be_bytes().to_vec()))
+}
+
+/// Decodes a `tstzrange`.
+fn decode_timestamp_tz_range(reader: &mut Reader<'_>) -> Result<TimestampTzRange, TypeIoError> {
+    decode_range(reader, |reader| {
+        Ok(TimestampTz::from_micros(reader.read_i64()?))
+    })
+}
+
 /// Encodes a [`RangeDatum`].
 fn encode_range_datum(value: &RangeDatum) -> Result<Vec<u8>, TypeIoError> {
     match value {
@@ -2783,6 +2805,7 @@ fn encode_range_datum(value: &RangeDatum) -> Result<Vec<u8>, TypeIoError> {
         RangeDatum::Numeric(range) => encode_numeric_range(range),
         RangeDatum::Date(range) => encode_date_range(range),
         RangeDatum::Timestamp(range) => encode_timestamp_range(range),
+        RangeDatum::TimestampTz(range) => encode_timestamp_tz_range(range),
     }
 }
 

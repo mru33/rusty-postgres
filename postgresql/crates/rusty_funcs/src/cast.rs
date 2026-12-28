@@ -9,14 +9,15 @@ use rusty_types::money::Money;
 use rusty_types::network::{Cidr, Inet, MacAddr, MacAddr8};
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_BIT, OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_CHAR, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8,
-    OID_INET, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH,
-    OID_MACADDR, OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN,
-    OID_REGCLASS, OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY, OID_REGNAMESPACE,
-    OID_REGOPER, OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE,
-    OID_TEXT,
-    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID,
-    OID_VARBIT, OID_VARCHAR, OID_XID8, OID_XML,
+    OID_BIT, OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_CHAR, OID_CIDR, OID_DATE, OID_DATEMULTIRANGE,
+    OID_DATERANGE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT4MULTIRANGE,
+    OID_INT4RANGE, OID_INT8, OID_INT8MULTIRANGE, OID_INT8RANGE, OID_INTERVAL, OID_JSON,
+    OID_JSONB, OID_JSONPATH, OID_MACADDR, OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC,
+    OID_NUMMULTIRANGE, OID_NUMRANGE, OID_OID, OID_PG_LSN, OID_REGCLASS, OID_REGCOLLATION,
+    OID_REGCONFIG, OID_REGDICTIONARY, OID_REGNAMESPACE, OID_REGOPER, OID_REGOPERATOR,
+    OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSMULTIRANGE, OID_TSQUERY, OID_TSRANGE, OID_TSVECTOR,
+    OID_UUID, OID_VARBIT, OID_VARCHAR, OID_XID8, OID_XML,
 };
 use rusty_types::tsquery::TsQuery;
 use rusty_types::tsvector::TsVector;
@@ -60,8 +61,8 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
         OID_NAME => to_name(value),
         OID_BPCHAR | OID_VARCHAR => to_bpchar(value),
         OID_CHAR => to_char_value(value),
-        OID_OID
-        | OID_REGCLASS
+        OID_OID => to_oid(value),
+        OID_REGCLASS
         | OID_REGTYPE
         | OID_REGPROC
         | OID_REGPROCEDURE
@@ -71,7 +72,7 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
         | OID_REGDICTIONARY
         | OID_REGCOLLATION
         | OID_REGNAMESPACE
-        | OID_REGROLE => to_oid(value),
+        | OID_REGROLE => to_reg_oid(value, target_oid),
         OID_BOOL => to_bool(value),
         OID_INT2 => to_integer(value, OID_INT2, i128::from(i16::MIN), i128::from(i16::MAX)),
         OID_INT4 => to_integer(value, OID_INT4, i128::from(i32::MIN), i128::from(i32::MAX)),
@@ -101,6 +102,17 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
         OID_MACADDR8 => to_macaddr8(value),
         OID_BIT | OID_VARBIT => to_bit(value, target_oid),
         OID_MONEY => to_money(value),
+        OID_INT4RANGE
+        | OID_INT8RANGE
+        | OID_NUMRANGE
+        | OID_DATERANGE
+        | OID_TSRANGE
+        | rusty_types::oid::OID_TSTZRANGE => to_range(value, target_oid),
+        OID_INT4MULTIRANGE
+        | OID_INT8MULTIRANGE
+        | OID_NUMMULTIRANGE
+        | OID_DATEMULTIRANGE
+        | OID_TSMULTIRANGE => to_range(value, target_oid),
         OID_TSVECTOR => to_tsvector(value),
         OID_TSQUERY => to_tsquery(value),
         OID_XML => to_xml(value),
@@ -234,6 +246,44 @@ fn to_oid(value: &Datum) -> Result<Datum, FuncError> {
         return Err(FuncError::Overflow);
     }
     Ok(Datum::Oid(parsed as u32))
+}
+
+/// Converts a value to one of the `reg*` object-reference types.
+///
+/// Text is first matched against the registry's well-known catalog names (for
+/// example `pg_class` for `regclass` and `public` for `regnamespace`) and
+/// then parsed as an OID. Other values go through the `oid` conversion.
+fn to_reg_oid(value: &Datum, target: u32) -> Result<Datum, FuncError> {
+    if let Datum::Text(text) = value {
+        let trimmed = text.trim();
+        let resolved = match target {
+            OID_REGCLASS => crate::typeinfo::resolve_relation_name(trimmed),
+            OID_REGTYPE => crate::typeinfo::resolve_type_name(trimmed),
+            OID_REGNAMESPACE => crate::typeinfo::resolve_namespace_name(trimmed),
+            OID_REGROLE => crate::typeinfo::resolve_role_name(trimmed),
+            OID_REGCOLLATION => crate::typeinfo::resolve_collation_name(trimmed),
+            _ => None,
+        };
+        if let Some(oid) = resolved {
+            return Ok(Datum::Oid(oid));
+        }
+    }
+    to_oid(value)
+}
+
+/// Converts a text value to a range or multirange datum.
+fn to_range(value: &Datum, target: u32) -> Result<Datum, FuncError> {
+    match value {
+        Datum::Text(text) => {
+            rusty_types::typeio::TypeIo::from_text(target, text).map_err(|error| {
+                FuncError::Runtime {
+                    sqlstate: error.sqlstate(),
+                    message: error.message().to_owned(),
+                }
+            })
+        }
+        other => Err(undefined_cast(other, target)),
+    }
 }
 
 /// Parses PostgreSQL's boolean input syntax.

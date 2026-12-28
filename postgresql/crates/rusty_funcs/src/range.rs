@@ -1112,6 +1112,7 @@ macro_rules! range_compare {
             (RangeDatum::Numeric(a), RangeDatum::Numeric(b)) => a.$method(b),
             (RangeDatum::Date(a), RangeDatum::Date(b)) => a.$method(b),
             (RangeDatum::Timestamp(a), RangeDatum::Timestamp(b)) => a.$method(b),
+            (RangeDatum::TimestampTz(a), RangeDatum::TimestampTz(b)) => a.$method(b),
             (a, b) => return Err(range_mismatch(a, b)),
         }
     };
@@ -1266,6 +1267,7 @@ fn range_cmp_values(left: &RangeDatum, right: &RangeDatum) -> Result<Ordering, F
         (RangeDatum::Numeric(a), RangeDatum::Numeric(b)) => Ok(compare_ranges(a, b)),
         (RangeDatum::Date(a), RangeDatum::Date(b)) => Ok(compare_ranges(a, b)),
         (RangeDatum::Timestamp(a), RangeDatum::Timestamp(b)) => Ok(compare_ranges(a, b)),
+        (RangeDatum::TimestampTz(a), RangeDatum::TimestampTz(b)) => Ok(compare_ranges(a, b)),
         (a, b) => Err(range_mismatch(a, b)),
     }
 }
@@ -1351,6 +1353,7 @@ macro_rules! range_bool_fn {
                 (RangeDatum::Numeric(a), RangeDatum::Numeric(b)) => $function(a, b),
                 (RangeDatum::Date(a), RangeDatum::Date(b)) => $function(a, b),
                 (RangeDatum::Timestamp(a), RangeDatum::Timestamp(b)) => $function(a, b),
+                (RangeDatum::TimestampTz(a), RangeDatum::TimestampTz(b)) => $function(a, b),
                 (a, b) => return Err(range_mismatch(a, b)),
             };
             Ok(Datum::Bool(result))
@@ -1436,6 +1439,9 @@ macro_rules! range_set_apply {
             }
             (RangeDatum::Timestamp(a), RangeDatum::Timestamp(b)) => {
                 RangeDatum::Timestamp(range_set(a, b, $operation)?)
+            }
+            (RangeDatum::TimestampTz(a), RangeDatum::TimestampTz(b)) => {
+                RangeDatum::TimestampTz(range_set(a, b, $operation)?)
             }
             (a, b) => return Err(range_mismatch(a, b)),
         }
@@ -2027,6 +2033,9 @@ fn range_lower(args: &[Datum]) -> Result<Datum, FuncError> {
         RangeDatum::Timestamp(range) => {
             lower_endpoint(range).map_or(Datum::Null, |value| Datum::Timestamp(*value))
         }
+        RangeDatum::TimestampTz(range) => {
+            lower_endpoint(range).map_or(Datum::Null, |value| Datum::TimestampTz(*value))
+        }
     })
 }
 
@@ -2077,6 +2086,9 @@ fn range_upper(args: &[Datum]) -> Result<Datum, FuncError> {
         RangeDatum::Timestamp(range) => {
             upper_endpoint(range).map_or(Datum::Null, |value| Datum::Timestamp(*value))
         }
+        RangeDatum::TimestampTz(range) => {
+            upper_endpoint(range).map_or(Datum::Null, |value| Datum::TimestampTz(*value))
+        }
     })
 }
 
@@ -2089,6 +2101,7 @@ fn lower_inc(args: &[Datum]) -> Result<Datum, FuncError> {
             RangeDatum::Numeric(r) => lower_included(r),
             RangeDatum::Date(r) => lower_included(r),
             RangeDatum::Timestamp(r) => lower_included(r),
+            RangeDatum::TimestampTz(r) => lower_included(r),
         },
         Some(Datum::Multirange(range)) => match &**range {
             MultirangeDatum::Int4(r) => first_lower_included(r),
@@ -2121,6 +2134,7 @@ fn upper_inc(args: &[Datum]) -> Result<Datum, FuncError> {
             RangeDatum::Numeric(r) => upper_included(r),
             RangeDatum::Date(r) => upper_included(r),
             RangeDatum::Timestamp(r) => upper_included(r),
+            RangeDatum::TimestampTz(r) => upper_included(r),
         },
         Some(Datum::Multirange(range)) => match &**range {
             MultirangeDatum::Int4(r) => last_upper_included(r),
@@ -2153,6 +2167,7 @@ fn isempty(args: &[Datum]) -> Result<Datum, FuncError> {
             RangeDatum::Numeric(r) => r.is_empty(),
             RangeDatum::Date(r) => r.is_empty(),
             RangeDatum::Timestamp(r) => r.is_empty(),
+            RangeDatum::TimestampTz(r) => r.is_empty(),
         },
         Some(Datum::Multirange(range)) => match &**range {
             MultirangeDatum::Int4(r) => r.is_empty(),
@@ -2200,6 +2215,7 @@ fn lower_inf(args: &[Datum]) -> Result<Datum, FuncError> {
             RangeDatum::Numeric(r) => lower_unbounded(r),
             RangeDatum::Date(r) => lower_unbounded(r),
             RangeDatum::Timestamp(r) => lower_unbounded(r),
+            RangeDatum::TimestampTz(r) => lower_unbounded(r),
         },
         Some(Datum::Multirange(range)) => match &**range {
             MultirangeDatum::Int4(r) => first_lower_unbounded(r),
@@ -2221,6 +2237,7 @@ fn upper_inf(args: &[Datum]) -> Result<Datum, FuncError> {
             RangeDatum::Numeric(r) => upper_unbounded(r),
             RangeDatum::Date(r) => upper_unbounded(r),
             RangeDatum::Timestamp(r) => upper_unbounded(r),
+            RangeDatum::TimestampTz(r) => upper_unbounded(r),
         },
         Some(Datum::Multirange(range)) => match &**range {
             MultirangeDatum::Int4(r) => last_upper_unbounded(r),
@@ -2499,6 +2516,11 @@ pub(crate) fn extend_accumulator(
             }
             (RangeDatum::Timestamp(item), Some(RangeAccumulator::Timestamp(ranges))) => {
                 ranges.add(item.clone());
+            }
+            (RangeDatum::TimestampTz(_), _) => {
+                return Err(FuncError::InvalidArgument(
+                    "tstzrange is not supported by range_agg".into(),
+                ));
             }
             (RangeDatum::Int4(item), slot) => {
                 let mut ranges = Int4Multirange::new();

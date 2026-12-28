@@ -310,6 +310,9 @@ pub(crate) fn cast_cost(source: u32, target: u32) -> Option<i32> {
     }
     let cost = match (source, target) {
         (OID_INT2, OID_INT4) => 1,
+        (OID_INT2, OID_OID) => 1,
+        (OID_INT4, OID_OID) => 1,
+        (OID_INT8, OID_OID) => 2,
         (OID_INT2, OID_INT8) => 2,
         (OID_INT2, OID_NUMERIC) => 3,
         (OID_INT2, OID_FLOAT4) => 4,

@@ -35,9 +35,11 @@ use rusty_types::datum::Datum;
 use rusty_types::oid::{
     OID_BIT, OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2,
     OID_INT4, OID_INT8, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_JSONPATH, OID_MACADDR,
-    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_REGCLASS, OID_TEXT, OID_TIME,
-    OID_TIMESTAMP,
-    OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XML,
+    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN, OID_REGCLASS,
+    OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY, OID_REGNAMESPACE, OID_REGOPER,
+    OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TIME,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT,
+    OID_XML,
 };
 
 use crate::error::{PlannerError, SqlState};
@@ -4305,7 +4307,18 @@ fn resolve_type_name(type_name: &TypeName) -> Result<u32, PlannerError> {
         "interval" => Some(OID_INTERVAL),
         "bytea" => Some(OID_BYTEA),
         "oid" => Some(OID_OID),
+        "pg_lsn" => Some(OID_PG_LSN),
         "regclass" => Some(OID_REGCLASS),
+        "regtype" => Some(OID_REGTYPE),
+        "regproc" => Some(OID_REGPROC),
+        "regprocedure" => Some(OID_REGPROCEDURE),
+        "regoper" => Some(OID_REGOPER),
+        "regoperator" => Some(OID_REGOPERATOR),
+        "regconfig" => Some(OID_REGCONFIG),
+        "regdictionary" => Some(OID_REGDICTIONARY),
+        "regnamespace" => Some(OID_REGNAMESPACE),
+        "regrole" => Some(OID_REGROLE),
+        "regcollation" => Some(OID_REGCOLLATION),
         "inet" => Some(OID_INET),
         "cidr" => Some(OID_CIDR),
         "macaddr" => Some(OID_MACADDR),

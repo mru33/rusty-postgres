@@ -8,8 +8,10 @@
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_BOOL, OID_BYTEA, OID_CHAR, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
-    OID_INVALID, OID_NAME, OID_NUMERIC, OID_TEXT,
+    OID_BOOL, OID_BYTEA, OID_CHAR, OID_DATEMULTIRANGE, OID_DATERANGE, OID_FLOAT4, OID_FLOAT8,
+    OID_INT2, OID_INT4, OID_INT4MULTIRANGE, OID_INT4RANGE, OID_INT8, OID_INT8MULTIRANGE,
+    OID_INT8RANGE, OID_INVALID, OID_NAME, OID_NUMERIC, OID_NUMMULTIRANGE, OID_NUMRANGE,
+    OID_PG_LSN, OID_TEXT, OID_TSMULTIRANGE, OID_TSRANGE, OID_TSTZMULTIRANGE, OID_TSTZRANGE,
 };
 
 use crate::error::ExecError;
@@ -238,7 +240,9 @@ impl Vector {
     ///
     /// When `type_oid` is invalid or `unknown` the type is inferred from the
     /// first non-null datum. Types outside the vector model (`date`,
-    /// `timestamp`, `json`, ...) are carried as their PostgreSQL text output.
+    /// `timestamp`, `json`, ...) are carried as their PostgreSQL text output,
+    /// except for `pg_lsn` and range/multirange values, which are kept as
+    /// datums so function calls and comparisons retain their type.
     ///
     /// # Errors
     ///
@@ -311,6 +315,30 @@ impl Vector {
                 Datum::Bytea(bytes) => Some(bytes.clone()),
                 _ => None,
             })?)),
+            OID_PG_LSN
+            | OID_INT4RANGE
+            | OID_INT8RANGE
+            | OID_NUMRANGE
+            | OID_DATERANGE
+            | OID_TSRANGE
+            | OID_TSTZRANGE
+            | OID_INT4MULTIRANGE
+            | OID_INT8MULTIRANGE
+            | OID_NUMMULTIRANGE
+            | OID_DATEMULTIRANGE
+            | OID_TSMULTIRANGE
+            | OID_TSTZMULTIRANGE => Ok(Self::Datum(
+                values
+                    .iter()
+                    .map(|value| {
+                        if value.is_null() {
+                            None
+                        } else {
+                            Some(value.clone())
+                        }
+                    })
+                    .collect(),
+            )),
             _ => Ok(Self::Text(collect(values, |value| {
                 Some(datum_text(value))
             })?)),

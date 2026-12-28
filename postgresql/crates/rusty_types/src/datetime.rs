@@ -900,6 +900,12 @@ fn invalid_timestamp(input: &str) -> TypeError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimestampTz(i64);
 
+impl Default for TimestampTz {
+    fn default() -> Self {
+        Self::POSTGRES_EPOCH
+    }
+}
+
 impl TimestampTz {
     /// 2000-01-01 00:00:00+00, the PostgreSQL epoch.
     pub const POSTGRES_EPOCH: Self = Self(0);
