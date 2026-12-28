@@ -145,6 +145,12 @@ pub fn common_type(left: u32, right: u32) -> Option<u32> {
     if is_string(left) && is_string(right) {
         return Some(OID_TEXT);
     }
+    if right == OID_OID && is_integer(left) {
+        return Some(OID_OID);
+    }
+    if left == OID_OID && is_integer(right) {
+        return Some(OID_OID);
+    }
     match (left, right) {
         (OID_DATE, OID_TIMESTAMP) | (OID_TIMESTAMP, OID_DATE) => Some(OID_TIMESTAMP),
         (OID_DATE, OID_TIMESTAMPTZ) | (OID_TIMESTAMPTZ, OID_DATE) => Some(OID_TIMESTAMPTZ),
@@ -173,6 +179,9 @@ pub fn can_coerce_implicit(from: u32, to: u32) -> bool {
         return numeric_rank(from) <= numeric_rank(to);
     }
     if is_string(from) && is_string(to) {
+        return true;
+    }
+    if to == OID_OID && is_integer(from) {
         return true;
     }
     matches!(

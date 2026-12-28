@@ -380,11 +380,16 @@ fn is_generated_catalog_relation(oid: Oid) -> bool {
         || crate::engine::is_information_schema_relation(oid)
 }
 
+/// Returns the process-wide built-in function registry.
+fn builtin_registry() -> &'static rusty_funcs::Registry {
+    static BUILTINS: OnceLock<rusty_funcs::Registry> = OnceLock::new();
+    BUILTINS.get_or_init(rusty_funcs::Registry::bootstrap)
+}
+
 /// Builds the rows of `pg_proc`: every built-in function from the registry
 /// followed by every user-defined function in the catalog.
 fn pg_proc_rows(catalog: &Catalog) -> Vec<Vec<Datum>> {
-    static BUILTINS: OnceLock<rusty_funcs::Registry> = OnceLock::new();
-    let builtins = BUILTINS.get_or_init(rusty_funcs::Registry::bootstrap);
+    let builtins = builtin_registry();
     let mut rows = Vec::with_capacity(builtins.len() + catalog.functions().count());
 
     for def in builtins.iter() {
@@ -416,6 +421,13 @@ fn pg_proc_rows(catalog: &Catalog) -> Vec<Vec<Datum>> {
             Datum::Text(volatility.to_owned()),
             Datum::Bool(def.strict),
             Datum::Null,
+            Datum::Bool(false),
+            Datum::Bool(false),
+            Datum::Bool(false),
+            Datum::Float4(100.0),
+            Datum::Float4(0.0),
+            Datum::Null,
+            Datum::Text("u".to_owned()),
         ]);
     }
 
@@ -445,6 +457,13 @@ fn pg_proc_rows(catalog: &Catalog) -> Vec<Vec<Datum>> {
             Datum::Text(entry.volatility.code().to_string()),
             Datum::Bool(entry.strict),
             acl,
+            Datum::Bool(false),
+            Datum::Bool(false),
+            Datum::Bool(false),
+            Datum::Float4(100.0),
+            Datum::Float4(0.0),
+            Datum::Null,
+            Datum::Text("u".to_owned()),
         ]);
     }
 
@@ -453,8 +472,7 @@ fn pg_proc_rows(catalog: &Catalog) -> Vec<Vec<Datum>> {
 
 /// Builds the rows of `pg_operator` from the built-in function registry.
 fn pg_operator_rows() -> Vec<Vec<Datum>> {
-    static BUILTINS: OnceLock<rusty_funcs::Registry> = OnceLock::new();
-    let builtins = BUILTINS.get_or_init(rusty_funcs::Registry::bootstrap);
+    let builtins = builtin_registry();
     let mut seen = BTreeSet::new();
     let mut entries: Vec<(String, u32, u32, u32, Vec<Datum>)> = Vec::new();
 
@@ -491,6 +509,108 @@ fn pg_operator_rows() -> Vec<Vec<Datum>> {
         (&left.0, left.1, left.2, left.3).cmp(&(&right.0, right.1, right.2, right.3))
     });
     entries.into_iter().map(|entry| entry.4).collect()
+}
+
+/// Core types that have standard `btree` and `hash` operator classes.
+const OPCLASS_TYPES: &[(&str, u32)] = &[
+    ("bool", oid::OID_BOOL),
+    ("int2", oid::OID_INT2),
+    ("int4", oid::OID_INT4),
+    ("int8", oid::OID_INT8),
+    ("float4", oid::OID_FLOAT4),
+    ("float8", oid::OID_FLOAT8),
+    ("numeric", oid::OID_NUMERIC),
+    ("text", oid::OID_TEXT),
+    ("date", oid::OID_DATE),
+    ("timestamp", oid::OID_TIMESTAMP),
+    ("timestamptz", oid::OID_TIMESTAMPTZ),
+];
+
+/// Builds the rows of `pg_opclass` for the built-in `btree` and `hash`
+/// access methods.
+fn pg_opclass_rows() -> Vec<Vec<Datum>> {
+    const FAMILY_OID_BASE: u32 = 9_200;
+    const OPCLASS_OID_BASE: u32 = 9_300;
+    let methods = [
+        rusty_catalog::access_method_oid("btree"),
+        rusty_catalog::access_method_oid("hash"),
+    ];
+    let mut rows = Vec::with_capacity(OPCLASS_TYPES.len() * methods.len());
+    for (method_index, method) in methods.iter().enumerate() {
+        let Some(method) = method else {
+            continue;
+        };
+        for (type_index, (type_name, type_oid)) in OPCLASS_TYPES.iter().enumerate() {
+            let index = method_index * OPCLASS_TYPES.len() + type_index;
+            rows.push(vec![
+                Datum::Oid(OPCLASS_OID_BASE + index as u32),
+                Datum::Oid(method.value()),
+                Datum::Text(format!("{type_name}_ops")),
+                Datum::Oid(PG_CATALOG_NAMESPACE.value()),
+                Datum::Oid(BOOTSTRAP_SUPERUSER.value()),
+                Datum::Oid(FAMILY_OID_BASE + index as u32),
+                Datum::Oid(*type_oid),
+                Datum::Bool(true),
+                Datum::Oid(0),
+            ]);
+        }
+    }
+    rows
+}
+
+/// Returns the OID of an exact one-argument cast function, or zero when the
+/// registry has no such function.
+fn cast_function_oid(target_name: &str, source_oid: u32) -> u32 {
+    builtin_registry()
+        .lookup(target_name, &[source_oid])
+        .ok()
+        .filter(|def| {
+            def.name == target_name && def.args.len() == 1 && def.args[0] == source_oid
+        })
+        .map_or(0, |def| def.oid)
+}
+
+/// Builds the rows of `pg_cast` for the common core-type conversions.
+fn pg_cast_rows() -> Vec<Vec<Datum>> {
+    const CAST_OID_BASE: u32 = 9_400;
+    // (source type OID, target type name, target type OID, cast context)
+    let casts: [(u32, &str, u32, char); 15] = [
+        (oid::OID_INT2, "int4", oid::OID_INT4, 'i'),
+        (oid::OID_INT4, "int8", oid::OID_INT8, 'i'),
+        (oid::OID_INT2, "int8", oid::OID_INT8, 'i'),
+        (oid::OID_INT4, "numeric", oid::OID_NUMERIC, 'i'),
+        (oid::OID_INT8, "numeric", oid::OID_NUMERIC, 'i'),
+        (oid::OID_INT4, "float4", oid::OID_FLOAT4, 'i'),
+        (oid::OID_INT4, "float8", oid::OID_FLOAT8, 'i'),
+        (oid::OID_NUMERIC, "float8", oid::OID_FLOAT8, 'i'),
+        (oid::OID_FLOAT4, "float8", oid::OID_FLOAT8, 'i'),
+        (oid::OID_DATE, "timestamp", oid::OID_TIMESTAMP, 'i'),
+        (oid::OID_TIMESTAMP, "timestamptz", oid::OID_TIMESTAMPTZ, 'i'),
+        (oid::OID_TIMESTAMPTZ, "timestamp", oid::OID_TIMESTAMP, 'a'),
+        (oid::OID_TIMESTAMP, "date", oid::OID_DATE, 'a'),
+        (oid::OID_REGCLASS, "oid", oid::OID_OID, 'i'),
+        (oid::OID_TEXT, "varchar", oid::OID_VARCHAR, 'a'),
+    ];
+    casts
+        .iter()
+        .enumerate()
+        .map(|(index, (source_oid, target_name, target_oid, context))| {
+            let castfunc = cast_function_oid(target_name, *source_oid);
+            let method = if castfunc == 0 {
+                "i"
+            } else {
+                "f"
+            };
+            vec![
+                Datum::Oid(CAST_OID_BASE + index as u32),
+                Datum::Oid(*source_oid),
+                Datum::Oid(*target_oid),
+                Datum::Oid(castfunc),
+                Datum::Text(context.to_string()),
+                Datum::Text(method.to_owned()),
+            ]
+        })
+        .collect()
 }
 
 /// Builds the rows of `pg_policies` from the catalog's row-level security
@@ -983,8 +1103,8 @@ pub(crate) fn rows(
     );
 
     out.insert(PG_OPERATOR_OID, pg_operator_rows());
-    out.insert(PG_OPCLASS_OID, Vec::new());
-    out.insert(PG_CAST_OID, Vec::new());
+    out.insert(PG_OPCLASS_OID, pg_opclass_rows());
+    out.insert(PG_CAST_OID, pg_cast_rows());
     out.insert(PG_POLICIES_OID, pg_policies_rows(catalog, ddl));
     out.insert(PG_STATISTIC_RELATION.value(), pg_statistic_rows(ddl));
     out.insert(PG_STATS_OID, pg_stats_rows(catalog, ddl));

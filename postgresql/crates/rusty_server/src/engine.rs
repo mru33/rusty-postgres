@@ -9490,6 +9490,12 @@ impl EngineInner {
                     ("attnotnull", Datum::Bool(false)),
                     ("attisdropped", Datum::Bool(false)),
                     ("atthasdef", Datum::Bool(false)),
+                    (
+                        "attlen",
+                        Datum::Int2(rusty_catalog::type_length(Oid::new(type_oid))),
+                    ),
+                    ("attidentity", Datum::Text(String::new())),
+                    ("attgenerated", Datum::Text(String::new())),
                 ],
                 xid,
                 command_id,
@@ -11614,6 +11620,19 @@ impl EngineInner {
             .get(&(relation_oid.value(), attribute.attnum))
             .copied()
             .unwrap_or(attribute.type_oid.value());
+        let key = (relation_oid.value(), attribute.attnum);
+        let attidentity = match self.ddl.identity_columns.get(&key) {
+            Some(true) => "a",
+            Some(false) => "d",
+            None => "",
+        };
+        let attgenerated = if self.ddl.generated_columns.contains_key(&key) {
+            "s"
+        } else if self.ddl.virtual_generated_columns.contains_key(&key) {
+            "v"
+        } else {
+            ""
+        };
         self.insert_system_row(
             PG_ATTRIBUTE_RELATION,
             &[
@@ -11624,8 +11643,14 @@ impl EngineInner {
                 ("atttypmod", Datum::Int4(attribute.typmod)),
                 ("attnotnull", Datum::Bool(attribute.not_null)),
                 ("attisdropped", Datum::Bool(attribute.dropped)),
-                ("atthasdef", Datum::Bool(attribute.default_expr.is_some())),
                 ("attacl", acl_datum(&attribute.acl)),
+                (
+                    "attlen",
+                    Datum::Int2(rusty_catalog::type_length(Oid::new(type_oid))),
+                ),
+                ("atthasdef", Datum::Bool(attribute.default_expr.is_some())),
+                ("attidentity", Datum::Text(attidentity.to_owned())),
+                ("attgenerated", Datum::Text(attgenerated.to_owned())),
             ],
             xid,
             command_id,
@@ -13540,6 +13565,18 @@ impl EngineInner {
                         ));
                     }
                     self.ddl.identity_columns.insert(key, *always);
+                    let updated_attribute = self
+                        .catalog
+                        .attribute_by_number(oid, attribute.attnum)
+                        .map_err(catalog_error)?
+                        .clone();
+                    self.update_attribute_row(
+                        oid,
+                        &updated_attribute,
+                        snapshot,
+                        xid,
+                        command_id,
+                    )?;
                 }
                 AlterTableAction::SetExpression { column, expr } => {
                     if expected.is_some() {
@@ -13625,6 +13662,18 @@ impl EngineInner {
                     }
                     self.ddl.generated_columns.remove(&key);
                     self.ddl.virtual_generated_columns.remove(&key);
+                    let updated_attribute = self
+                        .catalog
+                        .attribute_by_number(oid, attribute.attnum)
+                        .map_err(catalog_error)?
+                        .clone();
+                    self.update_attribute_row(
+                        oid,
+                        &updated_attribute,
+                        snapshot,
+                        xid,
+                        command_id,
+                    )?;
                 }
                 AlterTableAction::AlterConstraint {
                     name,
@@ -17883,10 +17932,17 @@ impl EngineInner {
                     Datum::Text(meta.entry.volatility.code().to_string()),
                 ),
                 ("proisstrict", Datum::Bool(meta.entry.strict)),
+                ("proacl", acl_datum(&meta.entry.acl)),
+                ("prosecdef", Datum::Bool(false)),
+                ("proleakproof", Datum::Bool(false)),
+                ("proretset", Datum::Bool(false)),
+                ("procost", Datum::Float4(100.0)),
+                ("prorows", Datum::Float4(0.0)),
+                ("proconfig", Datum::Null),
+                ("proparallel", Datum::Text("u".to_owned())),
                 ("prolang", Datum::Oid(language_oid)),
                 ("proargnames", arg_names),
                 ("proargmodes", arg_modes),
-                ("proacl", acl_datum(&meta.entry.acl)),
             ],
             xid,
             command_id,
