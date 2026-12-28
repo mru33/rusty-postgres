@@ -88,9 +88,13 @@ with signals). The roadmap and open work live in `tmp/TODO.md`; architecture dec
 
 Current measured result (2026-12-28):
 
+**In plain terms:** rusty-postgres has **657 of 2782** PostgreSQL 18 built-in function/operator names (**23.6%**), and handles **89 of 90** SQL statement types modeled by its parser (**98.9%**).
+
 | Area | rusty-postgres | PostgreSQL 18 reference | Parity |
 | --- | ---: | ---: | ---: |
 | Built-in functions/operators (distinct names) | 657 | 2782 distinct names (PG18 `pg_proc`: 3397 entries including overloads) | 23.6% |
+| — named functions | 600 | included in the 2782 | n/a |
+| — operators | 57 | included in the 2782 | n/a |
 | SQL statement types handled by server | 89 / 90 | 90 statement types currently modeled in our AST | 98.9% |
 | Server end-to-end tests (`#[test]`) | 154 | PostgreSQL-shaped behavior checks (command tags, SQLSTATEs, results) where covered | n/a |
 | Utility/DDL command e2e tests | 72 | Command-surface smoke/behavior checks | n/a |

@@ -15,12 +15,15 @@ if [ -z "${CARGO_TARGET_DIR:-}" ] && [ -d "$HOME/rusty_postgres/verify-target" ]
 fi
 export CARGO_INCREMENTAL=0
 
-fn_rust=$(cargo run -q -p rusty_funcs --example list_functions 2>/dev/null | sort -u | wc -l | tr -d ' ')
+cargo run -q -p rusty_funcs --example list_functions 2>/dev/null | sort -u > "$root/tmp/parity_fn_names.txt" || true
 
-python3 - "$fn_rust" <<'PY'
+python3 - "$root/tmp/parity_fn_names.txt" <<'PY'
 import re, glob, sys
 
-our_fn = int(sys.argv[1])
+names = [line.strip() for line in open(sys.argv[1]) if line.strip()]
+our_fn = len(names)
+our_named = sum(1 for n in names if re.match(r'^[a-z_][a-z0-9_]*$', n))
+our_ops = our_fn - our_named
 
 ast=open('postgresql/crates/rusty_sql/src/ast.rs').read()
 m=re.search(r'pub enum Statement \{(.*?)\n\}', ast, re.S)
@@ -46,6 +49,8 @@ def pct(matched, total):
 
 rows = [
     ("Built-in functions/operators (distinct names)", str(our_fn), f"{pg18_distinct} distinct ({pg18_proc_entries} pg_proc entries)", pct(our_fn, pg18_distinct)),
+    ("  - named functions", str(our_named), "included in the total above", "n/a"),
+    ("  - operators", str(our_ops), "included in the total above", "n/a"),
     ("SQL statement types handled by server", f"{len(wired)} / {len(variants)}", f"{len(variants)} modeled in our AST", pct(len(wired), len(variants))),
     ("Server end-to-end tests (#[test])", str(server_tests), "behavior checks (no PG test count)", "n/a"),
     ("Utility/DDL command e2e tests", str(utility_tests), "command-surface checks (no PG test count)", "n/a"),
@@ -55,6 +60,7 @@ print("rusty-postgres vs PostgreSQL 18 (functional parity snapshot)")
 print("=" * 64)
 print()
 print("Percent = rusty-postgres surface / PostgreSQL 18 reference surface.")
+print(f"In plain terms: {our_fn} of {pg18_distinct} PostgreSQL 18 function/operator names exist ({pct(our_fn, pg18_distinct)}), and {len(wired)} of {len(variants)} SQL statement types are handled ({pct(len(wired), len(variants))}).")
 print()
 headers = ("Area", "rusty-postgres", "PostgreSQL 18", "Parity")
 widths = [max(len(h), max(len(r[i]) for r in rows)) for i,h in enumerate(headers)]
