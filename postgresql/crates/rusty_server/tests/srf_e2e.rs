@@ -380,17 +380,24 @@ fn rows_from_combines_multiple_functions() {
 }
 
 #[test]
-fn lateral_function_remains_unsupported_and_connection_recovers() {
+fn lateral_function_expands_per_outer_row() {
     let cluster = Cluster::new();
     let handle = start_server(&cluster);
     let mut client = connect(&handle);
 
     run(&mut client, "CREATE TABLE t (id int)");
     run(&mut client, "INSERT INTO t VALUES (2)");
-    let error = client
-        .simple_query("SELECT * FROM t, LATERAL generate_series(1, t.id)")
-        .expect_err("lateral set-returning function is unsupported");
-    assert_eq!(error.sqlstate(), Some("0A000"));
+    let results = run(
+        &mut client,
+        "SELECT * FROM t, LATERAL generate_series(1, t.id)",
+    );
+    assert_eq!(
+        rows(&results[0]),
+        vec![
+            vec![Some("2"), Some("1")],
+            vec![Some("2"), Some("2")],
+        ]
+    );
 
     let results = run(&mut client, "SELECT * FROM generate_series(1, 2)");
     assert_eq!(

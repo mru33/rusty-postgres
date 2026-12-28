@@ -341,6 +341,7 @@ fn base_rte(
         columns,
         subquery: None,
         cte: None,
+        function: None,
     })
 }
 
@@ -424,6 +425,7 @@ fn expand_inheritance(
         columns,
         subquery: Some(Box::new(query)),
         cte: None,
+        function: None,
     })
 }
 
@@ -448,6 +450,7 @@ fn empty_relation_rte(
         columns: parent_rte_columns(&target_list),
         subquery: Some(Box::new(empty_query(relation))),
         cte: None,
+        function: None,
     })
 }
 
@@ -751,7 +754,10 @@ fn references_only(expr: &Expr, index: usize) -> bool {
 
 fn contains_subquery(expr: &Expr) -> bool {
     match expr {
-        Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery { .. } => true,
+        Expr::ScalarSubquery(_)
+        | Expr::ArraySubquery(_)
+        | Expr::Exists(_)
+        | Expr::InSubquery { .. } => true,
         Expr::AnyAllSubquery { .. } => true,
         Expr::Op { left, right, .. } => contains_subquery(left) || contains_subquery(right),
         Expr::Unary { expr, .. }
@@ -1349,6 +1355,7 @@ fn analyze_from_relation(
                             recursive: cte.recursive,
                             self_reference: cte.seed_only,
                         }),
+                        function: None,
                     };
                     if let Some(alias) = alias {
                         apply_alias(&mut rte, alias)?;
@@ -1423,6 +1430,7 @@ fn analyze_from_relation(
                 columns,
                 subquery: Some(Box::new(subquery)),
                 cte: None,
+                function: None,
             };
             apply_alias(&mut rte, alias)?;
             sync_subquery_column_names(&mut rte);
@@ -1498,6 +1506,18 @@ fn analyze_from_relation(
     }
 }
 
+/// One analyzed set-returning function call in a `FROM` clause.
+struct AnalyzedFromFunction {
+    /// The function's basename, used as the default column and relation name.
+    name: String,
+    /// The analyzed argument expressions.
+    args: Vec<Expr>,
+    /// Declared result type OID.
+    result_type: u32,
+    /// The constant value, when every argument is constant.
+    constant: Option<Datum>,
+}
+
 /// One evaluated set-returning function call in a `FROM` clause.
 struct FromFunctionResult {
     /// The function's basename, used as the default column and relation name.
@@ -1509,107 +1529,212 @@ struct FromFunctionResult {
 }
 
 /// Analyzes a `FROM` item consisting of one or more set-returning function
-/// calls, evaluating constant calls at planning time and expanding their
-/// array results into a `VALUES`-backed subquery.
+/// calls.
+///
+/// Constant calls are evaluated at planning time and expanded into a
+/// `VALUES`-backed subquery. Calls that reference earlier `FROM` items become
+/// a [`crate::query::FromFunction`] entry resolved to a runtime function scan
+/// that is re-executed for every outer row.
 ///
 /// # Errors
 ///
-/// Returns [`PlannerError::Unsupported`] for `LATERAL` calls and for calls
-/// whose arguments are not constant expressions, and any analysis or function
-/// error for the calls themselves.
+/// Returns [`PlannerError::Unsupported`] for non-call expressions in `FROM`,
+/// and any analysis or function error for the calls themselves.
 #[allow(clippy::too_many_arguments)]
 fn analyze_from_functions(
     catalog: &Catalog,
     functions: &[sql::Expr],
     with_ordinality: bool,
-    lateral: bool,
+    _lateral: bool,
     alias: &Option<Alias>,
     rtable: &mut Vec<RangeTblEntry>,
     outer: &[&[RangeTblEntry]],
     span: Span,
 ) -> Result<JoinTree, PlannerError> {
-    if lateral || functions.is_empty() {
+    if functions.is_empty() {
         return Err(PlannerError::Unsupported {
             feature: "set-returning functions in FROM".to_owned(),
             position: position(span),
         });
     }
-    let mut evaluated = Vec::with_capacity(functions.len());
-    for function in functions {
-        evaluated.push(evaluate_from_function_call(catalog, function, outer)?);
+    let mut analyzed_functions = Vec::with_capacity(functions.len());
+    {
+        let mut levels: Vec<&[RangeTblEntry]> = Vec::with_capacity(outer.len() + 1);
+        levels.push(rtable);
+        levels.extend_from_slice(outer);
+        for expression in functions {
+            let ExprKind::Function(call) = &expression.kind else {
+                return Err(PlannerError::Unsupported {
+                    feature: "set-returning functions in FROM".to_owned(),
+                    position: position(expression.span),
+                });
+            };
+            let expected_name = function_basename(&call.name);
+            let ctx = Ctx::new(catalog, &[], &levels);
+            let analyzed = analyze_expr(expression, &ctx, false)?;
+            let Expr::Func {
+                name,
+                args,
+                result_type,
+            } = &analyzed
+            else {
+                return Err(PlannerError::Unsupported {
+                    feature: "set-returning functions in FROM".to_owned(),
+                    position: position(expression.span),
+                });
+            };
+            analyzed_functions.push(AnalyzedFromFunction {
+                name: if name.is_empty() {
+                    expected_name
+                } else {
+                    name.clone()
+                },
+                args: args.clone(),
+                result_type: *result_type,
+                constant: eval_constant_expression(&analyzed)?,
+            });
+        }
     }
-    let mut columns: Vec<(String, u32)> = evaluated
+    if analyzed_functions.iter().all(|function| function.constant.is_some()) {
+        let evaluated: Vec<FromFunctionResult> = analyzed_functions
+            .iter()
+            .map(|function| {
+                let datum = function.constant.clone().unwrap_or(Datum::Null);
+                let type_oid =
+                    infer_from_function_type(&datum, function.result_type, &function.args);
+                let values = match datum {
+                    Datum::Array(items) => items,
+                    Datum::Null => Vec::new(),
+                    other => vec![other],
+                };
+                FromFunctionResult {
+                    name: function.name.clone(),
+                    type_oid,
+                    values,
+                }
+            })
+            .collect();
+        let mut columns: Vec<(String, u32)> = evaluated
+            .iter()
+            .map(|function| (function.name.clone(), function.type_oid))
+            .collect();
+        if with_ordinality {
+            columns.push(("ordinality".to_owned(), OID_INT8));
+        }
+        let row_count = evaluated
+            .iter()
+            .map(|function| function.values.len())
+            .max()
+            .unwrap_or(0);
+        let mut rows = Vec::with_capacity(row_count);
+        for row_index in 0..row_count {
+            let mut row = Vec::with_capacity(columns.len());
+            for function in &evaluated {
+                row.push(
+                    function
+                        .values
+                        .get(row_index)
+                        .cloned()
+                        .unwrap_or(Datum::Null),
+                );
+            }
+            if with_ordinality {
+                row.push(Datum::Int8(i64::try_from(row_index + 1).unwrap_or(i64::MAX)));
+            }
+            rows.push(row);
+        }
+        let target_list: Vec<TargetEntry> = columns
+            .iter()
+            .enumerate()
+            .map(|(offset, (name, type_oid))| TargetEntry {
+                resno: offset + 1,
+                name: name.clone(),
+                expr: Expr::Var(Var {
+                    varno: 1,
+                    varattno: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+                    relation: String::new(),
+                    name: name.clone(),
+                    var_type: *type_oid,
+                    varlevelsup: 0,
+                }),
+            })
+            .collect();
+        let mut value_rows = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut constants = Vec::with_capacity(row.len());
+            for (value, (_, type_oid)) in row.iter().zip(&columns) {
+                constants.push(datum_to_const_expr(value, *type_oid)?);
+            }
+            value_rows.push(constants);
+        }
+        let subquery = SelectQuery {
+            rtable: Vec::new(),
+            jointree: JoinTree::Empty,
+            target_list,
+            where_clause: None,
+            group_by: Vec::new(),
+            grouping_sets: Vec::new(),
+            having: None,
+            sort_clause: Vec::new(),
+            limit: None,
+            offset: None,
+            distinct: false,
+            distinct_on: Vec::new(),
+            set_op: None,
+            values: Some(value_rows),
+            ctes: Vec::new(),
+        };
+        let default_alias = if evaluated.len() == 1 {
+            evaluated[0].name.clone()
+        } else {
+            "rows".to_owned()
+        };
+        let index = rtable.len() + 1;
+        let resolved_columns: Vec<ResolvedColumn> = columns
+            .iter()
+            .enumerate()
+            .map(|(offset, (name, type_oid))| ResolvedColumn {
+                name: name.clone(),
+                attnum: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+                type_oid: *type_oid,
+                not_null: false,
+                hidden_from_star: false,
+            })
+            .collect();
+        let mut rte = RangeTblEntry {
+            rte_index: index,
+            alias: default_alias.clone(),
+            relation_name: default_alias,
+            namespace_name: String::new(),
+            relation_oid: rusty_catalog::Oid::INVALID,
+            relkind: RelKind::Table,
+            columns: resolved_columns,
+            subquery: Some(Box::new(subquery)),
+            cte: None,
+            function: None,
+        };
+        if let Some(alias) = alias {
+            apply_alias(&mut rte, alias)?;
+        }
+        sync_subquery_column_names(&mut rte);
+        push_rte(rtable, rte, position(span))?;
+        return Ok(JoinTree::RangeTblRef(index));
+    }
+
+    let mut columns: Vec<(String, u32)> = analyzed_functions
         .iter()
-        .map(|function| (function.name.clone(), function.type_oid))
+        .map(|function| {
+            (
+                function.name.clone(),
+                infer_from_function_type(&Datum::Null, function.result_type, &function.args),
+            )
+        })
         .collect();
     if with_ordinality {
         columns.push(("ordinality".to_owned(), OID_INT8));
     }
-    let row_count = evaluated
-        .iter()
-        .map(|function| function.values.len())
-        .max()
-        .unwrap_or(0);
-    let mut rows = Vec::with_capacity(row_count);
-    for row_index in 0..row_count {
-        let mut row = Vec::with_capacity(columns.len());
-        for function in &evaluated {
-            row.push(
-                function
-                    .values
-                    .get(row_index)
-                    .cloned()
-                    .unwrap_or(Datum::Null),
-            );
-        }
-        if with_ordinality {
-            row.push(Datum::Int8(i64::try_from(row_index + 1).unwrap_or(i64::MAX)));
-        }
-        rows.push(row);
-    }
-    let target_list: Vec<TargetEntry> = columns
-        .iter()
-        .enumerate()
-        .map(|(offset, (name, type_oid))| TargetEntry {
-            resno: offset + 1,
-            name: name.clone(),
-            expr: Expr::Var(Var {
-                varno: 1,
-                varattno: i16::try_from(offset + 1).unwrap_or(i16::MAX),
-                relation: String::new(),
-                name: name.clone(),
-                var_type: *type_oid,
-                varlevelsup: 0,
-            }),
-        })
-        .collect();
-    let mut value_rows = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let mut constants = Vec::with_capacity(row.len());
-        for (value, (_, type_oid)) in row.iter().zip(&columns) {
-            constants.push(datum_to_const_expr(value, *type_oid)?);
-        }
-        value_rows.push(constants);
-    }
-    let subquery = SelectQuery {
-        rtable: Vec::new(),
-        jointree: JoinTree::Empty,
-        target_list,
-        where_clause: None,
-        group_by: Vec::new(),
-        grouping_sets: Vec::new(),
-        having: None,
-        sort_clause: Vec::new(),
-        limit: None,
-        offset: None,
-        distinct: false,
-        distinct_on: Vec::new(),
-        set_op: None,
-        values: Some(value_rows),
-        ctes: Vec::new(),
-    };
-    let default_alias = if evaluated.len() == 1 {
-        evaluated[0].name.clone()
+    let default_alias = if analyzed_functions.len() == 1 {
+        analyzed_functions[0].name.clone()
     } else {
         "rows".to_owned()
     };
@@ -1633,59 +1758,24 @@ fn analyze_from_functions(
         relation_oid: rusty_catalog::Oid::INVALID,
         relkind: RelKind::Table,
         columns: resolved_columns,
-        subquery: Some(Box::new(subquery)),
+        subquery: None,
         cte: None,
+        function: Some(crate::query::FromFunction {
+            functions: analyzed_functions
+                .iter()
+                .map(|function| crate::query::FromFunctionCall {
+                    name: function.name.clone(),
+                    args: function.args.clone(),
+                })
+                .collect(),
+            with_ordinality,
+        }),
     };
     if let Some(alias) = alias {
         apply_alias(&mut rte, alias)?;
     }
-    sync_subquery_column_names(&mut rte);
     push_rte(rtable, rte, position(span))?;
     Ok(JoinTree::RangeTblRef(index))
-}
-
-/// Evaluates one set-returning function call for `FROM` at planning time.
-fn evaluate_from_function_call(
-    catalog: &Catalog,
-    expression: &SqlExpr,
-    outer: &[&[RangeTblEntry]],
-) -> Result<FromFunctionResult, PlannerError> {
-    let unsupported = || PlannerError::Unsupported {
-        feature: "set-returning functions in FROM".to_owned(),
-        position: position(expression.span),
-    };
-    let ExprKind::Function(call) = &expression.kind else {
-        return Err(unsupported());
-    };
-    let expected_name = function_basename(&call.name);
-    let ctx = Ctx::new(catalog, &[], outer);
-    let analyzed = analyze_expr(expression, &ctx, false)?;
-    let Expr::Func {
-        name,
-        args,
-        result_type,
-    } = &analyzed
-    else {
-        return Err(unsupported());
-    };
-    let Some(datum) = eval_constant_expression(&analyzed)? else {
-        return Err(unsupported());
-    };
-    let type_oid = infer_from_function_type(&datum, *result_type, args);
-    let values = match datum {
-        Datum::Array(items) => items,
-        Datum::Null => Vec::new(),
-        other => vec![other],
-    };
-    Ok(FromFunctionResult {
-        name: if name.is_empty() {
-            expected_name
-        } else {
-            name.clone()
-        },
-        type_oid,
-        values,
-    })
 }
 
 /// Infers the element/output type of a set-returning function from its
@@ -2776,10 +2866,16 @@ fn analyze_expr(
             let sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels, &ctx.ctes)?;
             Ok(Expr::Exists(Box::new(sub)))
         }
-        ExprKind::ArraySubquery(_) => Err(PlannerError::Unsupported {
-            feature: "ARRAY(subquery)".to_owned(),
-            position: position(expr.span),
-        }),
+        ExprKind::ArraySubquery(subquery) => {
+            let sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels, &ctx.ctes)?;
+            if sub.target_list.len() != 1 {
+                return Err(PlannerError::Syntax {
+                    message: "subquery must return only one column".to_owned(),
+                    position: position(subquery.span),
+                });
+            }
+            Ok(Expr::ArraySubquery(Box::new(sub)))
+        }
         ExprKind::AnyAll(any_all) => {
             let left = analyze_expr(&any_all.left, ctx, allow_aggregates)?;
             let op = match &any_all.op {
@@ -4463,6 +4559,7 @@ fn analyze_setop_order_by(
         columns,
         subquery: None,
         cte: None,
+        function: None,
     }];
     let ctx = Ctx::new(catalog, &rtable, outer);
     let ctx = ctx.in_clause(Clause::OrderBy);

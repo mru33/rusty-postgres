@@ -2662,11 +2662,91 @@ fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
                 || simple.having.is_some()
                 || simple.distinct.is_some()
                 || simple.targets.iter().any(|item| match &item.kind {
-                    SelectItemKind::Expr(expr) => expr_has_window(expr),
+                    SelectItemKind::Expr(expr) => expr_has_window(expr) || expr_has_subquery(expr),
                     SelectItemKind::Wildcard { .. } => false,
                 })
         }
         _ => true,
+    }
+}
+
+/// Returns `true` when `expr` contains a subquery expression.
+fn expr_has_subquery(expr: &rusty_sql::ast::Expr) -> bool {
+    use rusty_sql::ast::{AnyAllRight, ExprKind, FunctionArg};
+
+    match &expr.kind {
+        ExprKind::Subquery(_)
+        | ExprKind::Exists(_)
+        | ExprKind::InSubquery { .. }
+        | ExprKind::ArraySubquery(_) => true,
+        ExprKind::Function(call) => {
+            call.args.iter().any(|arg| match arg {
+                FunctionArg::Expr(argument) => expr_has_subquery(argument),
+            }) || call.filter.as_deref().is_some_and(expr_has_subquery)
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::IsNull { expr, .. }
+        | ExprKind::IsBool { expr, .. }
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::Subscript { expr, .. }
+        | ExprKind::FieldAccess { expr, .. }
+        | ExprKind::Collate { expr, .. }
+        | ExprKind::Nested(expr) => expr_has_subquery(expr),
+        ExprKind::Binary { left, right, .. } | ExprKind::IsDistinctFrom { left, right, .. } => {
+            expr_has_subquery(left) || expr_has_subquery(right)
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => expr_has_subquery(expr) || expr_has_subquery(low) || expr_has_subquery(high),
+        ExprKind::InList { expr, list, .. } => {
+            expr_has_subquery(expr) || list.iter().any(expr_has_subquery)
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_has_subquery(expr)
+                || expr_has_subquery(pattern)
+                || escape.as_deref().is_some_and(expr_has_subquery)
+        }
+        ExprKind::Case(case) => {
+            case.operand.as_deref().is_some_and(expr_has_subquery)
+                || case.whens.iter().any(|branch| {
+                    expr_has_subquery(&branch.condition) || expr_has_subquery(&branch.result)
+                })
+                || case.else_result.as_deref().is_some_and(expr_has_subquery)
+        }
+        ExprKind::Coalesce(items)
+        | ExprKind::Greatest(items)
+        | ExprKind::Least(items)
+        | ExprKind::Grouping(items)
+        | ExprKind::Array(items)
+        | ExprKind::Row(items) => items.iter().any(expr_has_subquery),
+        ExprKind::NullIf { left, right } => expr_has_subquery(left) || expr_has_subquery(right),
+        ExprKind::AnyAll(any_all) => {
+            expr_has_subquery(&any_all.left)
+                || match &any_all.right {
+                    AnyAllRight::Array(array) => expr_has_subquery(array),
+                    AnyAllRight::Subquery(_) => true,
+                }
+        }
+        ExprKind::JsonFunction(function) => {
+            expr_has_subquery(&function.context)
+                || expr_has_subquery(&function.path)
+                || function
+                    .on_empty
+                    .as_ref()
+                    .and_then(|behavior| behavior.expr.as_deref())
+                    .is_some_and(expr_has_subquery)
+                || function
+                    .on_error
+                    .as_ref()
+                    .and_then(|behavior| behavior.expr.as_deref())
+                    .is_some_and(expr_has_subquery)
+        }
+        _ => false,
     }
 }
 

@@ -480,12 +480,12 @@ fn subquery_expressions() {
 
     let error = client
         .simple_query("SELECT (SELECT 1 FROM missing)")
-        .expect_err("subqueries with FROM are unsupported");
-    assert_eq!(error.sqlstate(), Some("0A000"));
-    let error = client
-        .simple_query("SELECT EXISTS (SELECT 1 WHERE false)")
-        .expect_err("subqueries with WHERE are unsupported");
-    assert_eq!(error.sqlstate(), Some("0A000"));
+        .expect_err("the missing relation is reported by the planner");
+    assert_eq!(error.sqlstate(), Some("42P01"));
+    assert_eq!(
+        scalar(&mut client, "SELECT EXISTS (SELECT 1 WHERE false)").as_deref(),
+        Some("f")
+    );
     let error = client
         .simple_query("SELECT (SELECT 1, 2)")
         .expect_err("scalar subquery must return one column");

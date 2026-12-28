@@ -909,7 +909,7 @@ pub fn selectivity(expr: &Expr) -> f64 {
         | Expr::Greatest { .. }
         | Expr::Least { .. } => DEFAULT_FUNCTION_SEL,
         Expr::Var(_) | Expr::Param(_) => DEFAULT_UNKNOWN_SEL,
-        Expr::ScalarSubquery(_) | Expr::Exists(_) => DEFAULT_UNKNOWN_SEL,
+        Expr::ScalarSubquery(_) | Expr::ArraySubquery(_) | Expr::Exists(_) => DEFAULT_UNKNOWN_SEL,
         Expr::InSubquery { .. } => DEFAULT_EQ_SEL,
         Expr::AnyAllSubquery { .. } | Expr::AnyAllArray { .. } => DEFAULT_EQ_SEL,
         Expr::Unary { .. } => DEFAULT_UNKNOWN_SEL,

@@ -1154,6 +1154,11 @@ impl CompiledExpr {
                         .unwrap_or(Datum::Null);
                     let value = match kind {
                         SubPlanKind::Scalar => scalar_value(&rows)?,
+                        SubPlanKind::Array => Datum::Array(
+                            rows.iter()
+                                .map(|row| row.first().cloned().unwrap_or(Datum::Null))
+                                .collect(),
+                        ),
                         SubPlanKind::Exists => Datum::Bool(!rows.is_empty()),
                         SubPlanKind::In => match compare {
                             Some(op) => quantifier(&self.registry, tested, *op, &rows, *all)?,
@@ -2173,6 +2178,9 @@ impl<'a> ExprCompiler<'a> {
             )),
             Expr::ScalarSubquery(_) => {
                 self.compile_subquery(&[SubPlanKind::Scalar], None, false, None, expr.expr_type())
+            }
+            Expr::ArraySubquery(_) => {
+                self.compile_subquery(&[SubPlanKind::Array], None, false, None, expr.expr_type())
             }
             Expr::Exists(_) => {
                 self.compile_subquery(&[SubPlanKind::Exists], None, false, None, OID_BOOL)
