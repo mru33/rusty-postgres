@@ -5951,11 +5951,24 @@ impl Deparser {
                         None => {}
                     }
                 }
-                AlterTableAction::EnableTrigger { target, enable } => {
-                    if *enable {
-                        self.kw("ENABLE");
-                    } else {
-                        self.kw("DISABLE");
+                AlterTableAction::EnableTrigger { target, mode } => {
+                    match mode {
+                        TriggerFireMode::Origin => {
+                            self.kw("ENABLE");
+                        }
+                        TriggerFireMode::Disabled => {
+                            self.kw("DISABLE");
+                        }
+                        TriggerFireMode::Replica => {
+                            self.kw("ENABLE");
+                            self.space();
+                            self.kw("REPLICA");
+                        }
+                        TriggerFireMode::Always => {
+                            self.kw("ENABLE");
+                            self.space();
+                            self.kw("ALWAYS");
+                        }
                     }
                     self.space();
                     self.kw("TRIGGER");

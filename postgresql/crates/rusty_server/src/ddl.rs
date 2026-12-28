@@ -11,9 +11,10 @@ use std::fs;
 use std::path::Path;
 
 use rusty_catalog::{
-    AuthMemberEntry, ColumnStatistics, ForeignKeyAction, FunctionEntry, FunctionKind,
-    RelationStatistics, RoleEntry, Volatility,
+    AuthMemberEntry, BOOTSTRAP_SUPERUSER, ColumnStatistics, ForeignKeyAction, FunctionEntry,
+    FunctionKind, RelationStatistics, RoleEntry, Volatility,
 };
+use rusty_sql::ast::TriggerFireMode;
 
 use crate::error::{DbError, sqlstate};
 
@@ -22,7 +23,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 12;
+const DDL_VERSION: u32 = 13;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -290,8 +291,9 @@ pub(crate) struct TriggerMeta {
     pub when: Option<String>,
     /// String arguments passed to the trigger function.
     pub args: Vec<String>,
-    /// Whether the trigger is enabled (`tgenabled` is `'O'` rather than `'D'`).
-    pub enabled: bool,
+    /// How the trigger fires under `session_replication_role`
+    /// (`pg_trigger.tgenabled`).
+    pub fire_mode: TriggerFireMode,
 }
 
 /// Metadata of a row-level security policy.
@@ -403,6 +405,8 @@ pub(crate) struct EventTriggerMeta {
     pub when_tags: Vec<String>,
     /// OID of the function to execute.
     pub function_oid: u32,
+    /// Owning role OID.
+    pub owner: u32,
     /// Whether the event trigger is enabled.
     pub enabled: bool,
 }
@@ -1080,19 +1084,37 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
             }
             b'G' => {
                 let oid = reader.u32()?;
+                let name = reader.string()?;
+                let relation = reader.u32()?;
+                let function_oid = reader.u32()?;
+                let timing = reader.string()?;
+                let events = reader.string()?;
+                let for_each_row = reader.bool()?;
+                let when = reader.opt_string()?;
+                let args = reader.str_vec()?;
+                let fire_mode = if version >= 13 {
+                    let code = char::from(reader.u8()?);
+                    TriggerFireMode::from_code(code).ok_or_else(|| {
+                        corrupt(&format!("unknown trigger fire mode {code:?}"))
+                    })?
+                } else if reader.bool()? {
+                    TriggerFireMode::Origin
+                } else {
+                    TriggerFireMode::Disabled
+                };
                 state.triggers.insert(
                     oid,
                     TriggerMeta {
                         oid,
-                        name: reader.string()?,
-                        relation: reader.u32()?,
-                        function_oid: reader.u32()?,
-                        timing: reader.string()?,
-                        events: reader.string()?,
-                        for_each_row: reader.bool()?,
-                        when: reader.opt_string()?,
-                        args: reader.str_vec()?,
-                        enabled: reader.bool()?,
+                        name,
+                        relation,
+                        function_oid,
+                        timing,
+                        events,
+                        for_each_row,
+                        when,
+                        args,
+                        fire_mode,
                     },
                 );
             }
@@ -1175,15 +1197,26 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
             }
             b'e' => {
                 let oid = reader.u32()?;
+                let name = reader.string()?;
+                let event = reader.string()?;
+                let when_tags = reader.str_vec()?;
+                let function_oid = reader.u32()?;
+                let owner = if version >= 13 {
+                    reader.u32()?
+                } else {
+                    BOOTSTRAP_SUPERUSER.value()
+                };
+                let enabled = reader.bool()?;
                 state.event_triggers.insert(
                     oid,
                     EventTriggerMeta {
                         oid,
-                        name: reader.string()?,
-                        event: reader.string()?,
-                        when_tags: reader.str_vec()?,
-                        function_oid: reader.u32()?,
-                        enabled: reader.bool()?,
+                        name,
+                        event,
+                        when_tags,
+                        function_oid,
+                        owner,
+                        enabled,
                     },
                 );
             }
@@ -1539,7 +1572,7 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_bool(&mut body, entry.for_each_row);
         put_opt_str(&mut body, entry.when.as_deref());
         put_str_vec(&mut body, &entry.args);
-        put_bool(&mut body, entry.enabled);
+        put_u8(&mut body, entry.fire_mode.code() as u8);
     }
     for entry in state.policies.values() {
         put_u8(&mut body, b'P');
@@ -1683,6 +1716,7 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_str(&mut body, &entry.event);
         put_str_vec(&mut body, &entry.when_tags);
         put_u32(&mut body, entry.function_oid);
+        put_u32(&mut body, entry.owner);
         put_bool(&mut body, entry.enabled);
     }
     for (oid, identity) in &state.replica_identity {

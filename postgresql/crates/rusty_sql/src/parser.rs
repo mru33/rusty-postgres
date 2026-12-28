@@ -8532,7 +8532,19 @@ impl<'a> Parser<'a> {
                 if self.eat_word("trigger") {
                     AlterTableAction::EnableTrigger {
                         target: self.parse_trigger_target()?,
-                        enable: true,
+                        mode: TriggerFireMode::Origin,
+                    }
+                } else if self.eat_word("replica") {
+                    self.expect_word("trigger")?;
+                    AlterTableAction::EnableTrigger {
+                        target: self.parse_trigger_target()?,
+                        mode: TriggerFireMode::Replica,
+                    }
+                } else if self.eat_word("always") {
+                    self.expect_word("trigger")?;
+                    AlterTableAction::EnableTrigger {
+                        target: self.parse_trigger_target()?,
+                        mode: TriggerFireMode::Always,
                     }
                 } else {
                     self.expect_keyword(Keyword::Row)?;
@@ -8547,7 +8559,7 @@ impl<'a> Parser<'a> {
                 if self.eat_word("trigger") {
                     AlterTableAction::EnableTrigger {
                         target: self.parse_trigger_target()?,
-                        enable: false,
+                        mode: TriggerFireMode::Disabled,
                     }
                 } else {
                     self.expect_keyword(Keyword::Row)?;
