@@ -109,6 +109,102 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             crate::function::Implementation::Scalar(missing_storage),
         )?;
     }
+    scalar(
+        registry,
+        "pg_relation_size",
+        &[OID_TEXT],
+        OID_INT8,
+        true,
+        relation_size,
+    )?;
+    scalar(
+        registry,
+        "pg_total_relation_size",
+        &[OID_TEXT],
+        OID_INT8,
+        true,
+        relation_size,
+    )?;
+    scalar(
+        registry,
+        "pg_total_relation_size",
+        &[OID_OID],
+        OID_INT8,
+        true,
+        relation_size,
+    )?;
+    scalar(
+        registry,
+        "pg_total_relation_size",
+        &[rusty_types::oid::OID_REGCLASS],
+        OID_INT8,
+        true,
+        relation_size,
+    )?;
+    scalar(
+        registry,
+        "pg_database_size",
+        &[OID_TEXT],
+        OID_INT8,
+        true,
+        live_storage,
+    )?;
+    scalar(
+        registry,
+        "pg_database_size",
+        &[OID_OID],
+        OID_INT8,
+        true,
+        live_storage,
+    )?;
+    scalar(
+        registry,
+        "pg_table_size",
+        &[OID_TEXT],
+        OID_INT8,
+        true,
+        relation_size,
+    )?;
+    scalar(
+        registry,
+        "pg_table_size",
+        &[OID_OID],
+        OID_INT8,
+        true,
+        relation_size,
+    )?;
+    scalar(
+        registry,
+        "pg_table_size",
+        &[rusty_types::oid::OID_REGCLASS],
+        OID_INT8,
+        true,
+        relation_size,
+    )?;
+    scalar(
+        registry,
+        "pg_indexes_size",
+        &[OID_TEXT],
+        OID_INT8,
+        true,
+        relation_size,
+    )?;
+    scalar(
+        registry,
+        "pg_indexes_size",
+        &[OID_OID],
+        OID_INT8,
+        true,
+        relation_size,
+    )?;
+    scalar(
+        registry,
+        "pg_indexes_size",
+        &[rusty_types::oid::OID_REGCLASS],
+        OID_INT8,
+        true,
+        relation_size,
+    )?;
     Ok(())
 }
 
@@ -315,4 +411,31 @@ fn pg_column_size(args: &[Datum]) -> Result<Datum, FuncError> {
 /// The storage layer is owned by the server, so the registry returns `NULL`.
 fn missing_storage(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Null)
+}
+
+/// Relation size helpers without a relation catalog.
+///
+/// A non-zero OID reaches the server-owned storage layer and returns `NULL`,
+/// like `pg_relation_size`. Text relation names cannot be resolved without a
+/// catalog; the missing-relation fallback is zero bytes, as is the invalid
+/// OID `0`.
+fn relation_size(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Text(_)) => Ok(Datum::Int8(0)),
+        Some(Datum::Oid(0)) => Ok(Datum::Int8(0)),
+        Some(Datum::RegClass(value)) if value.0 == 0 => Ok(Datum::Int8(0)),
+        _ => missing_storage(args),
+    }
+}
+
+/// Database size helper without storage access.
+///
+/// Like [`relation_size`], a non-zero database OID reaches the server-owned
+/// storage layer (`NULL`) and an unresolvable name falls back to zero bytes.
+fn live_storage(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Text(_)) => Ok(Datum::Int8(0)),
+        Some(Datum::Oid(0)) => Ok(Datum::Int8(0)),
+        _ => missing_storage(args),
+    }
 }
