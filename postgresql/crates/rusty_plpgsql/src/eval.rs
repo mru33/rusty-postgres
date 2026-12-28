@@ -71,6 +71,26 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
             .map(Datum::Interval)
             .unwrap_or_else(|_| Datum::Text(literal.value.clone()))),
         ExprKind::TypedLiteral(literal) => Ok(typed_literal_datum(literal)),
+        ExprKind::CurrentDate => context
+            .registry()
+            .call("current_date", &[])
+            .map_err(func_error),
+        ExprKind::CurrentTime(_) => context
+            .registry()
+            .call("current_time", &[])
+            .map_err(func_error),
+        ExprKind::CurrentTimestamp(_) => context
+            .registry()
+            .call("current_timestamp", &[])
+            .map_err(func_error),
+        ExprKind::LocalTime(_) => context
+            .registry()
+            .call("localtime", &[])
+            .map_err(func_error),
+        ExprKind::LocalTimestamp(_) => context
+            .registry()
+            .call("localtimestamp", &[])
+            .map_err(func_error),
         ExprKind::Parameter(index) => context.parameter(*index).ok_or_else(|| {
             PlpgsqlError::new(
                 sqlstate::UNDEFINED_COLUMN,

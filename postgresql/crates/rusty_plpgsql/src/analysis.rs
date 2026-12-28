@@ -14,6 +14,7 @@ use rusty_sql::span::Span;
 use rusty_types::oid::{
     OID_BOOL, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL,
     OID_JSON, OID_JSONB, OID_NAME, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
+    OID_TIMETZ,
 };
 
 use crate::ast::{Block, Condition, DeclType, FetchDirection, Query, RaiseLevel, Stmt, Target};
@@ -977,6 +978,11 @@ impl<'a> Analyzer<'a> {
                 Ty::Known(OID_BOOL)
             }
             ExprKind::Interval(_) => Ty::Known(OID_INTERVAL),
+            ExprKind::CurrentDate => Ty::Known(OID_DATE),
+            ExprKind::CurrentTime(_) => Ty::Known(OID_TIMETZ),
+            ExprKind::CurrentTimestamp(_) => Ty::Known(OID_TIMESTAMPTZ),
+            ExprKind::LocalTime(_) => Ty::Known(OID_TIME),
+            ExprKind::LocalTimestamp(_) => Ty::Known(OID_TIMESTAMP),
             ExprKind::TypedLiteral(literal) => {
                 Ty::Known(type_oid_for_name(&literal.type_name.words.join(" ")))
             }

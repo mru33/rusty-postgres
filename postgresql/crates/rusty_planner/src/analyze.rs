@@ -1889,6 +1889,31 @@ fn analyze_expr(
         }
         ExprKind::Collate { expr: inner, .. } => analyze_expr(inner, ctx, allow_aggregates),
         ExprKind::Literal(literal) => Ok(literal_expr(literal)),
+        ExprKind::CurrentDate => Ok(Expr::Func {
+            name: "current_date".to_owned(),
+            args: Vec::new(),
+            result_type: OID_DATE,
+        }),
+        ExprKind::CurrentTime(_) => Ok(Expr::Func {
+            name: "current_time".to_owned(),
+            args: Vec::new(),
+            result_type: OID_TIMETZ,
+        }),
+        ExprKind::CurrentTimestamp(_) => Ok(Expr::Func {
+            name: "current_timestamp".to_owned(),
+            args: Vec::new(),
+            result_type: OID_TIMESTAMPTZ,
+        }),
+        ExprKind::LocalTime(_) => Ok(Expr::Func {
+            name: "localtime".to_owned(),
+            args: Vec::new(),
+            result_type: OID_TIME,
+        }),
+        ExprKind::LocalTimestamp(_) => Ok(Expr::Func {
+            name: "localtimestamp".to_owned(),
+            args: Vec::new(),
+            result_type: OID_TIMESTAMP,
+        }),
         ExprKind::Parameter(number) => Ok(Expr::Param(Param {
             number: *number,
             param_type: OID_UNKNOWN,
@@ -2675,6 +2700,9 @@ fn scalar_function_type(name: &str, args: &[Expr]) -> Option<u32> {
         "sqrt" | "exp" | "ln" | "log" | "power" | "round" | "ceil" | "floor" => Some(OID_FLOAT8),
         "now" | "current_timestamp" | "transaction_timestamp" => Some(OID_TIMESTAMPTZ),
         "current_date" => Some(OID_DATE),
+        "current_time" => Some(OID_TIMETZ),
+        "localtime" => Some(OID_TIME),
+        "localtimestamp" => Some(OID_TIMESTAMP),
         "random" => Some(OID_FLOAT8),
         _ => None,
     };

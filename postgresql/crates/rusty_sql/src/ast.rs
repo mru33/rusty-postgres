@@ -3657,6 +3657,16 @@ pub enum ExprKind {
     ColumnRef(ColumnRef),
     /// A literal constant.
     Literal(Literal),
+    /// `CURRENT_DATE`
+    CurrentDate,
+    /// `CURRENT_TIME [(p)]`
+    CurrentTime(Option<u32>),
+    /// `CURRENT_TIMESTAMP [(p)]`
+    CurrentTimestamp(Option<u32>),
+    /// `LOCALTIME [(p)]`
+    LocalTime(Option<u32>),
+    /// `LOCALTIMESTAMP [(p)]`
+    LocalTimestamp(Option<u32>),
     /// A positional parameter such as `$1`.
     Parameter(u32),
     /// A prefix operator application.
