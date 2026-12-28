@@ -140,6 +140,8 @@ fn set_role_and_session_authorization() {
     let handle = start_server(&cluster);
     let mut client = connect(&handle);
 
+    run(&mut client, "CREATE ROLE app_role");
+    run(&mut client, "CREATE ROLE alice");
     run(&mut client, "SET ROLE app_role");
     assert_eq!(show(&mut client, "role").as_deref(), Some("app_role"));
     run(&mut client, "SET ROLE NONE");
