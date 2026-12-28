@@ -146,6 +146,7 @@ mod stat_funcs;
 pub mod stats;
 mod text;
 mod textsearch;
+mod trigger_funcs;
 mod type_casts;
 mod typeinfo;
 mod typeio_binary;

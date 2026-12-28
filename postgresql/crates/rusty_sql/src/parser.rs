@@ -527,6 +527,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses one `CREATE TRIGGER ... EXECUTE FUNCTION f(arg, ...)` argument.
+    ///
+    /// PostgreSQL accepts a string literal, an identifier (folded to lower
+    /// case when unquoted), a keyword, or a numeric literal; all are passed
+    /// to the trigger function as text.
+    fn parse_trigger_func_arg(&mut self) -> Result<String, ParseError> {
+        let token = self.peek().clone();
+        match token.kind {
+            TokenKind::String(value)
+            | TokenKind::Ident(value)
+            | TokenKind::QuotedIdent(value)
+            | TokenKind::Number(value) => {
+                self.advance();
+                Ok(value)
+            }
+            TokenKind::Keyword(keyword) => {
+                self.advance();
+                Ok(keyword.as_str().to_ascii_lowercase())
+            }
+            _ => Err(self.syntax_error()),
+        }
+    }
+
     fn parse_if_not_exists(&mut self) -> Result<bool, ParseError> {
         if self.eat_keyword(Keyword::If) {
             self.expect_keyword(Keyword::Not)?;
@@ -5567,7 +5590,7 @@ impl<'a> Parser<'a> {
         if self.eat_punct(Punct::LeftParen) {
             if !self.check_punct(Punct::RightParen) {
                 loop {
-                    args.push(self.parse_string()?);
+                    args.push(self.parse_trigger_func_arg()?);
                     if !self.eat_punct(Punct::Comma) {
                         break;
                     }

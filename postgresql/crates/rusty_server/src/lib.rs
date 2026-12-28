@@ -122,6 +122,7 @@
 #![deny(missing_docs)]
 
 mod auth;
+mod builtin_triggers;
 pub mod config;
 mod ddl;
 pub mod dispatch;
