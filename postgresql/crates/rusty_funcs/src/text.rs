@@ -161,6 +161,10 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "unistr", text, OID_TEXT, true, unistr)?;
     scalar(registry, "to_hex", &[OID_INT4], OID_TEXT, true, to_hex_int4)?;
     scalar(registry, "to_hex", &[OID_INT8], OID_TEXT, true, to_hex_int8)?;
+    scalar(registry, "to_bin", &[OID_INT4], OID_TEXT, true, to_bin_int4)?;
+    scalar(registry, "to_bin", &[OID_INT8], OID_TEXT, true, to_bin_int8)?;
+    scalar(registry, "to_oct", &[OID_INT4], OID_TEXT, true, to_oct_int4)?;
+    scalar(registry, "to_oct", &[OID_INT8], OID_TEXT, true, to_oct_int8)?;
     Ok(())
 }
 
@@ -1114,6 +1118,32 @@ fn to_hex_int4(args: &[Datum]) -> Result<Datum, FuncError> {
 fn to_hex_int8(args: &[Datum]) -> Result<Datum, FuncError> {
     match args.first() {
         Some(Datum::Int8(value)) => Ok(Datum::Text(format!("{:x}", *value as u64))),
+        other => Err(wrong_type("bigint", other)),
+    }
+}
+
+/// `to_bin(int4)`: the base-2 digits of the 32-bit two's complement value.
+fn to_bin_int4(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(format!("{:b}", int_arg(args, 0)? as u32)))
+}
+
+/// `to_bin(int8)`: the base-2 digits of the 64-bit two's complement value.
+fn to_bin_int8(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Int8(value)) => Ok(Datum::Text(format!("{:b}", *value as u64))),
+        other => Err(wrong_type("bigint", other)),
+    }
+}
+
+/// `to_oct(int4)`: the base-8 digits of the 32-bit two's complement value.
+fn to_oct_int4(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(format!("{:o}", int_arg(args, 0)? as u32)))
+}
+
+/// `to_oct(int8)`: the base-8 digits of the 64-bit two's complement value.
+fn to_oct_int8(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Int8(value)) => Ok(Datum::Text(format!("{:o}", *value as u64))),
         other => Err(wrong_type("bigint", other)),
     }
 }

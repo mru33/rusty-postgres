@@ -1,6 +1,7 @@
 //! Mathematical functions.
 
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 use rusty_types::TypeError;
 use rusty_types::datum::Datum;
@@ -385,6 +386,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "min_scale",
+        &[OID_NUMERIC],
+        OID_INT4,
+        true,
+        min_scale_numeric,
+    )?;
+    scalar(
+        registry,
+        "trim_scale",
+        &[OID_NUMERIC],
+        OID_NUMERIC,
+        true,
+        trim_scale_numeric,
+    )?;
+    scalar(
+        registry,
         "sign",
         &[OID_FLOAT8],
         OID_FLOAT8,
@@ -424,6 +441,59 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_FLOAT8,
         true,
         atan2_float8,
+    )?;
+
+    // Degree-based trigonometric functions.
+    for (name, function) in [
+        ("sind", sind_float8 as crate::function::ScalarFn),
+        ("cosd", cosd_float8),
+        ("tand", tand_float8),
+        ("cotd", cotd_float8),
+        ("cot", cot_float8),
+        ("asind", asind_float8),
+        ("acosd", acosd_float8),
+        ("atand", atand_float8),
+    ] {
+        scalar(registry, name, &[OID_FLOAT8], OID_FLOAT8, true, function)?;
+    }
+    scalar(
+        registry,
+        "atan2d",
+        &[OID_FLOAT8, OID_FLOAT8],
+        OID_FLOAT8,
+        true,
+        atan2d_float8,
+    )?;
+
+    // Error function and gamma family.
+    for (name, function) in [
+        ("erf", erf_float8 as crate::function::ScalarFn),
+        ("erfc", erfc_float8),
+        ("gamma", gamma_float8),
+        ("lgamma", lgamma_float8),
+    ] {
+        scalar(registry, name, &[OID_FLOAT8], OID_FLOAT8, true, function)?;
+    }
+
+    // Deprecated aliases kept by PostgreSQL for compatibility.
+    for (name, function) in [
+        ("dcbrt", cbrt_float8 as crate::function::ScalarFn),
+        ("dexp", exp_float8),
+        ("dlog1", ln_float8),
+        ("dlog10", log_float8),
+        ("dround", round_float8),
+        ("dsqrt", sqrt_float8),
+        ("dtrunc", trunc_float8),
+    ] {
+        scalar(registry, name, &[OID_FLOAT8], OID_FLOAT8, true, function)?;
+    }
+    scalar(
+        registry,
+        "dpow",
+        &[OID_FLOAT8, OID_FLOAT8],
+        OID_FLOAT8,
+        true,
+        power_float8,
     )?;
 
     // Operator aliases for the functions that PostgreSQL exposes as operators.
@@ -955,6 +1025,53 @@ fn scale_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Int4(i32::from(value.dscale())))
 }
 
+/// Computes the minimum display scale needed to represent a finite numeric,
+/// matching PostgreSQL's `get_min_scale`.
+fn numeric_min_scale(value: &Numeric) -> i32 {
+    let digits = value.digits();
+    let mut last = digits.len();
+    while last > 0 && digits[last - 1] == 0 {
+        last -= 1;
+    }
+    if last == 0 {
+        return 0;
+    }
+    let last_index = i32::try_from(last - 1).unwrap_or(i32::MAX);
+    let mut min_scale = (last_index - i32::from(value.weight())).saturating_mul(4);
+    if min_scale > 0 {
+        let mut last_digit = digits[last - 1];
+        while last_digit % 10 == 0 {
+            min_scale -= 1;
+            last_digit /= 10;
+        }
+    } else {
+        min_scale = 0;
+    }
+    min_scale
+}
+
+/// `min_scale(numeric)`.
+fn min_scale_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = numeric_arg(args, 0)?;
+    if !value.is_finite() {
+        return Ok(Datum::Null);
+    }
+    Ok(Datum::Int4(numeric_min_scale(&value)))
+}
+
+/// `trim_scale(numeric)`.
+fn trim_scale_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = numeric_arg(args, 0)?;
+    if !value.is_finite() {
+        return Ok(Datum::Numeric(value));
+    }
+    let scale = numeric_min_scale(&value).clamp(0, NUMERIC_MAX_SCALE) as u16;
+    value
+        .trunc(scale)
+        .map(Datum::Numeric)
+        .map_err(numeric_error)
+}
+
 /// `sign(float8)`.
 fn sign_float8(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = float8_arg(args, 0)?;
@@ -1338,6 +1455,507 @@ fn atanh_float8(args: &[Datum]) -> Result<Datum, FuncError> {
         return Ok(Datum::Float8(f64::NEG_INFINITY));
     }
     Ok(Datum::Float8(value.atanh()))
+}
+
+/// Radians per degree, matching PostgreSQL's `RADIANS_PER_DEGREE`.
+const RADIANS_PER_DEGREE: f64 = 0.017_453_292_519_943_296;
+
+/// Scaling constants for the degree-based trigonometric functions.
+struct DegreeConstants {
+    sin_30: f64,
+    one_minus_cos_60: f64,
+    asin_0_5: f64,
+    acos_0_5: f64,
+    atan_1_0: f64,
+    tan_45: f64,
+    cot_45: f64,
+}
+
+impl DegreeConstants {
+    /// Computes the scaling constants at runtime so exact endpoint checks
+    /// use the same floating-point operations as the functions themselves.
+    fn compute() -> Self {
+        let sin_30 = (30.0 * RADIANS_PER_DEGREE).sin();
+        let one_minus_cos_60 = 1.0 - (60.0 * RADIANS_PER_DEGREE).cos();
+        let asin_0_5 = 0.5_f64.asin();
+        let acos_0_5 = 0.5_f64.acos();
+        let atan_1_0 = 1.0_f64.atan();
+        let mut constants = Self {
+            sin_30,
+            one_minus_cos_60,
+            asin_0_5,
+            acos_0_5,
+            atan_1_0,
+            tan_45: 1.0,
+            cot_45: 1.0,
+        };
+        constants.tan_45 = constants.sind_q1(45.0) / constants.cosd_q1(45.0);
+        constants.cot_45 = constants.cosd_q1(45.0) / constants.sind_q1(45.0);
+        constants
+    }
+
+    /// Returns the sine of an angle in `[0, 30]` degrees.
+    fn sind_0_to_30(&self, x: f64) -> f64 {
+        let sin_x = (x * RADIANS_PER_DEGREE).sin();
+        (sin_x / self.sin_30) / 2.0
+    }
+
+    /// Returns the cosine of an angle in `[0, 60]` degrees.
+    fn cosd_0_to_60(&self, x: f64) -> f64 {
+        let one_minus_cos_x = 1.0 - (x * RADIANS_PER_DEGREE).cos();
+        1.0 - (one_minus_cos_x / self.one_minus_cos_60) / 2.0
+    }
+
+    /// Returns the sine of an angle in `[0, 90]` degrees.
+    fn sind_q1(&self, x: f64) -> f64 {
+        if x <= 30.0 {
+            self.sind_0_to_30(x)
+        } else {
+            self.cosd_0_to_60(90.0 - x)
+        }
+    }
+
+    /// Returns the cosine of an angle in `[0, 90]` degrees.
+    fn cosd_q1(&self, x: f64) -> f64 {
+        if x <= 60.0 {
+            self.cosd_0_to_60(x)
+        } else {
+            self.sind_0_to_30(90.0 - x)
+        }
+    }
+
+    /// Returns the inverse sine in degrees for an input in `[0, 1]`.
+    fn asind_q1(&self, x: f64) -> f64 {
+        if x <= 0.5 {
+            (x.asin() / self.asin_0_5) * 30.0
+        } else {
+            90.0 - (x.acos() / self.acos_0_5) * 60.0
+        }
+    }
+
+    /// Returns the inverse cosine in degrees for an input in `[0, 1]`.
+    fn acosd_q1(&self, x: f64) -> f64 {
+        if x <= 0.5 {
+            90.0 - (x.asin() / self.asin_0_5) * 30.0
+        } else {
+            (x.acos() / self.acos_0_5) * 60.0
+        }
+    }
+}
+
+/// Returns the cached degree trig constants.
+fn degree_constants() -> &'static DegreeConstants {
+    static CONSTANTS: OnceLock<DegreeConstants> = OnceLock::new();
+    CONSTANTS.get_or_init(DegreeConstants::compute)
+}
+
+/// Validates an argument to a trigonometric function, returning NaN as-is
+/// and rejecting infinities with PostgreSQL's `22003` error.
+fn trig_argument(args: &[Datum]) -> Result<f64, FuncError> {
+    let value = float8_arg(args, 0)?;
+    if value.is_nan() {
+        return Ok(value);
+    }
+    if value.is_infinite() {
+        return Err(float_range("input is out of range"));
+    }
+    Ok(value)
+}
+
+/// `sind(float8)`.
+fn sind_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut value = trig_argument(args)?;
+    if value.is_nan() {
+        return Ok(Datum::Float8(value));
+    }
+    let constants = degree_constants();
+    let mut sign = 1.0;
+    value %= 360.0;
+    if value < 0.0 {
+        value = -value;
+        sign = -sign;
+    }
+    if value > 180.0 {
+        value = 360.0 - value;
+        sign = -sign;
+    }
+    if value > 90.0 {
+        value = 180.0 - value;
+    }
+    let result = sign * constants.sind_q1(value);
+    if result.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    Ok(Datum::Float8(result))
+}
+
+/// `cosd(float8)`.
+fn cosd_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut value = trig_argument(args)?;
+    if value.is_nan() {
+        return Ok(Datum::Float8(value));
+    }
+    let constants = degree_constants();
+    let mut sign = 1.0;
+    value %= 360.0;
+    if value < 0.0 {
+        value = -value;
+    }
+    if value > 180.0 {
+        value = 360.0 - value;
+    }
+    if value > 90.0 {
+        value = 180.0 - value;
+        sign = -sign;
+    }
+    let result = sign * constants.cosd_q1(value);
+    if result.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    Ok(Datum::Float8(result))
+}
+
+/// `tand(float8)`.
+fn tand_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut value = trig_argument(args)?;
+    if value.is_nan() {
+        return Ok(Datum::Float8(value));
+    }
+    let constants = degree_constants();
+    let mut sign = 1.0;
+    value %= 360.0;
+    if value < 0.0 {
+        value = -value;
+        sign = -sign;
+    }
+    if value > 180.0 {
+        value = 360.0 - value;
+        sign = -sign;
+    }
+    if value > 90.0 {
+        value = 180.0 - value;
+        sign = -sign;
+    }
+    let tangent = constants.sind_q1(value) / constants.cosd_q1(value);
+    let mut result = sign * (tangent / constants.tan_45);
+    if result == 0.0 {
+        result = 0.0;
+    }
+    Ok(Datum::Float8(result))
+}
+
+/// `cotd(float8)`.
+fn cotd_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut value = trig_argument(args)?;
+    if value.is_nan() {
+        return Ok(Datum::Float8(value));
+    }
+    let constants = degree_constants();
+    let mut sign = 1.0;
+    value %= 360.0;
+    if value < 0.0 {
+        value = -value;
+        sign = -sign;
+    }
+    if value > 180.0 {
+        value = 360.0 - value;
+        sign = -sign;
+    }
+    if value > 90.0 {
+        value = 180.0 - value;
+        sign = -sign;
+    }
+    let cotangent = constants.cosd_q1(value) / constants.sind_q1(value);
+    let mut result = sign * (cotangent / constants.cot_45);
+    if result == 0.0 {
+        result = 0.0;
+    }
+    Ok(Datum::Float8(result))
+}
+
+/// `cot(float8)`.
+fn cot_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = trig_argument(args)?;
+    if value.is_nan() {
+        return Ok(Datum::Float8(value));
+    }
+    Ok(Datum::Float8(1.0 / value.tan()))
+}
+
+/// `asind(float8)`.
+fn asind_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = float8_arg(args, 0)?;
+    if value.is_nan() {
+        return Ok(Datum::Float8(value));
+    }
+    if !(-1.0..=1.0).contains(&value) {
+        return Err(float_range("input is out of range"));
+    }
+    let constants = degree_constants();
+    let result = if value >= 0.0 {
+        constants.asind_q1(value)
+    } else {
+        -constants.asind_q1(-value)
+    };
+    if result.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    Ok(Datum::Float8(result))
+}
+
+/// `acosd(float8)`.
+fn acosd_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = float8_arg(args, 0)?;
+    if value.is_nan() {
+        return Ok(Datum::Float8(value));
+    }
+    if !(-1.0..=1.0).contains(&value) {
+        return Err(float_range("input is out of range"));
+    }
+    let constants = degree_constants();
+    let result = if value >= 0.0 {
+        constants.acosd_q1(value)
+    } else {
+        90.0 + constants.asind_q1(-value)
+    };
+    if result.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    Ok(Datum::Float8(result))
+}
+
+/// `atand(float8)`.
+fn atand_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = float8_arg(args, 0)?;
+    if value.is_nan() {
+        return Ok(Datum::Float8(value));
+    }
+    let constants = degree_constants();
+    let result = (value.atan() / constants.atan_1_0) * 45.0;
+    if result.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    Ok(Datum::Float8(result))
+}
+
+/// `atan2d(float8, float8)`.
+fn atan2d_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let y = float8_arg(args, 0)?;
+    let x = float8_arg(args, 1)?;
+    if y.is_nan() || x.is_nan() {
+        return Ok(Datum::Float8(f64::NAN));
+    }
+    let constants = degree_constants();
+    let result = (y.atan2(x) / constants.atan_1_0) * 45.0;
+    if result.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    Ok(Datum::Float8(result))
+}
+
+/// `2 / sqrt(pi)`.
+const TWO_OVER_SQRT_PI: f64 = 1.128_379_167_095_512_6;
+/// `sqrt(pi)`.
+const SQRT_PI: f64 = 1.772_453_850_905_516;
+
+/// Evaluates `erf(x)` with the Maclaurin series for `|x| < 1`.
+fn erf_series(x: f64) -> f64 {
+    let mut term = x;
+    let mut sum = x;
+    for n in 1..=200 {
+        term *= -x * x / n as f64;
+        let add = term / (2 * n + 1) as f64;
+        sum += add;
+        if add.abs() <= 1e-20 * sum.abs() {
+            break;
+        }
+    }
+    TWO_OVER_SQRT_PI * sum
+}
+
+/// Evaluates `erfc(x)` for `x >= 0` using a continued fraction for `x >= 1`.
+fn erfc_positive(x: f64) -> f64 {
+    if x < 1.0 {
+        return 1.0 - erf_series(x);
+    }
+    let tiny = 1e-300;
+    let mut f = x;
+    let mut c = f;
+    let mut d = 0.0;
+    for n in 1..=1000 {
+        let a = n as f64 / 2.0;
+        d = x + a * d;
+        if d.abs() < tiny {
+            d = tiny;
+        }
+        d = 1.0 / d;
+        c = x + a / c;
+        if c.abs() < tiny {
+            c = tiny;
+        }
+        let delta = c * d;
+        f *= delta;
+        if (delta - 1.0).abs() < 1e-17 {
+            break;
+        }
+    }
+    (-x * x).exp() / SQRT_PI / f
+}
+
+/// Computes the error function without external math libraries.
+fn erf_value(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { 1.0 } else { -1.0 };
+    }
+    let magnitude = x.abs();
+    let magnitude_erf = if magnitude < 1.0 {
+        erf_series(magnitude)
+    } else {
+        1.0 - erfc_positive(magnitude)
+    };
+    if x < 0.0 {
+        -magnitude_erf
+    } else {
+        magnitude_erf
+    }
+}
+
+/// Computes the complementary error function without external math libraries.
+fn erfc_value(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { 0.0 } else { 2.0 };
+    }
+    if x < 0.0 {
+        2.0 - erfc_positive(-x)
+    } else {
+        erfc_positive(x)
+    }
+}
+
+/// `erf(float8)`.
+fn erf_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let result = erf_value(float8_arg(args, 0)?);
+    if result.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    Ok(Datum::Float8(result))
+}
+
+/// `erfc(float8)`.
+fn erfc_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let result = erfc_value(float8_arg(args, 0)?);
+    if result.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    Ok(Datum::Float8(result))
+}
+
+/// Evaluates `ln|gamma(x)|` for `x > 0` using the Lanczos approximation.
+fn lanczos_lgamma(x: f64) -> f64 {
+    const COEFFICIENTS: [f64; 9] = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ];
+    const G: f64 = 7.0;
+
+    let z = x - 1.0;
+    let mut series = COEFFICIENTS[0];
+    for (index, coefficient) in COEFFICIENTS.iter().enumerate().skip(1) {
+        series += coefficient / (z + index as f64);
+    }
+    let t = z + G + 0.5;
+    0.5 * (2.0 * PI).ln() + (z + 0.5) * t.ln() - t + series.ln()
+}
+
+/// Computes `lgamma(x)` matching the C library behavior PostgreSQL uses.
+fn lgamma_value(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x == f64::INFINITY || x == f64::NEG_INFINITY {
+        return f64::INFINITY;
+    }
+    if x == 0.0 || (x < 0.0 && x == x.trunc()) {
+        return f64::INFINITY;
+    }
+    if x == 1.0 || x == 2.0 {
+        return 0.0;
+    }
+    if x > 0.0 {
+        return lanczos_lgamma(x);
+    }
+    (PI / (PI * x).sin()).abs().ln() - lanczos_lgamma(1.0 - x)
+}
+
+/// Computes `gamma(x)` matching the C library behavior PostgreSQL uses.
+fn gamma_value(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x == f64::INFINITY {
+        return x;
+    }
+    if x == f64::NEG_INFINITY || (x < 0.0 && x == x.trunc()) {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::INFINITY;
+    }
+    if x == 1.0 || x == 2.0 {
+        return 1.0;
+    }
+    if x > 0.0 {
+        return lanczos_lgamma(x).exp();
+    }
+    PI / ((PI * x).sin() * gamma_value(1.0 - x))
+}
+
+/// `gamma(float8)`.
+fn gamma_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = float8_arg(args, 0)?;
+    if value.is_nan() {
+        return Ok(Datum::Float8(value));
+    }
+    if value.is_infinite() {
+        if value < 0.0 {
+            return Err(float_range("value out of range: overflow"));
+        }
+        return Ok(Datum::Float8(value));
+    }
+    let result = gamma_value(value);
+    if result.is_infinite() || result.is_nan() {
+        if result != 0.0 {
+            return Err(float_range("value out of range: overflow"));
+        }
+        return Err(float_range("value out of range: underflow"));
+    }
+    if result == 0.0 {
+        return Err(float_range("value out of range: underflow"));
+    }
+    Ok(Datum::Float8(result))
+}
+
+/// `lgamma(float8)`.
+fn lgamma_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = float8_arg(args, 0)?;
+    let result = lgamma_value(value);
+    if result.is_infinite() && !value.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    Ok(Datum::Float8(result))
 }
 
 /// Converts a numeric to `f64` without failing on special values.

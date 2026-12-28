@@ -10,7 +10,7 @@ use rusty_encoding::{
     to_ascii as encode_to_ascii, upper as fold_upper,
 };
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_BOOL, OID_BYTEA, OID_INT4, OID_TEXT};
+use rusty_types::oid::{OID_BOOL, OID_BYTEA, OID_INT4, OID_INT8, OID_TEXT};
 
 use crate::codec;
 use crate::error::FuncError;
@@ -197,6 +197,8 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "sha256", &[OID_BYTEA], OID_BYTEA, true, sha256)?;
     scalar(registry, "sha384", &[OID_BYTEA], OID_BYTEA, true, sha384)?;
     scalar(registry, "sha512", &[OID_BYTEA], OID_BYTEA, true, sha512)?;
+    scalar(registry, "crc32", &[OID_BYTEA], OID_INT8, true, crc32)?;
+    scalar(registry, "crc32c", &[OID_BYTEA], OID_INT8, true, crc32c)?;
     scalar(
         registry,
         "encode",
@@ -548,6 +550,34 @@ fn sha384(args: &[Datum]) -> Result<Datum, FuncError> {
 /// `sha512(bytea)`.
 fn sha512(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Bytea(sha2::sha512(bytea_arg(args, 0)?).to_vec()))
+}
+
+/// Computes a reflected CRC-32 with the given polynomial.
+fn crc32_with_polynomial(data: &[u8], polynomial: u32) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ polynomial;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc ^ 0xffff_ffff
+}
+
+/// `crc32(bytea)`: CRC-32 (IEEE, reflected polynomial `0xEDB88320`).
+fn crc32(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = crc32_with_polynomial(bytea_arg(args, 0)?, 0xedb8_8320);
+    Ok(Datum::Int8(i64::from(value)))
+}
+
+/// `crc32c(bytea)`: CRC-32C (Castagnoli, reflected polynomial `0x82F63B78`).
+fn crc32c(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = crc32_with_polynomial(bytea_arg(args, 0)?, 0x82f6_3b78);
+    Ok(Datum::Int8(i64::from(value)))
 }
 
 /// Official PostgreSQL encoding names indexed by encoding number.
