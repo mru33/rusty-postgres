@@ -293,6 +293,11 @@ pub fn default_column_name(expr: &Expr) -> String {
             .map(|part| part.value.clone())
             .unwrap_or_else(|| "?column?".to_owned()),
         ExprKind::Literal(rusty_sql::ast::Literal::Boolean(_)) => "bool".to_owned(),
+        ExprKind::CurrentDate => "current_date".to_owned(),
+        ExprKind::CurrentTime(_) => "current_time".to_owned(),
+        ExprKind::CurrentTimestamp(_) => "current_timestamp".to_owned(),
+        ExprKind::LocalTime(_) => "localtime".to_owned(),
+        ExprKind::LocalTimestamp(_) => "localtimestamp".to_owned(),
         _ => "?column?".to_owned(),
     }
 }

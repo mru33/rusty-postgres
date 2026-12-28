@@ -2367,6 +2367,45 @@ impl<'a> Parser<'a> {
                     span: token.span,
                 })
             }
+            TokenKind::Keyword(Keyword::CurrentDate) => {
+                self.advance();
+                Ok(Expr {
+                    kind: ExprKind::CurrentDate,
+                    span: self.span_from(start),
+                })
+            }
+            TokenKind::Keyword(Keyword::CurrentTime) => {
+                self.advance();
+                let precision = self.parse_datetime_precision()?;
+                Ok(Expr {
+                    kind: ExprKind::CurrentTime(precision),
+                    span: self.span_from(start),
+                })
+            }
+            TokenKind::Keyword(Keyword::CurrentTimestamp) => {
+                self.advance();
+                let precision = self.parse_datetime_precision()?;
+                Ok(Expr {
+                    kind: ExprKind::CurrentTimestamp(precision),
+                    span: self.span_from(start),
+                })
+            }
+            TokenKind::Keyword(Keyword::LocalTime) => {
+                self.advance();
+                let precision = self.parse_datetime_precision()?;
+                Ok(Expr {
+                    kind: ExprKind::LocalTime(precision),
+                    span: self.span_from(start),
+                })
+            }
+            TokenKind::Keyword(Keyword::LocalTimestamp) => {
+                self.advance();
+                let precision = self.parse_datetime_precision()?;
+                Ok(Expr {
+                    kind: ExprKind::LocalTimestamp(precision),
+                    span: self.span_from(start),
+                })
+            }
             TokenKind::Keyword(Keyword::Case) => self.parse_case(),
             TokenKind::Keyword(Keyword::Cast) => {
                 self.advance();
@@ -2494,6 +2533,35 @@ impl<'a> Parser<'a> {
             }
             _ => Err(self.syntax_error()),
         }
+    }
+
+    /// Parses the optional fractional-seconds precision `(p)` of a datetime
+    /// value expression such as `CURRENT_TIMESTAMP(3)`.
+    fn parse_datetime_precision(&mut self) -> Result<Option<u32>, ParseError> {
+        if !self.eat_punct(Punct::LeftParen) {
+            return Ok(None);
+        }
+        let token = self.peek().clone();
+        let TokenKind::Number(text) = &token.kind else {
+            return Err(self.syntax_error());
+        };
+        let precision: u32 = text.parse().map_err(|_| {
+            ParseError::new(
+                "precision must be an integer between 0 and 6",
+                token.span.start,
+                token.describe(),
+            )
+        })?;
+        if precision > 6 {
+            return Err(ParseError::new(
+                format!("precision {precision} must be between 0 and 6"),
+                token.span.start,
+                token.describe(),
+            ));
+        }
+        self.advance();
+        self.expect_punct(Punct::RightParen)?;
+        Ok(Some(precision))
     }
 
     /// Parses an expression that starts with a keyword usable as an object or

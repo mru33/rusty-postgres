@@ -210,6 +210,16 @@ impl Deparser {
         self.out.push_str(&text);
     }
 
+    /// Emits a datetime value keyword with its optional precision modifier.
+    fn datetime_value(&mut self, keyword: &str, precision: Option<u32>) {
+        self.kw(keyword);
+        if let Some(precision) = precision {
+            self.push_char('(');
+            self.push(&precision.to_string());
+            self.push_char(')');
+        }
+    }
+
     // -- names and literals ------------------------------------------------
 
     fn ident(&mut self, ident: &Ident) {
@@ -438,6 +448,15 @@ impl Deparser {
                 }
             }
             ExprKind::Literal(literal) => self.literal(literal),
+            ExprKind::CurrentDate => self.kw("CURRENT_DATE"),
+            ExprKind::CurrentTime(precision) => self.datetime_value("CURRENT_TIME", *precision),
+            ExprKind::CurrentTimestamp(precision) => {
+                self.datetime_value("CURRENT_TIMESTAMP", *precision);
+            }
+            ExprKind::LocalTime(precision) => self.datetime_value("LOCALTIME", *precision),
+            ExprKind::LocalTimestamp(precision) => {
+                self.datetime_value("LOCALTIMESTAMP", *precision);
+            }
             ExprKind::Parameter(index) => {
                 self.push_char('$');
                 self.push(&index.to_string());

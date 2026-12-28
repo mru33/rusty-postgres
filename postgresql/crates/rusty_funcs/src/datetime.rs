@@ -33,6 +33,51 @@ const UNIX_TO_POSTGRES_SECONDS: i64 = 946_684_800;
 
 /// Registers date/time functions.
 pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
+    registry.register_builtin(
+        "current_date",
+        &[],
+        OID_DATE,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(current_date),
+    )?;
+    registry.register_builtin(
+        "current_time",
+        &[],
+        OID_TIMETZ,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(current_time),
+    )?;
+    registry.register_builtin(
+        "current_timestamp",
+        &[],
+        OID_TIMESTAMPTZ,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(current_timestamp),
+    )?;
+    registry.register_builtin(
+        "localtime",
+        &[],
+        OID_TIME,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(localtime),
+    )?;
+    registry.register_builtin(
+        "localtimestamp",
+        &[],
+        OID_TIMESTAMP,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(localtimestamp),
+    )?;
     scalar(
         registry,
         "date_part",
@@ -1038,6 +1083,52 @@ fn age(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// `age(timestamp)`, measured from the current UTC date.
+/// Returns the current system time as microseconds since the PostgreSQL epoch
+/// (2000-01-01 00:00:00 UTC).
+fn current_timestamp_micros() -> Result<i64, FuncError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| FuncError::InvalidArgument("system time is before 1970".into()))?;
+    let unix_micros = i64::try_from(now.as_micros()).map_err(|_| FuncError::Overflow)?;
+    unix_micros
+        .checked_sub(UNIX_TO_POSTGRES_SECONDS * MICROS_PER_SECOND)
+        .ok_or(FuncError::Overflow)
+}
+
+/// `current_date`: today's date (UTC, matching the default session zone).
+fn current_date(_: &[Datum]) -> Result<Datum, FuncError> {
+    let timestamp = Timestamp::from_micros(current_timestamp_micros()?);
+    Ok(Datum::Date(timestamp.date()))
+}
+
+/// `current_time`: the current time with a UTC offset.
+fn current_time(_: &[Datum]) -> Result<Datum, FuncError> {
+    let timestamp = Timestamp::from_micros(current_timestamp_micros()?);
+    TimeTz::from_time(timestamp.time(), 0)
+        .map(Datum::TimeTz)
+        .map_err(timetz_error)
+}
+
+/// `current_timestamp`: the current instant with a UTC offset.
+fn current_timestamp(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::TimestampTz(TimestampTz::from_micros(
+        current_timestamp_micros()?,
+    )))
+}
+
+/// `localtime`: the current time without a time zone.
+fn localtime(_: &[Datum]) -> Result<Datum, FuncError> {
+    let timestamp = Timestamp::from_micros(current_timestamp_micros()?);
+    Ok(Datum::Time(timestamp.time()))
+}
+
+/// `localtimestamp`: the current instant without a time zone.
+fn localtimestamp(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Timestamp(Timestamp::from_micros(
+        current_timestamp_micros()?,
+    )))
+}
+
 fn age_now(args: &[Datum]) -> Result<Datum, FuncError> {
     let timestamp = timestamp_arg(args, 0)?;
     let now = SystemTime::now()

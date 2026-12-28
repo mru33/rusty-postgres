@@ -64,6 +64,13 @@ impl Value {
 pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
     match &expr.kind {
         ExprKind::Literal(literal) => eval_literal(literal),
+        // The optional fractional-seconds precision is accepted by the parser
+        // but not applied to the value, which keeps full microsecond precision.
+        ExprKind::CurrentDate => eval_function(state, "current_date", &[]),
+        ExprKind::CurrentTime(_) => eval_function(state, "current_time", &[]),
+        ExprKind::CurrentTimestamp(_) => eval_function(state, "current_timestamp", &[]),
+        ExprKind::LocalTime(_) => eval_function(state, "localtime", &[]),
+        ExprKind::LocalTimestamp(_) => eval_function(state, "localtimestamp", &[]),
         ExprKind::ColumnRef(reference) => {
             if reference.parts.len() != 1 {
                 return Err(DbError::undefined_column(
