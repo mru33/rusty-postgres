@@ -12,6 +12,9 @@
 //! | [`FuncError::SmallintOverflow`] | `22003` | `numeric_value_out_of_range` |
 //! | [`FuncError::BigintOverflow`] | `22003` | `numeric_value_out_of_range` |
 //! | [`FuncError::InvalidArgument`] | `22023` | `invalid_parameter_value` |
+//! | [`FuncError::InvalidArgumentForPowerFunction`] | `2201F` | `invalid_argument_for_power_function` |
+//! | [`FuncError::InvalidArgumentForLogarithm`] | `2201E` | `invalid_argument_for_logarithm` |
+//! | [`FuncError::OutOfRange`] | `22003` | `numeric_value_out_of_range` |
 //! | [`FuncError::Unsupported`] | `0A000` | `feature_not_supported` |
 
 use std::error::Error;
@@ -49,6 +52,21 @@ pub enum FuncError {
     /// The string is the user-facing message, already in PostgreSQL's
     /// wording where one exists.
     InvalidArgument(String),
+    /// An argument to a power function is outside the accepted domain
+    /// (`2201F`).
+    ///
+    /// The string is the user-facing message.
+    InvalidArgumentForPowerFunction(String),
+    /// An argument to a logarithm function is outside the accepted domain
+    /// (`2201E`).
+    ///
+    /// The string is the user-facing message.
+    InvalidArgumentForLogarithm(String),
+    /// A numeric or floating-point result is outside the representable range
+    /// (`22003`).
+    ///
+    /// The string is the user-facing message.
+    OutOfRange(String),
     /// A referenced type or enum definition does not exist.
     ///
     /// The string is the user-facing message.
@@ -74,6 +92,9 @@ impl FuncError {
             Self::DivisionByZero => "22012",
             Self::Overflow | Self::SmallintOverflow | Self::BigintOverflow => "22003",
             Self::InvalidArgument(_) => "22023",
+            Self::InvalidArgumentForPowerFunction(_) => "2201F",
+            Self::InvalidArgumentForLogarithm(_) => "2201E",
+            Self::OutOfRange(_) => "22003",
             Self::UndefinedType(_) => "42704",
             Self::Unsupported(_) => "0A000",
             Self::InvalidTextRepresentation(_) => "22P02",
@@ -109,7 +130,10 @@ impl fmt::Display for FuncError {
             Self::Overflow => f.write_str("integer out of range"),
             Self::SmallintOverflow => f.write_str("smallint out of range"),
             Self::BigintOverflow => f.write_str("bigint out of range"),
-            Self::InvalidArgument(message) => f.write_str(message),
+            Self::InvalidArgument(message)
+            | Self::InvalidArgumentForPowerFunction(message)
+            | Self::InvalidArgumentForLogarithm(message)
+            | Self::OutOfRange(message) => f.write_str(message),
             Self::UndefinedType(message) => f.write_str(message),
             Self::Unsupported(message) => f.write_str(message),
             Self::InvalidTextRepresentation(message)

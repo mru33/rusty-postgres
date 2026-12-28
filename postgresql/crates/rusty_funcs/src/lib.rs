@@ -30,8 +30,10 @@
 //! comparison, network address functions, array manipulation, text search,
 //! money arithmetic and XML validation are built on `rusty_types`' value
 //! types. Statistical, ordered-set, bitwise and JSON aggregates are provided
-//! by [`AggregateState`], alongside mathematical helpers such as `gcd`,
-//! `factorial`, `width_bucket`, `degrees` and `radians`. JSONPath evaluation,
+//! by [`AggregateState`], alongside the standard mathematical functions
+//! (`abs`, rounding, `sqrt`, `cbrt`, `exp`, `ln`, `log`, `power`, `sign`,
+//! `scale`, `pi`, trigonometric and hyperbolic functions) and helpers such as
+//! `gcd`, `factorial`, `width_bucket`, `degrees` and `radians`. JSONPath evaluation,
 //! type-input validation, type-name introspection, series generation and a
 //! seeded pseudo-random generator complete the built-in set, together with
 //! JSON constructors, human-readable size formatting and `pg_lsn`/`xid8`
