@@ -100,7 +100,7 @@ impl InvalidationMessage {
 }
 
 /// A cached catalog entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CacheEntry {
     /// A cached namespace.
     Namespace(Namespace),

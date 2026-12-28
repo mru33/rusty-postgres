@@ -495,7 +495,7 @@ impl PartitionBound {
 ///
 /// Mirrors the parts of a `pg_class` row that the in-memory catalog needs,
 /// plus its `pg_attribute` columns.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Relation {
     /// Relation OID (`pg_class.oid`).
     pub oid: Oid,
@@ -531,6 +531,10 @@ pub struct Relation {
     /// Whether row-level security also applies to the owner
     /// (`pg_class.relforcerowsecurity`).
     pub force_row_security: bool,
+    /// Estimated number of pages (`pg_class.relpages`).
+    pub relpages: i32,
+    /// Estimated number of live rows (`pg_class.reltuples`).
+    pub reltuples: f32,
 }
 
 impl Relation {
@@ -563,6 +567,8 @@ impl Relation {
             partition_key: None,
             row_security: false,
             force_row_security: false,
+            relpages: 0,
+            reltuples: -1.0,
         })
     }
 

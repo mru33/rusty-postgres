@@ -124,8 +124,9 @@ const RELATIONS_MAGIC: &[u8; 8] = b"RUSTYREL";
 /// Version of the relation metadata layout.
 ///
 /// Version 2 adds inheritance and partition records; version 3 adds the
-/// row-security flags; older files are still read for compatibility.
-const RELATIONS_VERSION: u32 = 3;
+/// row-security flags; version 4 adds `relpages` and `reltuples`; older files
+/// are still read for compatibility.
+const RELATIONS_VERSION: u32 = 4;
 
 /// Maximum number of live rows read per relation when `ANALYZE` builds
 /// statistics. Larger relations are sampled from the first rows up to this cap.
@@ -3700,8 +3701,8 @@ impl EngineInner {
             Statement::AlterTable(alter) => self.alter_table(alter, snapshot, xid, command_id),
             Statement::Truncate(truncate) => self.truncate(truncate, snapshot, xid, command_id),
             Statement::Lock(lock) => self.lock_table(lock),
-            Statement::Vacuum(vacuum) => self.vacuum(vacuum, snapshot, xid),
-            Statement::Analyze(analyze) => self.analyze(analyze, snapshot, xid),
+            Statement::Vacuum(vacuum) => self.vacuum(vacuum, snapshot, xid, command_id),
+            Statement::Analyze(analyze) => self.analyze(analyze, snapshot, xid, command_id),
             Statement::Cluster(cluster) => self.cluster(cluster),
             Statement::Reindex(reindex) => self.reindex_stmt(reindex, snapshot, xid),
             Statement::Comment(comment) => self.comment(comment, snapshot, xid, command_id),
@@ -8235,6 +8236,7 @@ impl EngineInner {
         analyze: &AnalyzeStmt,
         snapshot: &Snapshot,
         xid: TransactionId,
+        command_id: CommandId,
     ) -> Result<QueryResult, DbError> {
         let oids = self.target_relation_oids(&analyze.tables)?;
         let mut analyzed = false;
@@ -8247,10 +8249,11 @@ impl EngineInner {
             if relation.is_system() {
                 continue;
             }
-            self.analyze_relation_statistics(oid, snapshot, xid)?;
+            self.analyze_relation_statistics(oid, snapshot, xid, command_id)?;
             analyzed = true;
         }
         if analyzed {
+            self.persist_relations()?;
             self.persist_ddl()?;
         }
         Ok(QueryResult::command("ANALYZE"))
@@ -8263,6 +8266,7 @@ impl EngineInner {
         oid: Oid,
         snapshot: &Snapshot,
         xid: TransactionId,
+        command_id: CommandId,
     ) -> Result<(), DbError> {
         let relation = self
             .catalog
@@ -8281,9 +8285,25 @@ impl EngineInner {
             .map(|(values, _, _)| values.as_slice())
             .collect();
         let statistics = RelationStatistics::from_sample(&attnums, &sample, row_count);
+        let width = f64::from(rusty_planner::cost::tuple_width(&relation));
+        let pages = ((statistics.row_count as f64 * width)
+            / rusty_planner::cost::BLOCK_SIZE)
+            .ceil()
+            .max(1.0);
+        let mut updated = relation;
+        updated.reltuples = statistics.row_count as f32;
+        updated.relpages = if pages >= f64::from(i32::MAX) {
+            i32::MAX
+        } else {
+            pages as i32
+        };
+        self.catalog
+            .replace_relation(updated)
+            .map_err(catalog_error)?;
         self.catalog
             .set_relation_statistics(oid, statistics.clone());
         self.ddl.relation_statistics.insert(oid.value(), statistics);
+        self.update_class_row(oid, snapshot, xid, command_id)?;
         Ok(())
     }
 
@@ -8341,6 +8361,7 @@ impl EngineInner {
         vacuum: &VacuumStmt,
         snapshot: &Snapshot,
         xid: TransactionId,
+        command_id: CommandId,
     ) -> Result<QueryResult, DbError> {
         let oids = self.target_relation_oids(&vacuum.tables)?;
         let oldest_xmin = self
@@ -8400,11 +8421,12 @@ impl EngineInner {
                 }
             }
             if vacuum.analyze {
-                self.analyze_relation_statistics(oid, snapshot, xid)?;
+                self.analyze_relation_statistics(oid, snapshot, xid, command_id)?;
                 analyzed = true;
             }
         }
         if analyzed {
+            self.persist_relations()?;
             self.persist_ddl()?;
         }
         Ok(QueryResult::command("VACUUM"))
@@ -8780,6 +8802,8 @@ impl EngineInner {
                 ("relispartition", Datum::Bool(relation.is_partition())),
                 ("relrowsecurity", Datum::Bool(relation.row_security)),
                 ("relforcerowsecurity", Datum::Bool(relation.force_row_security)),
+                ("relpages", Datum::Int4(relation.relpages)),
+                ("reltuples", Datum::Float4(relation.reltuples)),
                 (
                     "relpartbound",
                     relation
@@ -18913,6 +18937,11 @@ impl EngineInner {
             put_str(&mut payload, &relation.name);
             payload.push(u8::from(relation.row_security));
             payload.push(u8::from(relation.force_row_security));
+            put_u32(
+                &mut payload,
+                u32::from_ne_bytes(relation.relpages.to_ne_bytes()),
+            );
+            put_u32(&mut payload, relation.reltuples.to_bits());
             for attribute in &relation.columns {
                 payload.push(b'A');
                 put_u32(&mut payload, relation.oid.value());
@@ -22948,6 +22977,8 @@ fn merge_stored_relation(catalog: &mut Catalog, stored: &Relation) -> Result<(),
     merged.owner = stored.owner;
     merged.row_security = stored.row_security;
     merged.force_row_security = stored.force_row_security;
+    merged.relpages = stored.relpages;
+    merged.reltuples = stored.reltuples;
     catalog.replace_relation(merged).map_err(catalog_error)?;
     Ok(())
 }
@@ -23060,6 +23091,10 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
                 if version >= 3 {
                     relation.row_security = reader.u8()? != 0;
                     relation.force_row_security = reader.u8()? != 0;
+                }
+                if version >= 4 {
+                    relation.relpages = i32::from_ne_bytes(reader.u32()?.to_ne_bytes());
+                    relation.reltuples = f32::from_bits(reader.u32()?);
                 }
                 relations.insert(oid, relation);
             }
