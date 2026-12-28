@@ -62,6 +62,20 @@ impl SessionState {
         self.stats.as_deref()
     }
 
+    /// Returns the effective role name for the current statement.
+    ///
+    /// `SET ROLE` updates the `role` GUC; `none` (or an empty value) falls
+    /// back to the authenticated session user.
+    #[must_use]
+    pub fn effective_user(&self) -> String {
+        match self.gucs.get("role") {
+            Some(role) if !role.is_empty() && !role.eq_ignore_ascii_case("none") => {
+                role.to_owned()
+            }
+            _ => self.user.clone(),
+        }
+    }
+
     /// Whether the session is inside a failed transaction block.
     #[must_use]
     pub fn failed(&self) -> bool {

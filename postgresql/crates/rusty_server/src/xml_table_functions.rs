@@ -59,9 +59,12 @@ struct Context<'a> {
     session_id: i32,
     /// Current database name.
     database: &'a str,
+    /// Current effective role name.
+    user: &'a str,
 }
 
 /// Replaces `*_to_xml*` calls whose arguments are constants with XML literals.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_statement(
     engine: &mut EngineInner,
     statement: &mut Statement,
@@ -70,6 +73,7 @@ pub(crate) fn expand_statement(
     batch_size: usize,
     session_id: i32,
     database: &str,
+    user: &str,
 ) -> Result<(), DbError> {
     let mut context = Context {
         engine,
@@ -78,6 +82,7 @@ pub(crate) fn expand_statement(
         batch_size,
         session_id,
         database,
+        user,
     };
     crate::user_functions::walk_statement_mut(statement, &mut |expr| {
         let ExprKind::Function(call) = &expr.kind else {
@@ -391,6 +396,7 @@ impl Context<'_> {
             self.xid,
             self.batch_size,
             self.session_id,
+            self.user,
         )
     }
 
