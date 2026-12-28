@@ -15,6 +15,8 @@
 //! | [`FuncError::InvalidArgumentForPowerFunction`] | `2201F` | `invalid_argument_for_power_function` |
 //! | [`FuncError::InvalidArgumentForLogarithm`] | `2201E` | `invalid_argument_for_logarithm` |
 //! | [`FuncError::OutOfRange`] | `22003` | `numeric_value_out_of_range` |
+//! | [`FuncError::NullValueNotAllowed`] | `23502` | `not_null_violation` |
+//! | [`FuncError::DuplicateJsonObjectKey`] | `22033` | `duplicate_json_object_key_value` |
 //! | [`FuncError::Unsupported`] | `0A000` | `feature_not_supported` |
 
 use std::error::Error;
@@ -71,6 +73,15 @@ pub enum FuncError {
     ///
     /// The string is the user-facing message.
     UndefinedType(String),
+    /// A value required to be non-null was null (`23502`).
+    ///
+    /// The string is the user-facing message.
+    NullValueNotAllowed(String),
+    /// A JSON object constructor or aggregate received a duplicate key
+    /// (`22033`).
+    ///
+    /// The string is the user-facing message.
+    DuplicateJsonObjectKey(String),
     /// The requested feature is recognized but not implemented.
     Unsupported(String),
     /// Text could not be parsed as the requested type (`22P02`).
@@ -96,6 +107,8 @@ impl FuncError {
             Self::InvalidArgumentForLogarithm(_) => "2201E",
             Self::OutOfRange(_) => "22003",
             Self::UndefinedType(_) => "42704",
+            Self::NullValueNotAllowed(_) => "23502",
+            Self::DuplicateJsonObjectKey(_) => "22033",
             Self::Unsupported(_) => "0A000",
             Self::InvalidTextRepresentation(_) => "22P02",
             Self::InvalidDatetimeFormat(_) => "22007",
@@ -133,7 +146,9 @@ impl fmt::Display for FuncError {
             Self::InvalidArgument(message)
             | Self::InvalidArgumentForPowerFunction(message)
             | Self::InvalidArgumentForLogarithm(message)
-            | Self::OutOfRange(message) => f.write_str(message),
+            | Self::OutOfRange(message)
+            | Self::NullValueNotAllowed(message)
+            | Self::DuplicateJsonObjectKey(message) => f.write_str(message),
             Self::UndefinedType(message) => f.write_str(message),
             Self::Unsupported(message) => f.write_str(message),
             Self::InvalidTextRepresentation(message)

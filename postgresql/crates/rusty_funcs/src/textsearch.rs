@@ -3,7 +3,8 @@
 use rusty_types::datum::Datum;
 use rusty_types::json::JsonValue;
 use rusty_types::oid::{
-    OID_BOOL, OID_FLOAT4, OID_INT4, OID_JSON, OID_JSONB, OID_TEXT, OID_TSQUERY, OID_TSVECTOR,
+    OID_BOOL, OID_CHAR_ARRAY, OID_FLOAT4, OID_INT4, OID_JSON, OID_JSONB, OID_TEXT, OID_TSQUERY,
+    OID_TSVECTOR,
 };
 use rusty_types::tsquery::{
     TsQuery, TsQueryLexeme, phraseto_tsquery as phrase_query, plainto_tsquery as plain_query,
@@ -227,6 +228,38 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_TSVECTOR,
         true,
         ts_delete,
+    )?;
+    scalar(
+        registry,
+        "ts_filter",
+        &[OID_TSVECTOR, OID_CHAR_ARRAY],
+        OID_TSVECTOR,
+        true,
+        ts_filter,
+    )?;
+    scalar(
+        registry,
+        "ts_filter",
+        &[OID_TSVECTOR, OID_TEXT_ARRAY],
+        OID_TSVECTOR,
+        true,
+        ts_filter,
+    )?;
+    scalar(
+        registry,
+        "ts_stat",
+        &[OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        ts_stat,
+    )?;
+    scalar(
+        registry,
+        "ts_stat",
+        &[OID_TEXT, OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        ts_stat,
     )?;
     scalar(
         registry,
@@ -488,11 +521,7 @@ fn vector_concat(args: &[Datum]) -> Result<Datum, FuncError> {
 /// `setweight(tsvector, text)`.
 fn setweight(args: &[Datum]) -> Result<Datum, FuncError> {
     let vector = tsvector_arg(args, 0)?;
-    let text = text_arg(args, 1)?;
-    let weight =
-        text.chars().next().and_then(Weight::parse).ok_or_else(|| {
-            FuncError::InvalidArgument(format!("unrecognized weight: \"{text}\""))
-        })?;
+    let weight = parse_weight_letter(text_arg(args, 1)?)?;
     Ok(Datum::TsVector(vector.setweight(weight)))
 }
 
@@ -714,11 +743,7 @@ fn query_with_weight(query: &TsQuery, weight: Weight) -> TsQuery {
 /// `setweight(tsquery, text)`.
 fn setweight_query(args: &[Datum]) -> Result<Datum, FuncError> {
     let query = tsquery_arg(args, 0)?;
-    let text = text_arg(args, 1)?;
-    let weight =
-        text.chars().next().and_then(Weight::parse).ok_or_else(|| {
-            FuncError::InvalidArgument(format!("unrecognized weight: \"{text}\""))
-        })?;
+    let weight = parse_weight_letter(text_arg(args, 1)?)?;
     Ok(Datum::TsQuery(query_with_weight(query, weight)))
 }
 
@@ -751,6 +776,92 @@ fn tsvector_from_lexemes(lexemes: &[TsLexeme]) -> Result<TsVector, FuncError> {
         }
     }
     TsVector::parse(&literal).map_err(|error| FuncError::InvalidArgument(error.to_string()))
+}
+
+/// Parses a single weight letter, reporting PostgreSQL's error for an
+/// unrecognized weight.
+fn parse_weight_letter(text: &str) -> Result<Weight, FuncError> {
+    let character = text.chars().next();
+    match character.and_then(Weight::parse) {
+        Some(weight) => Ok(weight),
+        None => {
+            let character = character.unwrap_or('\0');
+            if character >= ' ' && character < '\u{7f}' {
+                Err(FuncError::InvalidArgument(format!(
+                    "unrecognized weight: \"{character}\""
+                )))
+            } else {
+                Err(FuncError::InvalidArgument(format!(
+                    "unrecognized weight: \"\\{:03o}\"",
+                    character as u32
+                )))
+            }
+        }
+    }
+}
+
+/// `ts_filter(tsvector, "char"[])`.
+fn ts_filter(args: &[Datum]) -> Result<Datum, FuncError> {
+    let vector = tsvector_arg(args, 0)?;
+    let items = match args.get(1) {
+        Some(Datum::Array(items)) => items,
+        other => return Err(wrong_type("\"char\"[]", other)),
+    };
+    let mut weights = [false; 4];
+    for item in items {
+        let weight = match item {
+            Datum::Null => {
+                return Err(FuncError::NullValueNotAllowed(
+                    "weight array may not contain nulls".into(),
+                ));
+            }
+            Datum::Text(text) => parse_weight_letter(text)?,
+            other => return Err(wrong_type("\"char\"", Some(other))),
+        };
+        weights[match weight {
+            Weight::A => 0,
+            Weight::B => 1,
+            Weight::C => 2,
+            Weight::D => 3,
+        }] = true;
+    }
+    let lexemes: Vec<TsLexeme> = vector
+        .lexemes()
+        .iter()
+        .filter_map(|lexeme| {
+            if lexeme.positions.is_empty() {
+                return None;
+            }
+            let positions: Vec<(u16, Weight)> = lexeme
+                .positions
+                .iter()
+                .copied()
+                .filter(|(_, weight)| {
+                    weights[match weight {
+                        Weight::A => 0,
+                        Weight::B => 1,
+                        Weight::C => 2,
+                        Weight::D => 3,
+                    }]
+                })
+                .collect();
+            if positions.is_empty() {
+                None
+            } else {
+                Some(TsLexeme {
+                    word: lexeme.word.clone(),
+                    positions,
+                })
+            }
+        })
+        .collect();
+    Ok(Datum::TsVector(TsVector::from_lexemes(lexemes)))
+}
+
+/// `ts_stat(text)` and `ts_stat(text, text)`: recognized but not implemented
+/// because it would execute a SQL query and return a set of records.
+fn ts_stat(_: &[Datum]) -> Result<Datum, FuncError> {
+    Err(FuncError::Unsupported("ts_stat is not supported".into()))
 }
 
 /// `ts_delete(tsvector, text)`.
