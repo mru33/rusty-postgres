@@ -45,6 +45,15 @@ pub enum LockTag {
         /// Offset within the block.
         offset: u16,
     },
+    /// One row identified by a storage-specific 64-bit row id.
+    Row {
+        /// Database OID.
+        database: u32,
+        /// Relation OID.
+        relation: u32,
+        /// Encoded heap tuple id or columnar row id.
+        row: u64,
+    },
     /// A transaction id.
     Transaction {
         /// The transaction.
@@ -86,6 +95,16 @@ impl LockTag {
         }
     }
 
+    /// A row lock tag keyed by a storage-specific row identifier.
+    #[must_use]
+    pub const fn row(database: u32, relation: u32, row: u64) -> Self {
+        Self::Row {
+            database,
+            relation,
+            row,
+        }
+    }
+
     /// A transaction lock tag.
     #[must_use]
     pub const fn transaction(xid: u32) -> Self {
@@ -117,7 +136,7 @@ impl LockTag {
     pub const fn locktype(self) -> &'static str {
         match self {
             Self::Relation { .. } => "relation",
-            Self::Tuple { .. } => "tuple",
+            Self::Tuple { .. } | Self::Row { .. } => "tuple",
             Self::Transaction { .. } => "transactionid",
             Self::VirtualXid { .. } => "virtualxid",
             Self::Advisory { .. } => "advisory",
@@ -128,7 +147,9 @@ impl LockTag {
     #[must_use]
     pub const fn database_oid(self) -> Option<u32> {
         match self {
-            Self::Relation { database, .. } | Self::Tuple { database, .. } => Some(database),
+            Self::Relation { database, .. }
+            | Self::Tuple { database, .. }
+            | Self::Row { database, .. } => Some(database),
             _ => None,
         }
     }
@@ -137,7 +158,9 @@ impl LockTag {
     #[must_use]
     pub const fn relation_oid(self) -> Option<u32> {
         match self {
-            Self::Relation { relation, .. } | Self::Tuple { relation, .. } => Some(relation),
+            Self::Relation { relation, .. }
+            | Self::Tuple { relation, .. }
+            | Self::Row { relation, .. } => Some(relation),
             _ => None,
         }
     }
@@ -183,6 +206,11 @@ impl LockTag {
                 block,
                 offset,
             } => format!("tuple ({block},{offset}) of relation {relation} of database {database}"),
+            Self::Row {
+                database,
+                relation,
+                row,
+            } => format!("row {row} of relation {relation} of database {database}"),
             Self::Transaction { xid } => format!("transaction {xid}"),
             Self::VirtualXid { pid, local } => {
                 format!("virtual transaction {local} of process {pid}")
@@ -206,7 +234,7 @@ impl LockTag {
     }
 
     fn is_tuple(&self) -> bool {
-        matches!(self, Self::Tuple { .. })
+        matches!(self, Self::Tuple { .. } | Self::Row { .. })
     }
 
     fn is_advisory(&self) -> bool {
