@@ -802,7 +802,7 @@ where
     }
 }
 
-fn walk_expr_mut<F>(expr: &mut Expr, visit: &mut F) -> Result<(), DbError>
+pub(crate) fn walk_expr_mut<F>(expr: &mut Expr, visit: &mut F) -> Result<(), DbError>
 where
     F: FnMut(&mut Expr) -> Result<(), DbError>,
 {

@@ -131,6 +131,7 @@ pub mod exec;
 pub mod guc;
 pub mod server;
 mod session;
+mod srf_target;
 pub mod state;
 mod stats;
 mod system_views;

@@ -6491,8 +6491,10 @@ impl EngineInner {
 
     /// Plans a statement with the session's indexes visible to the planner.
     fn plan(&self, statement: &Statement, session_id: i32) -> Result<Plan, DbError> {
-        let statement = &self.expand_statement_views(statement)?;
-        let statement = &self.rewrite_introspection_statement(statement);
+        let expanded = self.expand_statement_views(statement)?;
+        let mut rewritten = self.rewrite_introspection_statement(&expanded);
+        crate::srf_target::rewrite_statement(&mut rewritten)?;
+        let statement = &rewritten;
         let registry = self.index_registry();
         match self.temp_namespaces.get(&session_id) {
             Some(namespace) => {

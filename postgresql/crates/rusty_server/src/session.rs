@@ -2662,6 +2662,7 @@ fn needs_engine(statement: &Statement) -> bool {
         Statement::Select(select) => {
             select_needs_engine(select)
                 || crate::xml_table_functions::statement_uses_function(statement)
+                || crate::srf_target::statement_has_target_srf(statement)
         }
         _ => false,
     }
