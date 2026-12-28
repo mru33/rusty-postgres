@@ -543,17 +543,25 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         Implementation::Scalar(missing_value),
     )?;
 
-    // Backend control and administration stubs.
-    for name in ["pg_terminate_backend", "pg_cancel_backend"] {
-        registry.register_builtin(
-            name,
-            &[OID_INT4],
-            OID_BOOL,
-            FunctionKind::Scalar,
-            Volatility::Volatile,
-            true,
+    // Backend control and administration functions.
+    for (name, function) in [
+        (
+            "pg_terminate_backend",
             Implementation::Scalar(pg_terminate_backend),
-        )?;
+        ),
+        ("pg_cancel_backend", Implementation::Scalar(pg_cancel_backend)),
+    ] {
+        for args in [&[OID_INT4][..], &[OID_INT8][..]] {
+            registry.register_builtin(
+                name,
+                args,
+                OID_BOOL,
+                FunctionKind::Scalar,
+                Volatility::Volatile,
+                true,
+                function,
+            )?;
+        }
     }
     registry.register_builtin(
         "pg_terminate_backend",
@@ -961,10 +969,44 @@ fn missing_value(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Null)
 }
 
-/// `pg_terminate_backend(pid)` / `pg_cancel_backend(pid)`: no real backend
-/// signal is sent, and the request is reported as accepted.
-fn pg_terminate_backend(_: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Bool(true))
+/// Extracts a backend process id from an integer argument.
+fn backend_pid_arg(args: &[Datum]) -> Result<i32, FuncError> {
+    match args.first() {
+        Some(Datum::Int2(value)) => Ok(i32::from(*value)),
+        Some(Datum::Int4(value)) => Ok(*value),
+        Some(Datum::Int8(value)) => {
+            i32::try_from(*value).map_err(|_| FuncError::Overflow)
+        }
+        other => Err(wrong_type("integer", other)),
+    }
+}
+
+/// `pg_cancel_backend(pid)`: cancels the statement running in another
+/// backend through the session's backend-control provider.
+///
+/// Returns `false` when the process id does not belong to a live backend.
+/// Without an installed provider (for example a bare registry call) the
+/// request is reported as accepted.
+fn pg_cancel_backend(args: &[Datum]) -> Result<Datum, FuncError> {
+    let pid = backend_pid_arg(args)?;
+    let cancelled = session_context()
+        .and_then(|context| context.cancel_backend)
+        .map_or(true, |cancel| cancel(pid));
+    Ok(Datum::Bool(cancelled))
+}
+
+/// `pg_terminate_backend(pid)`: terminates another backend's connection
+/// through the session's backend-control provider.
+///
+/// Returns `false` when the process id does not belong to a live backend.
+/// Without an installed provider (for example a bare registry call) the
+/// request is reported as accepted.
+fn pg_terminate_backend(args: &[Datum]) -> Result<Datum, FuncError> {
+    let pid = backend_pid_arg(args)?;
+    let terminated = session_context()
+        .and_then(|context| context.terminate_backend)
+        .map_or(true, |terminate| terminate(pid));
+    Ok(Datum::Bool(terminated))
 }
 
 /// `pg_blocking_pids(pid)`: no lock manager is tracked, so no backend blocks

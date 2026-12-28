@@ -173,7 +173,7 @@ pub use oid_names::{OID_JSONB_ARRAY, OID_TEXT_ARRAY, type_name};
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};
 pub use sequence::{SequenceProvider, set_sequence_provider};
 pub use session_context::{
-    NotifyProvider, SessionContext, data_directory, is_cancelled, session_context,
+    BackendControl, NotifyProvider, SessionContext, data_directory, is_cancelled, session_context,
     set_cancel_flag, set_data_directory, set_session_context,
 };
 pub use stats::{
