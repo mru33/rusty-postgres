@@ -58,6 +58,9 @@ pub enum SqlState {
     UndefinedFunction,
     /// `42809`: an object is of the wrong kind for the requested operation.
     WrongObjectType,
+    /// `22P02`: malformed text representation, for example invalid JSON or a
+    /// malformed literal cast.
+    InvalidTextRepresentation,
     /// `22023`: a function argument value is invalid.
     InvalidParameterValue,
     /// `0A000`: the feature is not implemented by this planner.
@@ -84,6 +87,7 @@ impl SqlState {
             Self::UndefinedObject => "42704",
             Self::UndefinedFunction => "42883",
             Self::WrongObjectType => "42809",
+            Self::InvalidTextRepresentation => "22P02",
             Self::InvalidParameterValue => "22023",
             Self::FeatureNotSupported => "0A000",
             Self::SyntaxError => "42601",
@@ -107,6 +111,7 @@ impl SqlState {
             Self::UndefinedObject => "undefined_object",
             Self::UndefinedFunction => "undefined_function",
             Self::WrongObjectType => "wrong_object_type",
+            Self::InvalidTextRepresentation => "invalid_text_representation",
             Self::InvalidParameterValue => "invalid_parameter_value",
             Self::FeatureNotSupported => "feature_not_supported",
             Self::SyntaxError => "syntax_error",

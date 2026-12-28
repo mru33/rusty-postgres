@@ -32,6 +32,9 @@ use rusty_sql::ast::{
     SelectBody, SelectItem, SelectItemKind, SelectStmt, Statement, TypeName,
 };
 use rusty_types::datum::Datum;
+use rusty_types::json::JsonValue;
+use rusty_types::jsonb::Jsonb;
+use rusty_types::jsonpath::JsonPath;
 use rusty_types::oid::{
     OID_BIT, OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_DATEMULTIRANGE, OID_DATERANGE,
     OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT4MULTIRANGE, OID_INT4RANGE,
@@ -1743,6 +1746,19 @@ fn analyze_from_functions(
             span,
         );
     }
+    if functions.len() == 1
+        && let ExprKind::JsonTable(table) = &functions[0].kind
+    {
+        return analyze_json_table_from(
+            catalog,
+            table,
+            with_ordinality,
+            alias,
+            rtable,
+            outer,
+            span,
+        );
+    }
     let mut analyzed_functions = Vec::with_capacity(functions.len());
     {
         let mut levels: Vec<&[RangeTblEntry]> = Vec::with_capacity(outer.len() + 1);
@@ -1750,8 +1766,13 @@ fn analyze_from_functions(
         levels.extend_from_slice(outer);
         for expression in functions {
             let ExprKind::Function(call) = &expression.kind else {
+                let feature = if matches!(expression.kind, ExprKind::JsonTable(_)) {
+                    "JSON_TABLE in ROWS FROM"
+                } else {
+                    "set-returning functions in FROM"
+                };
                 return Err(PlannerError::Unsupported {
-                    feature: "set-returning functions in FROM".to_owned(),
+                    feature: feature.to_owned(),
                     position: position(expression.span),
                 });
             };
@@ -1870,6 +1891,562 @@ fn analyze_from_functions(
     }
     push_rte(rtable, rte, position(span))?;
     Ok(JoinTree::RangeTblRef(index))
+}
+
+/// Adds a `VALUES`-backed subquery range-table entry with the given output
+/// columns and rows.
+fn add_values_subquery_rte(
+    rtable: &mut Vec<RangeTblEntry>,
+    default_alias: String,
+    columns: &[(String, u32)],
+    rows: &[Vec<Datum>],
+    alias: &Option<Alias>,
+    span: Span,
+) -> Result<JoinTree, PlannerError> {
+    let target_list: Vec<TargetEntry> = columns
+        .iter()
+        .enumerate()
+        .map(|(offset, (name, type_oid))| TargetEntry {
+            resno: offset + 1,
+            name: name.clone(),
+            expr: Expr::Var(Var {
+                varno: 1,
+                varattno: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+                relation: String::new(),
+                name: name.clone(),
+                var_type: *type_oid,
+                varlevelsup: 0,
+            }),
+        })
+        .collect();
+    let mut value_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut constants = Vec::with_capacity(row.len());
+        for (value, (_, type_oid)) in row.iter().zip(columns) {
+            constants.push(datum_to_const_expr(value, *type_oid)?);
+        }
+        value_rows.push(constants);
+    }
+    let subquery = SelectQuery {
+        rtable: Vec::new(),
+        jointree: JoinTree::Empty,
+        target_list,
+        where_clause: None,
+        group_by: Vec::new(),
+        grouping_sets: Vec::new(),
+        having: None,
+        sort_clause: Vec::new(),
+        limit: None,
+        offset: None,
+        distinct: false,
+        distinct_on: Vec::new(),
+        set_op: None,
+        values: Some(value_rows),
+        ctes: Vec::new(),
+    };
+    let index = rtable.len() + 1;
+    let resolved_columns: Vec<ResolvedColumn> = columns
+        .iter()
+        .enumerate()
+        .map(|(offset, (name, type_oid))| ResolvedColumn {
+            name: name.clone(),
+            attnum: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+            type_oid: *type_oid,
+            not_null: false,
+            hidden_from_star: false,
+        })
+        .collect();
+    let mut rte = RangeTblEntry {
+        rte_index: index,
+        alias: default_alias.clone(),
+        relation_name: default_alias,
+        namespace_name: String::new(),
+        relation_oid: rusty_catalog::Oid::INVALID,
+        relkind: RelKind::Table,
+        columns: resolved_columns,
+        subquery: Some(Box::new(subquery)),
+        cte: None,
+        function: None,
+    };
+    if let Some(alias) = alias {
+        apply_alias(&mut rte, alias)?;
+    }
+    sync_subquery_column_names(&mut rte);
+    push_rte(rtable, rte, position(span))?;
+    Ok(JoinTree::RangeTblRef(index))
+}
+
+/// One resolved column of a `JSON_TABLE` `COLUMNS` clause.
+struct JsonTableColumnPlan {
+    /// Column name.
+    name: String,
+    /// Output type OID.
+    type_oid: u32,
+    /// Whether this is a `FOR ORDINALITY` column.
+    ordinality: bool,
+    /// The column path, absent for `FOR ORDINALITY` columns.
+    path: Option<JsonPath>,
+    /// The `ON EMPTY` behavior.
+    on_empty: Option<JsonBehaviorKind>,
+    /// The `ON ERROR` behavior.
+    on_error: Option<JsonBehaviorKind>,
+    /// The evaluated `DEFAULT` expression for `ON EMPTY`.
+    default_empty: Option<Datum>,
+    /// The evaluated `DEFAULT` expression for `ON ERROR`.
+    default_error: Option<Datum>,
+}
+
+/// The outcome of evaluating one `JSON_TABLE` column path.
+enum JsonTableColumnOutcome {
+    /// A concrete SQL value.
+    Value(Datum),
+    /// The path matched no item.
+    Empty,
+    /// Path evaluation or value conversion failed.
+    Error {
+        /// User-facing error message.
+        message: String,
+        /// SQLSTATE to report for `ERROR ON ERROR`.
+        sqlstate: SqlState,
+    },
+}
+
+/// Maps a raw SQL/JSON behavior kind to the function-layer behavior kind.
+const fn json_behavior_kind(kind: sql::JsonBehaviorKind) -> JsonBehaviorKind {
+    match kind {
+        sql::JsonBehaviorKind::Error => JsonBehaviorKind::Error,
+        sql::JsonBehaviorKind::Null => JsonBehaviorKind::Null,
+        sql::JsonBehaviorKind::Default => JsonBehaviorKind::Default,
+        sql::JsonBehaviorKind::Empty => JsonBehaviorKind::Empty,
+        sql::JsonBehaviorKind::EmptyArray => JsonBehaviorKind::EmptyArray,
+        sql::JsonBehaviorKind::EmptyObject => JsonBehaviorKind::EmptyObject,
+        sql::JsonBehaviorKind::True => JsonBehaviorKind::True,
+        sql::JsonBehaviorKind::False => JsonBehaviorKind::False,
+        sql::JsonBehaviorKind::Unknown => JsonBehaviorKind::Unknown,
+    }
+}
+
+/// Evaluates the `DEFAULT` expression of a column-level JSON behavior.
+fn eval_json_table_default(
+    behavior: &Option<sql::JsonBehavior>,
+    ctx: &Ctx<'_>,
+    type_oid: u32,
+    column_name: &str,
+) -> Result<Option<Datum>, PlannerError> {
+    let Some(behavior) = behavior else {
+        return Ok(None);
+    };
+    let Some(expr) = &behavior.expr else {
+        return Ok(None);
+    };
+    let analyzed = analyze_expr(expr, ctx, false)?;
+    let Some(value) = eval_constant_expression(&analyzed)? else {
+        return Err(PlannerError::Unsupported {
+            feature: format!("non-constant DEFAULT for JSON_TABLE column \"{column_name}\""),
+            position: position(expr.span),
+        });
+    };
+    if value.is_null() || value.type_oid() == type_oid {
+        Ok(Some(value))
+    } else {
+        rusty_funcs::cast(&value, type_oid)
+            .map(Some)
+            .map_err(|error| json_table_function_error(error, position(expr.span)))
+    }
+}
+
+/// Maps a function-layer error to a planner error with its SQLSTATE.
+fn json_table_function_error(
+    error: rusty_funcs::FuncError,
+    position: Option<usize>,
+) -> PlannerError {
+    let sqlstate = match &error {
+        rusty_funcs::FuncError::InvalidArgument(_) => SqlState::InvalidParameterValue,
+        rusty_funcs::FuncError::InvalidTextRepresentation(_) => {
+            SqlState::InvalidTextRepresentation
+        }
+        rusty_funcs::FuncError::UndefinedCast { .. } => SqlState::DatatypeMismatch,
+        rusty_funcs::FuncError::UndefinedFunction { .. } => SqlState::UndefinedFunction,
+        rusty_funcs::FuncError::Runtime { sqlstate, .. } if *sqlstate == "22P02" => {
+            SqlState::InvalidTextRepresentation
+        }
+        rusty_funcs::FuncError::Runtime { sqlstate, .. } if *sqlstate == "22023" => {
+            SqlState::InvalidParameterValue
+        }
+        rusty_funcs::FuncError::Runtime { sqlstate, .. } if *sqlstate == "42804" => {
+            SqlState::DatatypeMismatch
+        }
+        _ => SqlState::FeatureNotSupported,
+    };
+    PlannerError::Message {
+        sqlstate,
+        message: error.to_string(),
+        position,
+    }
+}
+
+/// Parses the `JSON_TABLE` context value.
+///
+/// Returns `Ok(None)` for SQL `NULL`.
+fn json_table_context(
+    value: &Datum,
+    position: Option<usize>,
+) -> Result<Option<Jsonb>, PlannerError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let text = match value {
+        Datum::Json(text) | Datum::Jsonb(text) | Datum::Text(text) => text,
+        other => {
+            return Err(PlannerError::Message {
+                sqlstate: SqlState::InvalidParameterValue,
+                message: format!("expected json or jsonb, got {}", other.type_name()),
+                position,
+            });
+        }
+    };
+    Jsonb::parse(text).map(Some).map_err(|_| PlannerError::Message {
+        sqlstate: SqlState::InvalidParameterValue,
+        message: format!("invalid input syntax for type json: \"{text}\""),
+        position,
+    })
+}
+
+/// Parses a `JSON_TABLE` path expression.
+fn json_table_path(value: &Datum, position: Option<usize>) -> Result<JsonPath, PlannerError> {
+    match value {
+        Datum::JsonPath(path) => Ok(path.clone()),
+        Datum::Text(text) => JsonPath::parse(text).map_err(|error| PlannerError::Message {
+            sqlstate: SqlState::InvalidParameterValue,
+            message: error.to_string(),
+            position,
+        }),
+        other => Err(PlannerError::Message {
+            sqlstate: SqlState::InvalidParameterValue,
+            message: format!("expected jsonpath, got {}", other.type_name()),
+            position,
+        }),
+    }
+}
+
+/// Renders a JSON value as the text passed to a column's type cast.
+fn json_value_text(value: &JsonValue) -> String {
+    match value {
+        JsonValue::String(text) => text.clone(),
+        JsonValue::Number(text) => text.clone(),
+        JsonValue::Bool(flag) => (if *flag { "true" } else { "false" }).to_owned(),
+        JsonValue::Null => "null".to_owned(),
+        JsonValue::Array(_) | JsonValue::Object(_) => value.to_string(),
+    }
+}
+
+/// Evaluates one non-ordinality column of a `JSON_TABLE` row.
+fn evaluate_json_table_column(
+    item: &JsonValue,
+    column: &JsonTableColumnPlan,
+) -> JsonTableColumnOutcome {
+    let Some(path) = &column.path else {
+        return JsonTableColumnOutcome::Empty;
+    };
+    let jsonb = match Jsonb::from_value(item.clone()) {
+        Ok(value) => value,
+        Err(error) => {
+            return JsonTableColumnOutcome::Error {
+                message: error.to_string(),
+                sqlstate: SqlState::InvalidParameterValue,
+            };
+        }
+    };
+    let results = match path.evaluate(&jsonb) {
+        Ok(results) => results,
+        Err(error) => {
+            return JsonTableColumnOutcome::Error {
+                message: error.to_string(),
+                sqlstate: SqlState::InvalidParameterValue,
+            };
+        }
+    };
+    if results.is_empty() {
+        return JsonTableColumnOutcome::Empty;
+    }
+    if results.len() != 1 {
+        return JsonTableColumnOutcome::Error {
+            message: "JSON path expression in JSON_TABLE column should return singleton item."
+                .to_owned(),
+            sqlstate: SqlState::InvalidParameterValue,
+        };
+    }
+    let value = &results[0];
+    if matches!(value, JsonValue::Null) {
+        return JsonTableColumnOutcome::Value(Datum::Null);
+    }
+    let text = if column.type_oid == OID_JSON || column.type_oid == OID_JSONB {
+        value.to_string()
+    } else {
+        json_value_text(value)
+    };
+    if column.type_oid == OID_TEXT {
+        return JsonTableColumnOutcome::Value(Datum::Text(text));
+    }
+    match rusty_funcs::cast(&Datum::Text(text), column.type_oid) {
+        Ok(value) => JsonTableColumnOutcome::Value(value),
+        Err(error) => JsonTableColumnOutcome::Error {
+            message: error.to_string(),
+            sqlstate: json_table_function_error(error, None).sqlstate(),
+        },
+    }
+}
+
+/// Applies a resolved `ON EMPTY`/`ON ERROR` behavior to a column value.
+fn apply_json_table_behavior(
+    behavior: JsonBehaviorKind,
+    message: &str,
+    default: Option<&Datum>,
+    type_oid: u32,
+    position: Option<usize>,
+) -> Result<Datum, PlannerError> {
+    match behavior {
+        JsonBehaviorKind::Error => Err(PlannerError::Message {
+            sqlstate: SqlState::InvalidParameterValue,
+            message: message.to_owned(),
+            position,
+        }),
+        JsonBehaviorKind::Null | JsonBehaviorKind::Unknown | JsonBehaviorKind::Empty => {
+            Ok(Datum::Null)
+        }
+        JsonBehaviorKind::Default => Ok(default.cloned().unwrap_or(Datum::Null)),
+        JsonBehaviorKind::EmptyArray => json_table_cast(Datum::Text("[]".to_owned()), type_oid),
+        JsonBehaviorKind::EmptyObject => json_table_cast(Datum::Text("{}".to_owned()), type_oid),
+        JsonBehaviorKind::True => json_table_cast(Datum::Bool(true), type_oid),
+        JsonBehaviorKind::False => json_table_cast(Datum::Bool(false), type_oid),
+    }
+}
+
+/// Casts a fixed behavior result to the column type.
+fn json_table_cast(value: Datum, type_oid: u32) -> Result<Datum, PlannerError> {
+    if value.type_oid() == type_oid {
+        Ok(value)
+    } else {
+        rusty_funcs::cast(&value, type_oid).map_err(|error| json_table_function_error(error, None))
+    }
+}
+
+/// Resolves a column outcome using the column's `ON EMPTY`/`ON ERROR`
+/// behaviors.
+fn resolve_json_table_column(
+    outcome: JsonTableColumnOutcome,
+    column: &JsonTableColumnPlan,
+    position: Option<usize>,
+) -> Result<Datum, PlannerError> {
+    match outcome {
+        JsonTableColumnOutcome::Value(value) => Ok(value),
+        JsonTableColumnOutcome::Empty => {
+            let behavior = column.on_empty.unwrap_or(JsonBehaviorKind::Null);
+            apply_json_table_behavior(
+                behavior,
+                "JSON path expression returned no items",
+                column.default_empty.as_ref(),
+                column.type_oid,
+                position,
+            )
+        }
+        JsonTableColumnOutcome::Error { message, sqlstate } => {
+            let behavior = column.on_error.unwrap_or(JsonBehaviorKind::Null);
+            if behavior == JsonBehaviorKind::Error {
+                Err(PlannerError::Message {
+                    sqlstate,
+                    message,
+                    position,
+                })
+            } else {
+                apply_json_table_behavior(
+                    behavior,
+                    &message,
+                    column.default_error.as_ref(),
+                    column.type_oid,
+                    position,
+                )
+            }
+        }
+    }
+}
+
+/// Analyzes a `JSON_TABLE(...)` item in `FROM`.
+///
+/// The context, row path and column paths must be constant expressions; they
+/// are evaluated at planning time and expanded into a `VALUES`-backed
+/// subquery.
+fn analyze_json_table_from(
+    catalog: &Catalog,
+    table: &sql::JsonTableExpr,
+    with_ordinality: bool,
+    alias: &Option<Alias>,
+    rtable: &mut Vec<RangeTblEntry>,
+    outer: &[&[RangeTblEntry]],
+    span: Span,
+) -> Result<JoinTree, PlannerError> {
+    let mut levels: Vec<&[RangeTblEntry]> = Vec::with_capacity(outer.len() + 1);
+    levels.push(rtable);
+    levels.extend_from_slice(outer);
+    let ctx = Ctx::new(catalog, &[], &levels);
+
+    let context_expr = analyze_expr(&table.context, &ctx, false)?;
+    let context_position = position(table.context.span);
+    let Some(context_value) = eval_constant_expression(&context_expr)? else {
+        return Err(PlannerError::Unsupported {
+            feature: "JSON_TABLE with a non-constant context".to_owned(),
+            position: context_position,
+        });
+    };
+    let context = json_table_context(&context_value, context_position)?;
+
+    let path_expr = analyze_expr(&table.path, &ctx, false)?;
+    let path_position = position(table.path.span);
+    let Some(path_value) = eval_constant_expression(&path_expr)? else {
+        return Err(PlannerError::Unsupported {
+            feature: "JSON_TABLE with a non-constant row path".to_owned(),
+            position: path_position,
+        });
+    };
+    let row_path = json_table_path(&path_value, path_position)?;
+    let table_on_error = table
+        .on_error
+        .as_ref()
+        .map(|behavior| json_behavior_kind(behavior.kind));
+
+    if table.columns.is_empty() {
+        return Err(PlannerError::Syntax {
+            message: "JSON_TABLE requires a COLUMNS clause".to_owned(),
+            position: position(table.span),
+        });
+    }
+
+    let default_path = JsonPath::parse("$").map_err(|error| PlannerError::Syntax {
+        message: error.to_string(),
+        position: position(table.span),
+    })?;
+    let mut seen = HashSet::new();
+    let mut columns = Vec::with_capacity(table.columns.len());
+    for column in &table.columns {
+        let name = column.name.value.clone();
+        if !seen.insert(name.clone()) {
+            return Err(PlannerError::DuplicateColumn {
+                name,
+                position: position(column.name.span),
+            });
+        }
+        if column.ordinality {
+            columns.push(JsonTableColumnPlan {
+                name,
+                type_oid: OID_INT4,
+                ordinality: true,
+                path: None,
+                on_empty: None,
+                on_error: None,
+                default_empty: None,
+                default_error: None,
+            });
+            continue;
+        }
+        let type_oid = match &column.type_name {
+            Some(type_name) => resolve_type_name(catalog, type_name)?,
+            None => OID_TEXT,
+        };
+        let column_path = match &column.path {
+            Some(path) => {
+                let analyzed = analyze_expr(path, &ctx, false)?;
+                let path_position = position(path.span);
+                let Some(path_value) = eval_constant_expression(&analyzed)? else {
+                    return Err(PlannerError::Unsupported {
+                        feature: format!(
+                            "JSON_TABLE with a non-constant path for column \"{name}\""
+                        ),
+                        position: path_position,
+                    });
+                };
+                json_table_path(&path_value, path_position)?
+            }
+            None => default_path.clone(),
+        };
+        let on_empty = column
+            .on_empty
+            .as_ref()
+            .map(|behavior| json_behavior_kind(behavior.kind));
+        let on_error = column
+            .on_error
+            .as_ref()
+            .map(|behavior| json_behavior_kind(behavior.kind));
+        let default_empty = eval_json_table_default(&column.on_empty, &ctx, type_oid, &name)?;
+        let default_error = eval_json_table_default(&column.on_error, &ctx, type_oid, &name)?;
+        columns.push(JsonTableColumnPlan {
+            name,
+            type_oid,
+            ordinality: false,
+            path: Some(column_path),
+            on_empty,
+            on_error,
+            default_empty,
+            default_error,
+        });
+    }
+
+    let mut rows: Vec<Vec<Datum>> = Vec::new();
+    if let Some(context) = &context {
+        match row_path.evaluate(context) {
+            Ok(items) => {
+                for (row_index, item) in items.iter().enumerate() {
+                    let mut row =
+                        Vec::with_capacity(columns.len() + usize::from(with_ordinality));
+                    for column in &columns {
+                        if column.ordinality {
+                            row.push(Datum::Int4(
+                                i32::try_from(row_index + 1).unwrap_or(i32::MAX),
+                            ));
+                            continue;
+                        }
+                        let outcome = evaluate_json_table_column(item, column);
+                        let value = resolve_json_table_column(
+                            outcome,
+                            column,
+                            position(table.columns[0].span),
+                        )?;
+                        row.push(value);
+                    }
+                    if with_ordinality {
+                        row.push(Datum::Int8(
+                            i64::try_from(row_index + 1).unwrap_or(i64::MAX),
+                        ));
+                    }
+                    rows.push(row);
+                }
+            }
+            Err(error) => {
+                if table_on_error.unwrap_or(JsonBehaviorKind::Null) == JsonBehaviorKind::Error {
+                    return Err(PlannerError::Message {
+                        sqlstate: SqlState::InvalidParameterValue,
+                        message: error.to_string(),
+                        position: path_position,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut output_columns: Vec<(String, u32)> = columns
+        .iter()
+        .map(|column| (column.name.clone(), column.type_oid))
+        .collect();
+    if with_ordinality {
+        output_columns.push(("ordinality".to_owned(), OID_INT8));
+    }
+    add_values_subquery_rte(
+        rtable,
+        "json_table".to_owned(),
+        &output_columns,
+        &rows,
+        alias,
+        span,
+    )
 }
 
 /// Infers the element/output type of a set-returning function from its
