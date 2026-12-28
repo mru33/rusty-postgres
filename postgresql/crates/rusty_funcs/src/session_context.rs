@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Queues one `NOTIFY` produced by `pg_notify(channel, payload)`.
 ///
@@ -42,6 +43,9 @@ pub struct SessionContext {
     /// Cluster data directory, used by server-side file functions to resolve
     /// relative paths.
     pub data_directory: Option<String>,
+    /// Cancellation flag shared with the session, set by `CancelRequest` or
+    /// the `statement_timeout` watchdog.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl fmt::Debug for SessionContext {
@@ -56,6 +60,7 @@ impl fmt::Debug for SessionContext {
             .field("listening_channels", &self.listening_channels)
             .field("notify", &self.notify.is_some())
             .field("data_directory", &self.data_directory)
+            .field("cancel", &self.cancel.is_some())
             .finish()
     }
 }
@@ -105,6 +110,8 @@ thread_local! {
     static SESSION_CONTEXT: RefCell<Option<SessionContext>> = const { RefCell::new(None) };
     /// Per-thread cluster data directory used by server-side file functions.
     static DATA_DIRECTORY: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Per-thread cancellation flag polled by long-running functions.
+    static CANCEL_FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
 /// Installs the session context for the current thread.
@@ -125,6 +132,23 @@ pub fn session_context() -> Option<SessionContext> {
 /// The engine and session threads install it before evaluating statements.
 pub fn set_data_directory(directory: Option<String>) {
     DATA_DIRECTORY.with(|slot| *slot.borrow_mut() = directory);
+}
+
+/// Installs the cancellation flag for the current thread.
+///
+/// Long-running functions such as `pg_sleep` poll the flag and stop early
+/// when it is set. Passing `None` clears the flag.
+pub fn set_cancel_flag(flag: Option<Arc<AtomicBool>>) {
+    CANCEL_FLAG.with(|slot| *slot.borrow_mut() = flag);
+}
+
+/// Returns whether the current thread's cancellation flag is set.
+pub fn is_cancelled() -> bool {
+    CANCEL_FLAG.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    })
 }
 
 /// Returns the cluster data directory visible on the current thread.
