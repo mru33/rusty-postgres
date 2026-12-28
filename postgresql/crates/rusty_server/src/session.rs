@@ -2533,6 +2533,8 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::CreateAccessMethod(_)
         | Statement::CreateExtension(_)
         | Statement::AlterExtension(_)
+        | Statement::CreateTextSearch(_)
+        | Statement::AlterTextSearch(_)
         | Statement::CreateForeignDataWrapper(_)
         | Statement::CreateServer(_)
         | Statement::AlterServer(_)

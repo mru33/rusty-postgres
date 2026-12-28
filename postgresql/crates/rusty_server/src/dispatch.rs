@@ -104,6 +104,18 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::CreateAccessMethod(_) => Ok(QueryResult::command("CREATE ACCESS METHOD")),
         Statement::CreateExtension(_) => Ok(QueryResult::command("CREATE EXTENSION")),
         Statement::AlterExtension(_) => Ok(QueryResult::command("ALTER EXTENSION")),
+        Statement::CreateTextSearch(stmt) => Ok(QueryResult::command(match stmt.kind {
+            rusty_sql::ast::TextSearchKind::Configuration => "CREATE TEXT SEARCH CONFIGURATION",
+            rusty_sql::ast::TextSearchKind::Dictionary => "CREATE TEXT SEARCH DICTIONARY",
+            rusty_sql::ast::TextSearchKind::Parser => "CREATE TEXT SEARCH PARSER",
+            rusty_sql::ast::TextSearchKind::Template => "CREATE TEXT SEARCH TEMPLATE",
+        })),
+        Statement::AlterTextSearch(stmt) => Ok(QueryResult::command(match stmt.kind {
+            rusty_sql::ast::TextSearchKind::Configuration => "ALTER TEXT SEARCH CONFIGURATION",
+            rusty_sql::ast::TextSearchKind::Dictionary => "ALTER TEXT SEARCH DICTIONARY",
+            rusty_sql::ast::TextSearchKind::Parser => "ALTER TEXT SEARCH PARSER",
+            rusty_sql::ast::TextSearchKind::Template => "ALTER TEXT SEARCH TEMPLATE",
+        })),
         Statement::CreateForeignDataWrapper(_) => Ok(QueryResult::command("CREATE FOREIGN DATA WRAPPER")),
         Statement::CreateServer(_) => Ok(QueryResult::command("CREATE SERVER")),
         Statement::AlterServer(_) => Ok(QueryResult::command("ALTER SERVER")),
@@ -164,6 +176,8 @@ pub fn describe(
         | Statement::CreateAccessMethod(_)
         | Statement::CreateExtension(_)
         | Statement::AlterExtension(_)
+        | Statement::CreateTextSearch(_)
+        | Statement::AlterTextSearch(_)
         | Statement::CreateForeignDataWrapper(_)
         | Statement::CreateServer(_)
         | Statement::AlterServer(_)
@@ -478,6 +492,18 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::CreateAccessMethod(_) => "CREATE ACCESS METHOD",
         Statement::CreateExtension(_) => "CREATE EXTENSION",
         Statement::AlterExtension(_) => "ALTER EXTENSION",
+        Statement::CreateTextSearch(stmt) => match stmt.kind {
+            rusty_sql::ast::TextSearchKind::Configuration => "CREATE TEXT SEARCH CONFIGURATION",
+            rusty_sql::ast::TextSearchKind::Dictionary => "CREATE TEXT SEARCH DICTIONARY",
+            rusty_sql::ast::TextSearchKind::Parser => "CREATE TEXT SEARCH PARSER",
+            rusty_sql::ast::TextSearchKind::Template => "CREATE TEXT SEARCH TEMPLATE",
+        },
+        Statement::AlterTextSearch(stmt) => match stmt.kind {
+            rusty_sql::ast::TextSearchKind::Configuration => "ALTER TEXT SEARCH CONFIGURATION",
+            rusty_sql::ast::TextSearchKind::Dictionary => "ALTER TEXT SEARCH DICTIONARY",
+            rusty_sql::ast::TextSearchKind::Parser => "ALTER TEXT SEARCH PARSER",
+            rusty_sql::ast::TextSearchKind::Template => "ALTER TEXT SEARCH TEMPLATE",
+        },
         Statement::CreateForeignDataWrapper(_) => "CREATE FOREIGN DATA WRAPPER",
         Statement::CreateServer(_) => "CREATE SERVER",
         Statement::AlterServer(_) => "ALTER SERVER",

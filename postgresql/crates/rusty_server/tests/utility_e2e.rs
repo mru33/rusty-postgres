@@ -3189,3 +3189,38 @@ fn extension_commands_return_command_tags() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn text_search_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(
+        &mut client,
+        "CREATE TEXT SEARCH DICTIONARY mydict (TEMPLATE = simple)",
+    );
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("CREATE TEXT SEARCH DICTIONARY")
+    );
+
+    let results = run(
+        &mut client,
+        "ALTER TEXT SEARCH DICTIONARY mydict (dummy = 'x')",
+    );
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("ALTER TEXT SEARCH DICTIONARY")
+    );
+
+    let results = run(&mut client, "DROP TEXT SEARCH DICTIONARY mydict");
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("DROP TEXT SEARCH DICTIONARY")
+    );
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
