@@ -2304,7 +2304,11 @@ impl<'a> Runtime<'a> {
         let mut next = max_param + 1;
         let insert_columns = insert_column_range(&tokens);
         let mut replacements: Vec<(Span, String, Datum)> = Vec::new();
+        let mut skip_until = 0;
         for index in 0..tokens.len() {
+            if index < skip_until {
+                continue;
+            }
             let token = &tokens[index];
             if insert_columns
                 .as_ref()
@@ -2315,6 +2319,37 @@ impl<'a> Runtime<'a> {
             let TokenKind::Ident(name) = &token.kind else {
                 continue;
             };
+            // Replace a record field reference such as `NEW.id` or `OLD.v`.
+            if matches!(
+                tokens.get(index + 1).map(|token| &token.kind),
+                Some(TokenKind::Punct(Punct::Dot))
+            ) && let Some(field_token) = tokens.get(index + 2)
+            {
+                let field_name = match &field_token.kind {
+                    TokenKind::Ident(value) | TokenKind::QuotedIdent(value) => Some(value.clone()),
+                    _ => None,
+                };
+                if let Some(field_name) = field_name
+                    && let Some(PlValue::Row(row)) =
+                        self.resolve_var(&name.to_ascii_lowercase())
+                    && let Some(value) = row
+                        .fields
+                        .iter()
+                        .find(|(field, _)| {
+                            field == &field_name || field.eq_ignore_ascii_case(&field_name)
+                        })
+                        .map(|(_, value)| value.clone())
+                {
+                    let span = Span {
+                        start: token.span.start,
+                        end: field_token.span.end,
+                    };
+                    replacements.push((span, format!("${next}"), value));
+                    next += 1;
+                    skip_until = index + 3;
+                    continue;
+                }
+            }
             let previous = index.checked_sub(1).map(|index| &tokens[index]);
             if let Some(previous) = previous {
                 if matches!(
