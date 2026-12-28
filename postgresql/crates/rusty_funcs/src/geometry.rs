@@ -28,6 +28,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     register_path_ops(registry)?;
     register_polygon_ops(registry)?;
     register_circle_ops(registry)?;
+    register_named_ops(registry)?;
     register_geom_extras(registry)?;
     Ok(())
 }
@@ -819,6 +820,338 @@ fn register_circle_ops(registry: &mut Registry) -> Result<(), FuncError> {
             name,
             [OID_CIRCLE, OID_POINT],
             OID_CIRCLE,
+            function
+        );
+    }
+    Ok(())
+}
+
+/// Registers the named C functions that back PostgreSQL's geometric
+/// operators and predicates.
+fn register_named_ops(registry: &mut Registry) -> Result<(), FuncError> {
+    // Point functions.
+    reg!(
+        registry,
+        "point_distance",
+        [OID_POINT, OID_POINT],
+        OID_FLOAT8,
+        point_distance
+    );
+    for (name, function) in [
+        ("point_above", point_above as crate::function::ScalarFn),
+        ("point_below", point_below),
+        ("point_eq", point_eq),
+        ("point_horiz", points_horizontal),
+        ("point_left", point_left),
+        ("point_ne", point_ne),
+        ("point_right", point_right),
+        ("point_vert", points_vertical),
+    ] {
+        reg!(registry, name, [OID_POINT, OID_POINT], OID_BOOL, function);
+    }
+    for (name, function) in [
+        ("point_add", point_add as crate::function::ScalarFn),
+        ("point_sub", point_sub),
+        ("point_mul", point_mul),
+        ("point_div", point_div),
+    ] {
+        reg!(registry, name, [OID_POINT, OID_POINT], OID_POINT, function);
+    }
+
+    // Box functions.
+    reg!(registry, "box_center", [OID_BOX], OID_POINT, center_any);
+    reg!(
+        registry,
+        "box_contain_pt",
+        [OID_BOX, OID_POINT],
+        OID_BOOL,
+        shape_contains_point
+    );
+    reg!(
+        registry,
+        "box_distance",
+        [OID_BOX, OID_BOX],
+        OID_FLOAT8,
+        box_box_distance
+    );
+    reg!(
+        registry,
+        "box_intersect",
+        [OID_BOX, OID_BOX],
+        OID_BOX,
+        box_intersection
+    );
+    for (name, function) in [
+        ("box_above", box_above as crate::function::ScalarFn),
+        ("box_above_eq", box_above_eq),
+        ("box_below", box_below),
+        ("box_below_eq", box_below_eq),
+        ("box_contain", box_contain),
+        ("box_contained", box_contained),
+        ("box_eq", box_eq),
+        ("box_ge", box_ge),
+        ("box_gt", box_gt),
+        ("box_le", box_le),
+        ("box_left", box_left),
+        ("box_lt", box_lt),
+        ("box_overabove", box_over_above),
+        ("box_overbelow", box_over_below),
+        ("box_overlap", box_overlap),
+        ("box_overleft", box_over_left),
+        ("box_overright", box_over_right),
+        ("box_right", box_right),
+        ("box_same", box_same),
+    ] {
+        reg!(registry, name, [OID_BOX, OID_BOX], OID_BOOL, function);
+    }
+    for (name, function) in [
+        ("box_add", box_add as crate::function::ScalarFn),
+        ("box_sub", box_sub),
+        ("box_mul", box_mul),
+        ("box_div", box_div),
+    ] {
+        reg!(registry, name, [OID_BOX, OID_POINT], OID_BOX, function);
+    }
+
+    // Circle functions.
+    reg!(
+        registry,
+        "circle_center",
+        [OID_CIRCLE],
+        OID_POINT,
+        center_any
+    );
+    reg!(
+        registry,
+        "circle_contain_pt",
+        [OID_CIRCLE, OID_POINT],
+        OID_BOOL,
+        shape_contains_point
+    );
+    reg!(
+        registry,
+        "circle_distance",
+        [OID_CIRCLE, OID_CIRCLE],
+        OID_FLOAT8,
+        circle_circle_distance
+    );
+    for (name, function) in [
+        ("circle_above", circle_above as crate::function::ScalarFn),
+        ("circle_below", circle_below),
+        ("circle_contain", circle_contain),
+        ("circle_contained", circle_contained),
+        ("circle_eq", circle_eq),
+        ("circle_ge", circle_ge),
+        ("circle_gt", circle_gt),
+        ("circle_le", circle_le),
+        ("circle_left", circle_left),
+        ("circle_lt", circle_lt),
+        ("circle_ne", circle_ne),
+        ("circle_overabove", circle_over_above),
+        ("circle_overbelow", circle_over_below),
+        ("circle_overlap", circle_overlap),
+        ("circle_overleft", circle_over_left),
+        ("circle_overright", circle_over_right),
+        ("circle_right", circle_right),
+        ("circle_same", circle_same),
+    ] {
+        reg!(registry, name, [OID_CIRCLE, OID_CIRCLE], OID_BOOL, function);
+    }
+    for (name, function) in [
+        ("circle_add_pt", circle_add as crate::function::ScalarFn),
+        ("circle_sub_pt", circle_sub),
+        ("circle_mul_pt", circle_mul),
+        ("circle_div_pt", circle_div),
+    ] {
+        reg!(
+            registry,
+            name,
+            [OID_CIRCLE, OID_POINT],
+            OID_CIRCLE,
+            function
+        );
+    }
+
+    // Line functions.
+    reg!(
+        registry,
+        "line_distance",
+        [OID_LINE, OID_LINE],
+        OID_FLOAT8,
+        line_line_distance
+    );
+    reg!(
+        registry,
+        "line_interpt",
+        [OID_LINE, OID_LINE],
+        OID_POINT,
+        line_interpt
+    );
+    for (name, function) in [
+        ("line_eq", line_eq as crate::function::ScalarFn),
+        ("line_intersect", line_intersects),
+        ("line_parallel", line_parallel),
+        ("line_perp", line_perpendicular),
+    ] {
+        reg!(registry, name, [OID_LINE, OID_LINE], OID_BOOL, function);
+    }
+    reg!(
+        registry,
+        "line_horizontal",
+        [OID_LINE],
+        OID_BOOL,
+        line_horizontal
+    );
+    reg!(
+        registry,
+        "line_vertical",
+        [OID_LINE],
+        OID_BOOL,
+        line_vertical
+    );
+
+    // Line-segment functions.
+    reg!(registry, "lseg_center", [OID_LSEG], OID_POINT, center_any);
+    reg!(
+        registry,
+        "lseg_distance",
+        [OID_LSEG, OID_LSEG],
+        OID_FLOAT8,
+        lseg_lseg_distance
+    );
+    reg!(
+        registry,
+        "lseg_interpt",
+        [OID_LSEG, OID_LSEG],
+        OID_POINT,
+        lseg_interpt
+    );
+    reg!(registry, "lseg_length", [OID_LSEG], OID_FLOAT8, lseg_length);
+    reg!(
+        registry,
+        "lseg_horizontal",
+        [OID_LSEG],
+        OID_BOOL,
+        lseg_horizontal
+    );
+    reg!(
+        registry,
+        "lseg_vertical",
+        [OID_LSEG],
+        OID_BOOL,
+        lseg_vertical
+    );
+    for (name, function) in [
+        ("lseg_eq", lseg_eq as crate::function::ScalarFn),
+        ("lseg_ge", lseg_ge),
+        ("lseg_gt", lseg_gt),
+        ("lseg_intersect", lseg_intersects),
+        ("lseg_le", lseg_le),
+        ("lseg_lt", lseg_lt),
+        ("lseg_ne", lseg_ne),
+        ("lseg_parallel", lseg_parallel),
+        ("lseg_perp", lseg_perpendicular),
+    ] {
+        reg!(registry, name, [OID_LSEG, OID_LSEG], OID_BOOL, function);
+    }
+
+    // Path functions.
+    reg!(
+        registry,
+        "path_contain_pt",
+        [OID_PATH, OID_POINT],
+        OID_BOOL,
+        shape_contains_point
+    );
+    reg!(
+        registry,
+        "path_distance",
+        [OID_PATH, OID_PATH],
+        OID_FLOAT8,
+        path_path_distance
+    );
+    reg!(
+        registry,
+        "path_inter",
+        [OID_PATH, OID_PATH],
+        OID_BOOL,
+        path_intersects
+    );
+    reg!(registry, "path_length", [OID_PATH], OID_FLOAT8, path_length);
+    reg!(registry, "path_npoints", [OID_PATH], OID_INT4, path_npoints);
+    reg!(
+        registry,
+        "path_add",
+        [OID_PATH, OID_PATH],
+        OID_PATH,
+        path_add_path
+    );
+    for (name, function) in [
+        ("path_n_eq", path_eq as crate::function::ScalarFn),
+        ("path_n_ge", path_ge),
+        ("path_n_gt", path_gt),
+        ("path_n_le", path_le),
+        ("path_n_lt", path_lt),
+    ] {
+        reg!(registry, name, [OID_PATH, OID_PATH], OID_BOOL, function);
+    }
+    for (name, function) in [
+        ("path_add_pt", path_add_point as crate::function::ScalarFn),
+        ("path_sub_pt", path_sub_point),
+        ("path_mul_pt", path_mul_point),
+        ("path_div_pt", path_div_point),
+    ] {
+        reg!(registry, name, [OID_PATH, OID_POINT], OID_PATH, function);
+    }
+
+    // Polygon functions.
+    reg!(
+        registry,
+        "poly_center",
+        [OID_POLYGON],
+        OID_POINT,
+        center_any
+    );
+    reg!(
+        registry,
+        "poly_contain_pt",
+        [OID_POLYGON, OID_POINT],
+        OID_BOOL,
+        shape_contains_point
+    );
+    reg!(
+        registry,
+        "poly_distance",
+        [OID_POLYGON, OID_POLYGON],
+        OID_FLOAT8,
+        polygon_polygon_distance
+    );
+    reg!(
+        registry,
+        "poly_npoints",
+        [OID_POLYGON],
+        OID_INT4,
+        polygon_npoints
+    );
+    for (name, function) in [
+        ("poly_above", polygon_above as crate::function::ScalarFn),
+        ("poly_below", polygon_below),
+        ("poly_contain", polygon_contain),
+        ("poly_contained", polygon_contained),
+        ("poly_left", polygon_left),
+        ("poly_overabove", polygon_over_above),
+        ("poly_overbelow", polygon_over_below),
+        ("poly_overlap", polygon_overlap),
+        ("poly_overleft", polygon_over_left),
+        ("poly_overright", polygon_over_right),
+        ("poly_right", polygon_right),
+        ("poly_same", polygon_same),
+    ] {
+        reg!(
+            registry,
+            name,
+            [OID_POLYGON, OID_POLYGON],
+            OID_BOOL,
             function
         );
     }
@@ -1798,6 +2131,22 @@ fn line_horizontal(args: &[Datum]) -> Result<Datum, FuncError> {
 
 fn line_vertical(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(bool_datum(line_arg(args, 0)?.is_vertical()))
+}
+
+/// `line_interpt(line, line)`: returns the intersection point, or NULL when
+/// the lines are parallel.
+fn line_interpt(args: &[Datum]) -> Result<Datum, FuncError> {
+    let first = line_arg(args, 0)?;
+    let second = line_arg(args, 1)?;
+    Ok(line_interpt_line(first, second).map_or(Datum::Null, point_datum))
+}
+
+/// `lseg_interpt(lseg, lseg)`: returns the intersection point, or NULL when
+/// the segments do not intersect.
+fn lseg_interpt(args: &[Datum]) -> Result<Datum, FuncError> {
+    let first = lseg_arg(args, 0)?;
+    let second = lseg_arg(args, 1)?;
+    Ok(lseg_interpt_lseg(first, second).map_or(Datum::Null, point_datum))
 }
 
 // ---------------------------------------------------------------------------
