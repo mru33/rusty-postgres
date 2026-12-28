@@ -205,14 +205,120 @@ pub fn describe(
 // SELECT
 // ---------------------------------------------------------------------------
 
-fn execute_select(state: &SessionState, select: &SelectStmt) -> Result<QueryResult, DbError> {
-    let targets = evaluate_select(state, select)?;
+fn execute_select(state: &mut SessionState, select: &SelectStmt) -> Result<QueryResult, DbError> {
+    let targets = evaluate_select_mut(state, select)?;
     let fields = targets
         .iter()
         .map(|(name, value)| field_description(name.clone(), value.type_oid))
         .collect();
     let row = targets.into_iter().map(|(_, value)| value.datum).collect();
     Ok(QueryResult::new(fields, vec![row], "SELECT 1".to_owned()))
+}
+
+/// Evaluates a constant SELECT, applying top-level `set_config` calls to the
+/// session GUC map.
+fn evaluate_select_mut(
+    state: &mut SessionState,
+    select: &SelectStmt,
+) -> Result<Vec<(String, Value)>, DbError> {
+    if !select.order_by.is_empty() || select.limit.is_some() || select.offset.is_some() {
+        return Err(DbError::feature_not_supported("ORDER BY/LIMIT/OFFSET"));
+    }
+    let SelectBody::Simple(simple) = &select.body else {
+        return Err(DbError::feature_not_supported("set operations"));
+    };
+    check_simple_select(simple)?;
+
+    let mut targets = Vec::with_capacity(simple.targets.len());
+    for item in &simple.targets {
+        match &item.kind {
+            SelectItemKind::Wildcard { .. } => {
+                return Err(DbError::feature_not_supported("SELECT *"));
+            }
+            SelectItemKind::Expr(expr) => {
+                let value = if let ExprKind::Function(call) = &expr.kind
+                    && call
+                        .name
+                        .last()
+                        .is_some_and(|part| part.value.eq_ignore_ascii_case("set_config"))
+                {
+                    apply_set_config(state, call)?
+                } else {
+                    eval_expr(state, expr)?
+                };
+                let name = item
+                    .alias
+                    .as_ref()
+                    .map(|alias| alias.value.clone())
+                    .unwrap_or_else(|| default_column_name(expr));
+                targets.push((name, value));
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Err(DbError::new(
+            crate::error::sqlstate::SYNTAX_ERROR,
+            "SELECT must have at least one target",
+        ));
+    }
+    Ok(targets)
+}
+
+fn apply_set_config(
+    state: &mut SessionState,
+    call: &rusty_sql::ast::FunctionCall,
+) -> Result<Value, DbError> {
+    if call.args.len() != 3 {
+        return Err(DbError::new(
+            crate::error::sqlstate::UNDEFINED_FUNCTION,
+            "function set_config() does not exist",
+        ));
+    }
+    let mut evaluated = Vec::with_capacity(3);
+    for argument in &call.args {
+        let rusty_sql::ast::FunctionArg::Expr(expr) = argument else {
+            return Err(DbError::new(
+                crate::error::sqlstate::SYNTAX_ERROR,
+                "named arguments are not supported in set_config()",
+            ));
+        };
+        evaluated.push(eval_expr(state, expr)?);
+    }
+    if evaluated.iter().any(|value| value.datum.is_null()) {
+        return Ok(Value::null(oid::OID_TEXT));
+    }
+    let Datum::Text(name) = &evaluated[0].datum else {
+        return Err(DbError::new(
+            crate::error::sqlstate::INVALID_PARAMETER_VALUE,
+            "set_config requires a text parameter name",
+        ));
+    };
+    let Datum::Text(value) = &evaluated[1].datum else {
+        return Err(DbError::new(
+            crate::error::sqlstate::INVALID_PARAMETER_VALUE,
+            "set_config requires a text parameter value",
+        ));
+    };
+    let Datum::Bool(is_local) = evaluated[2].datum else {
+        return Err(DbError::new(
+            crate::error::sqlstate::INVALID_PARAMETER_VALUE,
+            "set_config requires a boolean local flag",
+        ));
+    };
+    if is_local {
+        state
+            .gucs
+            .set_local(name, value)
+            .map_err(|error| error.to_db_error())?;
+    } else {
+        state
+            .gucs
+            .set(name, value, GucSource::Session)
+            .map_err(|error| error.to_db_error())?;
+    }
+    Ok(Value::from_datum(Datum::Text(
+        state.gucs.get(name).unwrap_or(value).to_owned(),
+    )))
 }
 
 fn describe_select(
