@@ -11,7 +11,7 @@ use rusty_types::network::{Cidr, Inet};
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BOOL, OID_CHAR, OID_CID, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_JSONB,
-    OID_NUMERIC, OID_OID, OID_PG_LSN, OID_TEXT, OID_TID, OID_XID, OID_XID8,
+    OID_NUMERIC, OID_OID, OID_OIDVECTOR, OID_PG_LSN, OID_TEXT, OID_TID, OID_XID, OID_XID8,
 };
 use rusty_types::range::RangeDatum;
 use rusty_types::tsquery::TsQuery;
@@ -295,6 +295,23 @@ fn register_concrete_comparisons(registry: &mut Registry) -> Result<(), FuncErro
     )?;
     register_predicates(
         registry,
+        &[OID_XID, OID_INT4],
+        &[("xideqint4", xideqint4), ("xidneqint4", xidneqint4)],
+    )?;
+    register_predicates(
+        registry,
+        &[OID_OIDVECTOR, OID_OIDVECTOR],
+        &[
+            ("oidvectoreq", oidvectoreq),
+            ("oidvectorne", oidvectorne),
+            ("oidvectorlt", oidvectorlt),
+            ("oidvectorle", oidvectorle),
+            ("oidvectorgt", oidvectorgt),
+            ("oidvectorge", oidvectorge),
+        ],
+    )?;
+    register_predicates(
+        registry,
         &[OID_XID8, OID_XID8],
         &[
             ("xid8eq", eq),
@@ -342,6 +359,84 @@ fn register_concrete_comparisons(registry: &mut Registry) -> Result<(), FuncErro
         Some("enum_smaller"),
     )?;
     Ok(())
+}
+
+/// Extracts a `xid` argument.
+fn xid_arg(args: &[Datum], index: usize) -> Result<u32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Xid(value)) => Ok(value.0),
+        other => Err(wrong_type("xid", other)),
+    }
+}
+
+/// Extracts an `int4` argument.
+fn int4_arg(args: &[Datum], index: usize) -> Result<i32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Int4(value)) => Ok(*value),
+        other => Err(wrong_type("integer", other)),
+    }
+}
+
+/// `xideq(xid, integer)`: compares the 32-bit transaction id bit patterns.
+fn xideqint4(args: &[Datum]) -> Result<Datum, FuncError> {
+    let xid = xid_arg(args, 0)?;
+    let value = int4_arg(args, 1)? as u32;
+    Ok(Datum::Bool(xid == value))
+}
+
+/// `xidneq(xid, integer)`.
+fn xidneqint4(args: &[Datum]) -> Result<Datum, FuncError> {
+    let xid = xid_arg(args, 0)?;
+    let value = int4_arg(args, 1)? as u32;
+    Ok(Datum::Bool(xid != value))
+}
+
+/// Compares two `oidvector` values the way PostgreSQL's `btoidvectorcmp`
+/// does: first by length, then element by element.
+fn oidvector_order(args: &[Datum]) -> Result<Ordering, FuncError> {
+    let left = match args.first() {
+        Some(Datum::OidVector(value)) => value,
+        other => return Err(wrong_type("oidvector", other)),
+    };
+    let right = match args.get(1) {
+        Some(Datum::OidVector(value)) => value,
+        other => return Err(wrong_type("oidvector", other)),
+    };
+    Ok(left
+        .0
+        .len()
+        .cmp(&right.0.len())
+        .then_with(|| left.0.cmp(&right.0)))
+}
+
+/// `oidvectoreq(oidvector, oidvector)`.
+fn oidvectoreq(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(oidvector_order(args)? == Ordering::Equal))
+}
+
+/// `oidvectorne(oidvector, oidvector)`.
+fn oidvectorne(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(oidvector_order(args)? != Ordering::Equal))
+}
+
+/// `oidvectorlt(oidvector, oidvector)`.
+fn oidvectorlt(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(oidvector_order(args)? == Ordering::Less))
+}
+
+/// `oidvectorle(oidvector, oidvector)`.
+fn oidvectorle(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(oidvector_order(args)? != Ordering::Greater))
+}
+
+/// `oidvectorgt(oidvector, oidvector)`.
+fn oidvectorgt(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(oidvector_order(args)? == Ordering::Greater))
+}
+
+/// `oidvectorge(oidvector, oidvector)`.
+fn oidvectorge(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(oidvector_order(args)? != Ordering::Less))
 }
 
 /// Registers the cast-like `bool` and `char` constructors.

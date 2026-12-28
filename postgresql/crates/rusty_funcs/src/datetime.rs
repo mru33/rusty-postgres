@@ -585,6 +585,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "mul_d_interval",
+        &[OID_FLOAT8, OID_INTERVAL],
+        OID_INTERVAL,
+        true,
+        float_mul_interval,
+    )?;
+    scalar(
+        registry,
         "interval_div",
         &[OID_INTERVAL, OID_FLOAT8],
         OID_INTERVAL,
@@ -663,6 +671,70 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_TIMESTAMPTZ,
         true,
         timestamptz_minus_interval,
+    )?;
+    scalar(
+        registry,
+        "date_add",
+        &[OID_TIMESTAMPTZ, OID_INTERVAL],
+        OID_TIMESTAMPTZ,
+        true,
+        timestamptz_plus_interval,
+    )?;
+    scalar(
+        registry,
+        "date_subtract",
+        &[OID_TIMESTAMPTZ, OID_INTERVAL],
+        OID_TIMESTAMPTZ,
+        true,
+        timestamptz_minus_interval,
+    )?;
+    scalar(
+        registry,
+        "date_add",
+        &[OID_TIMESTAMPTZ, OID_INTERVAL, OID_TEXT],
+        OID_TIMESTAMPTZ,
+        true,
+        timestamptz_plus_interval_at_zone,
+    )?;
+    scalar(
+        registry,
+        "date_subtract",
+        &[OID_TIMESTAMPTZ, OID_INTERVAL, OID_TEXT],
+        OID_TIMESTAMPTZ,
+        true,
+        timestamptz_minus_interval_at_zone,
+    )?;
+    scalar(
+        registry,
+        "interval_pl_date",
+        &[OID_INTERVAL, OID_DATE],
+        OID_TIMESTAMP,
+        true,
+        interval_plus_date,
+    )?;
+    scalar(
+        registry,
+        "interval_pl_timestamp",
+        &[OID_INTERVAL, OID_TIMESTAMP],
+        OID_TIMESTAMP,
+        true,
+        interval_plus_timestamp,
+    )?;
+    scalar(
+        registry,
+        "interval_pl_timestamptz",
+        &[OID_INTERVAL, OID_TIMESTAMPTZ],
+        OID_TIMESTAMPTZ,
+        true,
+        interval_plus_timestamptz,
+    )?;
+    scalar(
+        registry,
+        "integer_pl_date",
+        &[OID_INT4, OID_DATE],
+        OID_DATE,
+        true,
+        integer_plus_date,
     )?;
     scalar(
         registry,
@@ -2485,6 +2557,95 @@ fn timestamptz_minus_interval(args: &[Datum]) -> Result<Datum, FuncError> {
             }
             _ => FuncError::Overflow,
         })
+}
+
+/// `date_add(timestamptz, interval, text)`: adds an interval in the named
+/// time zone.
+fn timestamptz_plus_interval_at_zone(args: &[Datum]) -> Result<Datum, FuncError> {
+    timestamptz_shift_at_zone(args, 1)
+}
+
+/// `date_subtract(timestamptz, interval, text)`: subtracts an interval in the
+/// named time zone.
+fn timestamptz_minus_interval_at_zone(args: &[Datum]) -> Result<Datum, FuncError> {
+    timestamptz_shift_at_zone(args, -1)
+}
+
+/// Adds a signed interval to a timestamptz in the named time zone.
+fn timestamptz_shift_at_zone(args: &[Datum], sign: i64) -> Result<Datum, FuncError> {
+    let timestamp = timestamptz_arg(args, 0)?;
+    let interval = scale_interval(interval_arg(args, 1)?, sign)?;
+    let zone_name = text_arg(args, 2)?;
+    if !timestamp.is_finite() {
+        return Ok(Datum::TimestampTz(timestamp));
+    }
+    let zone = resolve_timezone(zone_name)?;
+    let local = timestamp.at_time_zone(&zone);
+    let shifted = local.add_interval(interval).map_err(|error| match error {
+        rusty_types::TypeError::OutOfRange(_) => {
+            FuncError::InvalidArgument("timestamp out of range".into())
+        }
+        _ => FuncError::Overflow,
+    })?;
+    shifted
+        .at_time_zone(&zone)
+        .map(Datum::TimestampTz)
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))
+}
+
+/// `interval_pl_date(interval, date) -> timestamp`.
+fn interval_plus_date(args: &[Datum]) -> Result<Datum, FuncError> {
+    let interval = interval_arg(args, 0)?;
+    let date = date_arg(args, 1)?;
+    let base = Timestamp::from_date_time(date, Time::MIDNIGHT).map_err(|_| FuncError::Overflow)?;
+    base.add_interval(interval)
+        .map(Datum::Timestamp)
+        .map_err(|error| match error {
+            rusty_types::TypeError::OutOfRange(_) => {
+                FuncError::InvalidArgument("timestamp out of range".into())
+            }
+            _ => FuncError::Overflow,
+        })
+}
+
+/// `interval_pl_timestamp(interval, timestamp) -> timestamp`.
+fn interval_plus_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let timestamp = timestamp_arg(args, 1)?;
+    let interval = interval_arg(args, 0)?;
+    timestamp
+        .add_interval(interval)
+        .map(Datum::Timestamp)
+        .map_err(|error| match error {
+            rusty_types::TypeError::OutOfRange(_) => {
+                FuncError::InvalidArgument("timestamp out of range".into())
+            }
+            _ => FuncError::Overflow,
+        })
+}
+
+/// `interval_pl_timestamptz(interval, timestamptz) -> timestamptz`.
+fn interval_plus_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
+    let timestamp = timestamptz_arg(args, 1)?;
+    let interval = interval_arg(args, 0)?;
+    timestamp
+        .as_timestamp()
+        .add_interval(interval)
+        .map(|value| Datum::TimestampTz(TimestampTz::from_micros(value.micros())))
+        .map_err(|error| match error {
+            rusty_types::TypeError::OutOfRange(_) => {
+                FuncError::InvalidArgument("timestamp out of range".into())
+            }
+            _ => FuncError::Overflow,
+        })
+}
+
+/// `integer_pl_date(integer, date) -> date`.
+fn integer_plus_date(args: &[Datum]) -> Result<Datum, FuncError> {
+    let days = int4_arg(args, 0)?;
+    let date = date_arg(args, 1)?;
+    date.add_days(days)
+        .map(Datum::Date)
+        .map_err(|_| FuncError::InvalidArgument("date out of range".into()))
 }
 
 /// `timestamptz - timestamptz`.

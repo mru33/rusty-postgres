@@ -6,11 +6,14 @@
 //! values.
 
 use rusty_types::datum::Datum;
+use rusty_types::json::JsonValue;
+use rusty_types::jsonb::Jsonb;
 use rusty_types::network::Inet;
 use rusty_types::oid::{
     OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_CHAR, OID_CID, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET,
-    OID_INT2, OID_INT4, OID_INT8, OID_MACADDR, OID_MACADDR8, OID_NAME, OID_NUMERIC, OID_OID,
-    OID_OIDVECTOR, OID_TEXT, OID_TID, OID_XID, OID_XID8,
+    OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL, OID_JSONB, OID_MACADDR, OID_MACADDR8, OID_NAME,
+    OID_NUMERIC, OID_OID, OID_OIDVECTOR, OID_PG_LSN, OID_TEXT, OID_TID, OID_TIME, OID_TIMESTAMP,
+    OID_TIMESTAMPTZ, OID_TIMETZ, OID_UUID, OID_XID, OID_XID8,
 };
 use rusty_types::range::{Bound, MultirangeDatum, Range, RangeDatum};
 
@@ -262,6 +265,119 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_INT8,
         true,
         hashdateextended,
+    )?;
+    scalar(registry, "time_hash", &[OID_TIME], OID_INT4, true, time_hash)?;
+    scalar(
+        registry,
+        "time_hash_extended",
+        &[OID_TIME, OID_INT8],
+        OID_INT8,
+        true,
+        time_hash_extended,
+    )?;
+    scalar(
+        registry,
+        "timetz_hash",
+        &[OID_TIMETZ],
+        OID_INT4,
+        true,
+        timetz_hash,
+    )?;
+    scalar(
+        registry,
+        "timetz_hash_extended",
+        &[OID_TIMETZ, OID_INT8],
+        OID_INT8,
+        true,
+        timetz_hash_extended,
+    )?;
+    scalar(
+        registry,
+        "timestamp_hash",
+        &[OID_TIMESTAMP],
+        OID_INT4,
+        true,
+        timestamp_hash,
+    )?;
+    scalar(
+        registry,
+        "timestamp_hash_extended",
+        &[OID_TIMESTAMP, OID_INT8],
+        OID_INT8,
+        true,
+        timestamp_hash_extended,
+    )?;
+    scalar(
+        registry,
+        "timestamptz_hash",
+        &[OID_TIMESTAMPTZ],
+        OID_INT4,
+        true,
+        timestamptz_hash,
+    )?;
+    scalar(
+        registry,
+        "timestamptz_hash_extended",
+        &[OID_TIMESTAMPTZ, OID_INT8],
+        OID_INT8,
+        true,
+        timestamptz_hash_extended,
+    )?;
+    scalar(
+        registry,
+        "interval_hash",
+        &[OID_INTERVAL],
+        OID_INT4,
+        true,
+        interval_hash,
+    )?;
+    scalar(
+        registry,
+        "interval_hash_extended",
+        &[OID_INTERVAL, OID_INT8],
+        OID_INT8,
+        true,
+        interval_hash_extended,
+    )?;
+    scalar(
+        registry,
+        "uuid_hash",
+        &[OID_UUID],
+        OID_INT4,
+        true,
+        uuid_hash,
+    )?;
+    scalar(
+        registry,
+        "uuid_hash_extended",
+        &[OID_UUID, OID_INT8],
+        OID_INT8,
+        true,
+        uuid_hash_extended,
+    )?;
+    scalar(
+        registry,
+        "pg_lsn_hash",
+        &[OID_PG_LSN],
+        OID_INT4,
+        true,
+        pg_lsn_hash,
+    )?;
+    scalar(
+        registry,
+        "pg_lsn_hash_extended",
+        &[OID_PG_LSN, OID_INT8],
+        OID_INT8,
+        true,
+        pg_lsn_hash_extended,
+    )?;
+    scalar(
+        registry,
+        "jsonb_hash_extended",
+        &[OID_JSONB, OID_INT8],
+        OID_INT8,
+        true,
+        jsonb_hash_extended,
     )?;
     scalar(registry, "hashinet", inet, OID_INT4, true, hashinet)?;
     scalar(
@@ -1406,6 +1522,314 @@ fn hashdateextended(args: &[Datum]) -> Result<Datum, FuncError> {
             "expected date, got {}",
             other.type_name()
         ))),
+    }
+}
+
+/// `time_hash(time)`: PostgreSQL hashes `TimeADT` with `hashint8`.
+fn time_hash(args: &[Datum]) -> Result<Datum, FuncError> {
+    match arg(args, 0)? {
+        Datum::Time(value) => Ok(Datum::Int4(hash_int8_folded(value.micros()) as i32)),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected time, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `time_hash_extended(time, bigint)`.
+fn time_hash_extended(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seed = seed_arg(args)?;
+    match arg(args, 0)? {
+        Datum::Time(value) => Ok(Datum::Int8(
+            hash_int8_extended_folded(value.micros(), seed) as i64,
+        )),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected time, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `timetz_hash(timetz)`: XOR of the time hash and the zone hash.
+fn timetz_hash(args: &[Datum]) -> Result<Datum, FuncError> {
+    match arg(args, 0)? {
+        Datum::TimeTz(value) => {
+            let time = hash_int8_folded(value.micros());
+            let zone = hash_bytes_uint32(value.offset_seconds() as u32);
+            Ok(Datum::Int4((time ^ zone) as i32))
+        }
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected time with time zone, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `timetz_hash_extended(timetz, bigint)`.
+fn timetz_hash_extended(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seed = seed_arg(args)?;
+    match arg(args, 0)? {
+        Datum::TimeTz(value) => {
+            let time = hash_int8_extended_folded(value.micros(), seed);
+            let zone = hash_bytes_uint32_extended(value.offset_seconds() as u32, seed);
+            Ok(Datum::Int8((time ^ zone) as i64))
+        }
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected time with time zone, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `timestamp_hash(timestamp)`.
+fn timestamp_hash(args: &[Datum]) -> Result<Datum, FuncError> {
+    match arg(args, 0)? {
+        Datum::Timestamp(value) => Ok(Datum::Int4(hash_int8_folded(value.micros()) as i32)),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected timestamp, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `timestamp_hash_extended(timestamp, bigint)`.
+fn timestamp_hash_extended(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seed = seed_arg(args)?;
+    match arg(args, 0)? {
+        Datum::Timestamp(value) => Ok(Datum::Int8(
+            hash_int8_extended_folded(value.micros(), seed) as i64,
+        )),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected timestamp, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `timestamptz_hash(timestamptz)`.
+fn timestamptz_hash(args: &[Datum]) -> Result<Datum, FuncError> {
+    match arg(args, 0)? {
+        Datum::TimestampTz(value) => Ok(Datum::Int4(hash_int8_folded(value.micros()) as i32)),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected timestamp with time zone, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `timestamptz_hash_extended(timestamptz, bigint)`.
+fn timestamptz_hash_extended(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seed = seed_arg(args)?;
+    match arg(args, 0)? {
+        Datum::TimestampTz(value) => Ok(Datum::Int8(
+            hash_int8_extended_folded(value.micros(), seed) as i64,
+        )),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected timestamp with time zone, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Computes PostgreSQL's `interval_cmp_value` low 64 bits.
+fn interval_cmp_micros(value: &rusty_types::datetime::Interval) -> i64 {
+    const USECS_PER_DAY: i128 = 86_400_000_000;
+    let days = i128::from(value.months) * 30 + i128::from(value.days);
+    let span = days * USECS_PER_DAY + i128::from(value.micros);
+    span as i64
+}
+
+/// `interval_hash(interval)`.
+fn interval_hash(args: &[Datum]) -> Result<Datum, FuncError> {
+    match arg(args, 0)? {
+        Datum::Interval(value) => Ok(Datum::Int4(
+            hash_int8_folded(interval_cmp_micros(value)) as i32,
+        )),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected interval, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `interval_hash_extended(interval, bigint)`.
+fn interval_hash_extended(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seed = seed_arg(args)?;
+    match arg(args, 0)? {
+        Datum::Interval(value) => Ok(Datum::Int8(
+            hash_int8_extended_folded(interval_cmp_micros(value), seed) as i64,
+        )),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected interval, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `uuid_hash(uuid)`.
+fn uuid_hash(args: &[Datum]) -> Result<Datum, FuncError> {
+    match arg(args, 0)? {
+        Datum::Uuid(value) => Ok(Datum::Int4(hash_bytes(value.as_bytes()) as i32)),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected uuid, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `uuid_hash_extended(uuid, bigint)`.
+fn uuid_hash_extended(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seed = seed_arg(args)?;
+    match arg(args, 0)? {
+        Datum::Uuid(value) => Ok(Datum::Int8(
+            hash_bytes_extended(value.as_bytes(), seed) as i64,
+        )),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected uuid, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `pg_lsn_hash(pg_lsn)`.
+fn pg_lsn_hash(args: &[Datum]) -> Result<Datum, FuncError> {
+    match arg(args, 0)? {
+        Datum::PgLsn(value) => Ok(Datum::Int4(hash_int8_folded(value.0 as i64) as i32)),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected pg_lsn, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `pg_lsn_hash_extended(pg_lsn, bigint)`.
+fn pg_lsn_hash_extended(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seed = seed_arg(args)?;
+    match arg(args, 0)? {
+        Datum::PgLsn(value) => Ok(Datum::Int8(
+            hash_int8_extended_folded(value.0 as i64, seed) as i64,
+        )),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected pg_lsn, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// PostgreSQL's `jsonb_hash_extended`: walks the canonical jsonb tree with
+/// the same rotation/flag combination as `src/backend/utils/adt/jsonb_op.c`.
+fn jsonb_hash_extended(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seed = seed_arg(args)?;
+    let value = match arg(args, 0)? {
+        Datum::Jsonb(text) | Datum::Json(text) => Jsonb::parse(text).map_err(|_| {
+            FuncError::InvalidArgument(format!("invalid input syntax for type json: \"{text}\""))
+        })?,
+        other => {
+            return Err(FuncError::InvalidArgument(format!(
+                "expected jsonb, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    let root = value.as_value();
+    let result = match root {
+        JsonValue::Array(items) if items.is_empty() => seed,
+        JsonValue::Object(entries) if entries.is_empty() => seed,
+        JsonValue::Array(_) | JsonValue::Object(_) => {
+            let mut hash = 0u64;
+            hash_jsonb_container_extended(root, seed, &mut hash)?;
+            hash
+        }
+        scalar_value => {
+            let hash = JSONB_FLAG_ARRAY_EXTENDED;
+            let scalar_hash = jsonb_scalar_hash_value_extended(scalar_value, seed)?;
+            rotate_high_and_low_32bits(hash) ^ scalar_hash
+        }
+    };
+    Ok(Datum::Int8(result as i64))
+}
+
+/// PostgreSQL `JB_FARRAY` repeated in both 32-bit halves.
+const JSONB_FLAG_ARRAY_EXTENDED: u64 = 0x4000_0000_4000_0000;
+/// PostgreSQL `JB_FOBJECT` repeated in both 32-bit halves.
+const JSONB_FLAG_OBJECT_EXTENDED: u64 = 0x2000_0000_2000_0000;
+
+/// Walks one JSONB container, mixing its scalar children into `hash`.
+fn hash_jsonb_container_extended(
+    value: &JsonValue,
+    seed: u64,
+    hash: &mut u64,
+) -> Result<(), FuncError> {
+    match value {
+        JsonValue::Array(items) => {
+            *hash ^= JSONB_FLAG_ARRAY_EXTENDED;
+            for item in items {
+                hash_jsonb_value_extended(item, seed, hash)?;
+            }
+        }
+        JsonValue::Object(entries) => {
+            *hash ^= JSONB_FLAG_OBJECT_EXTENDED;
+            for (key, item) in entries {
+                let key_hash = hash_bytes_extended(key.as_bytes(), seed);
+                *hash = rotate_high_and_low_32bits(*hash) ^ key_hash;
+                hash_jsonb_value_extended(item, seed, hash)?;
+            }
+        }
+        scalar_value => {
+            hash_jsonb_scalar_extended(scalar_value, seed, hash)?;
+        }
+    }
+    Ok(())
+}
+
+/// Hashes one JSONB value, recursing into containers.
+fn hash_jsonb_value_extended(
+    value: &JsonValue,
+    seed: u64,
+    hash: &mut u64,
+) -> Result<(), FuncError> {
+    match value {
+        JsonValue::Array(_) | JsonValue::Object(_) => {
+            hash_jsonb_container_extended(value, seed, hash)
+        }
+        scalar_value => hash_jsonb_scalar_extended(scalar_value, seed, hash),
+    }
+}
+
+/// Mixes one scalar JSONB value into `hash` using PostgreSQL's rotation and
+/// extended scalar hashing.
+fn hash_jsonb_scalar_extended(
+    value: &JsonValue,
+    seed: u64,
+    hash: &mut u64,
+) -> Result<(), FuncError> {
+    let scalar_hash = jsonb_scalar_hash_value_extended(value, seed)?;
+    *hash = rotate_high_and_low_32bits(*hash) ^ scalar_hash;
+    Ok(())
+}
+
+/// Computes the extended hash of one JSONB scalar value.
+fn jsonb_scalar_hash_value_extended(value: &JsonValue, seed: u64) -> Result<u64, FuncError> {
+    match value {
+        JsonValue::Null => Ok(seed.wrapping_add(0x01)),
+        JsonValue::Bool(flag) => {
+            if seed != 0 {
+                Ok(hash_bytes_uint32_extended(u32::from(*flag), seed))
+            } else if *flag {
+                Ok(0x02)
+            } else {
+                Ok(0x04)
+            }
+        }
+        JsonValue::Number(text) => {
+            let numeric = rusty_types::numeric::Numeric::parse(text)
+                .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+            Ok(hash_numeric_extended_value(&numeric, seed))
+        }
+        JsonValue::String(text) => Ok(hash_bytes_extended(text.as_bytes(), seed)),
+        JsonValue::Array(_) | JsonValue::Object(_) => Err(FuncError::InvalidArgument(
+            "unexpected container in jsonb scalar hash".into(),
+        )),
     }
 }
 

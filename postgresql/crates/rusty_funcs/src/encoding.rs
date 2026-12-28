@@ -25,6 +25,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "length", text, OID_INT4, true, length)?;
     scalar(registry, "char_length", text, OID_INT4, true, length)?;
     scalar(registry, "character_length", text, OID_INT4, true, length)?;
+    scalar(registry, "textlen", text, OID_INT4, true, length)?;
     scalar(registry, "to_ascii", text, OID_TEXT, true, to_ascii)?;
     scalar(
         registry,
