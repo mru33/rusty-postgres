@@ -37,8 +37,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rusty_catalog::{
-    Acl, Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, CatalogStore, DatabaseEntry,
-    ENCODING_UTF8, ForeignKeyAction, FunctionEntry, FunctionKind, IndexEntry, Namespace, ObjectAddress, Oid, PG_ATTRDEF_RELATION,
+    Acl, Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, CatalogStore, ConstraintEntry,
+    ConstraintKind, DatabaseEntry, ENCODING_UTF8, ForeignKeyAction, FunctionEntry, FunctionKind,
+    IndexEntry, Namespace, ObjectAddress, Oid, PG_ATTRDEF_RELATION,
     PG_ATTRIBUTE_RELATION, PG_AUTHID_RELATION, PG_CLASS_RELATION, PG_DATABASE_RELATION,
     PG_DESCRIPTION_RELATION, PG_ENUM_RELATION, PG_INDEX_RELATION, PG_INHERITS_RELATION,
     PG_LANGUAGE_RELATION, PG_NAMESPACE_RELATION, PG_PARTITIONED_TABLE_RELATION, PG_POLICY_RELATION,
@@ -645,6 +646,33 @@ pub(crate) struct EngineInner {
     autovacuum_marks: BTreeMap<u32, AutoVacuumMarks>,
     _wal: Option<WalWriter>,
     _buffers: BufferPool,
+}
+
+/// A constraint normalized for the `information_schema` views.
+#[derive(Clone, Debug)]
+struct InfoSchemaConstraint {
+    /// Constraint OID.
+    oid: u32,
+    /// Constraint name.
+    name: String,
+    /// Schema of the constraint.
+    schema: String,
+    /// Relation the constraint belongs to.
+    relation: u32,
+    /// Constraint kind.
+    kind: ConstraintKind,
+    /// Local column attribute numbers.
+    columns: Vec<i16>,
+    /// Referenced relation OID for foreign keys.
+    referenced_relation: u32,
+    /// Referenced column attribute numbers for foreign keys.
+    referenced_columns: Vec<i16>,
+    /// Raw expression text for check constraints.
+    expression: Option<String>,
+    /// Action on referenced delete.
+    on_delete: ForeignKeyAction,
+    /// Action on referenced update.
+    on_update: ForeignKeyAction,
 }
 
 impl Engine {
@@ -19423,7 +19451,679 @@ impl EngineInner {
         out.insert(INFO_SCHEMA_TABLES_OID.value(), table_rows);
         out.insert(INFO_SCHEMA_VIEWS_OID.value(), view_rows);
         out.insert(INFO_SCHEMA_COLUMNS_OID.value(), column_rows);
+
+        let constraints = self.information_schema_constraints();
+        let mut table_constraint_rows = Vec::new();
+        let mut key_column_rows = Vec::new();
+        let mut referential_rows = Vec::new();
+        let mut constraint_column_rows: BTreeSet<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        )> = BTreeSet::new();
+        let mut check_rows = Vec::new();
+
+        for constraint in &constraints {
+            let Some((relation, table_schema)) =
+                self.information_schema_relation(constraint.relation)
+            else {
+                continue;
+            };
+            let table_name = relation.name.clone();
+            let constraint_schema = if constraint.schema.is_empty() {
+                table_schema.clone()
+            } else {
+                constraint.schema.clone()
+            };
+            let constraint_type = match constraint.kind {
+                ConstraintKind::Check => "CHECK",
+                ConstraintKind::ForeignKey => "FOREIGN KEY",
+                ConstraintKind::PrimaryKey => "PRIMARY KEY",
+                ConstraintKind::Unique => "UNIQUE",
+                ConstraintKind::Exclusion => "EXCLUDE",
+                ConstraintKind::NotNull => continue,
+            };
+            table_constraint_rows.push(vec![
+                Datum::Text(db_name.clone()),
+                Datum::Text(constraint_schema.clone()),
+                Datum::Text(constraint.name.clone()),
+                Datum::Text(db_name.clone()),
+                Datum::Text(table_schema.clone()),
+                Datum::Text(table_name.clone()),
+                Datum::Text(constraint_type.to_owned()),
+                Datum::Text("NO".to_owned()),
+                Datum::Text("NO".to_owned()),
+                Datum::Text("YES".to_owned()),
+            ]);
+
+            if matches!(
+                constraint.kind,
+                ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::ForeignKey
+            ) {
+                for (position, attnum) in constraint.columns.iter().enumerate() {
+                    let Ok(attribute) = relation.attribute_by_number(*attnum) else {
+                        continue;
+                    };
+                    let position_in_unique = if constraint.kind == ConstraintKind::ForeignKey
+                        && position < constraint.referenced_columns.len()
+                    {
+                        Datum::Int4(i32::try_from(position + 1).unwrap_or(i32::MAX))
+                    } else {
+                        Datum::Null
+                    };
+                    key_column_rows.push(vec![
+                        Datum::Text(db_name.clone()),
+                        Datum::Text(constraint_schema.clone()),
+                        Datum::Text(constraint.name.clone()),
+                        Datum::Text(db_name.clone()),
+                        Datum::Text(table_schema.clone()),
+                        Datum::Text(table_name.clone()),
+                        Datum::Text(attribute.name.clone()),
+                        Datum::Int4(i32::try_from(position + 1).unwrap_or(i32::MAX)),
+                        position_in_unique,
+                    ]);
+                }
+            }
+
+            if constraint.kind == ConstraintKind::ForeignKey {
+                let unique_constraint = constraints.iter().find(|candidate| {
+                    candidate.relation == constraint.referenced_relation
+                        && matches!(
+                            candidate.kind,
+                            ConstraintKind::PrimaryKey | ConstraintKind::Unique
+                        )
+                        && !candidate.columns.is_empty()
+                        && (candidate.columns == constraint.referenced_columns
+                            || (constraint.referenced_columns.is_empty()
+                                && candidate.kind == ConstraintKind::PrimaryKey))
+                });
+                let (
+                    unique_catalog,
+                    unique_schema,
+                    unique_name,
+                ) = match unique_constraint {
+                    Some(candidate) => (
+                        Datum::Text(db_name.clone()),
+                        Datum::Text(candidate.schema.clone()),
+                        Datum::Text(candidate.name.clone()),
+                    ),
+                    None => (Datum::Null, Datum::Null, Datum::Null),
+                };
+                referential_rows.push(vec![
+                    Datum::Text(db_name.clone()),
+                    Datum::Text(constraint_schema.clone()),
+                    Datum::Text(constraint.name.clone()),
+                    unique_catalog,
+                    unique_schema,
+                    unique_name,
+                    Datum::Text("NONE".to_owned()),
+                    Datum::Text(constraint.on_update.sql().to_owned()),
+                    Datum::Text(constraint.on_delete.sql().to_owned()),
+                ]);
+            }
+
+            for attnum in &constraint.columns {
+                if let Ok(attribute) = relation.attribute_by_number(*attnum) {
+                    constraint_column_rows.insert((
+                        db_name.clone(),
+                        table_schema.clone(),
+                        table_name.clone(),
+                        attribute.name.clone(),
+                        db_name.clone(),
+                        constraint_schema.clone(),
+                        constraint.name.clone(),
+                    ));
+                }
+            }
+            if constraint.kind == ConstraintKind::ForeignKey
+                && let Some((referenced, referenced_schema)) =
+                    self.information_schema_relation(constraint.referenced_relation)
+            {
+                for attnum in &constraint.referenced_columns {
+                    if let Ok(attribute) = referenced.attribute_by_number(*attnum) {
+                        constraint_column_rows.insert((
+                            db_name.clone(),
+                            referenced_schema.clone(),
+                            referenced.name.clone(),
+                            attribute.name.clone(),
+                            db_name.clone(),
+                            constraint_schema.clone(),
+                            constraint.name.clone(),
+                        ));
+                    }
+                }
+            }
+
+            if constraint.kind == ConstraintKind::Check {
+                let clause = constraint
+                    .expression
+                    .clone()
+                    .filter(|expression| !expression.is_empty())
+                    .unwrap_or_else(|| "true".to_owned());
+                check_rows.push(vec![
+                    Datum::Text(db_name.clone()),
+                    Datum::Text(constraint_schema.clone()),
+                    Datum::Text(constraint.name.clone()),
+                    Datum::Text(clause),
+                ]);
+            }
+        }
+
+        // Domain CHECK constraints also appear in information_schema.check_constraints.
+        let mut domain_types: Vec<&TypeMeta> = self
+            .ddl
+            .types
+            .values()
+            .filter(|meta| meta.kind == UserTypeKind::Domain)
+            .collect();
+        domain_types.sort_by(|left, right| {
+            (&left.name, left.oid).cmp(&(&right.name, right.oid))
+        });
+        for meta in domain_types {
+            let Ok(namespace) = self.catalog.namespace_by_oid(Oid::new(meta.namespace)) else {
+                continue;
+            };
+            if is_hidden_information_schema_schema(&namespace.name) {
+                continue;
+            }
+            for check in &meta.checks {
+                check_rows.push(vec![
+                    Datum::Text(db_name.clone()),
+                    Datum::Text(namespace.name.clone()),
+                    Datum::Text(check.name.clone()),
+                    Datum::Text(check.expr.clone()),
+                ]);
+            }
+        }
+
+        let constraint_column_rows: Vec<Vec<Datum>> = constraint_column_rows
+            .into_iter()
+            .map(|(table_catalog, table_schema, table_name, column_name, constraint_catalog, constraint_schema, constraint_name)| {
+                vec![
+                    Datum::Text(table_catalog),
+                    Datum::Text(table_schema),
+                    Datum::Text(table_name),
+                    Datum::Text(column_name),
+                    Datum::Text(constraint_catalog),
+                    Datum::Text(constraint_schema),
+                    Datum::Text(constraint_name),
+                ]
+            })
+            .collect();
+
+        out.insert(
+            INFO_SCHEMA_TABLE_CONSTRAINTS_OID.value(),
+            table_constraint_rows,
+        );
+        out.insert(INFO_SCHEMA_KEY_COLUMN_USAGE_OID.value(), key_column_rows);
+        out.insert(
+            INFO_SCHEMA_REFERENTIAL_CONSTRAINTS_OID.value(),
+            referential_rows,
+        );
+        out.insert(
+            INFO_SCHEMA_CONSTRAINT_COLUMN_USAGE_OID.value(),
+            constraint_column_rows,
+        );
+        out.insert(INFO_SCHEMA_CHECK_CONSTRAINTS_OID.value(), check_rows);
+        out.insert(
+            INFO_SCHEMA_ROUTINES_OID.value(),
+            self.information_schema_routines_rows(&db_name),
+        );
+        out.insert(
+            INFO_SCHEMA_TRIGGERS_OID.value(),
+            self.information_schema_triggers_rows(&db_name),
+        );
+        out.insert(
+            INFO_SCHEMA_SEQUENCES_OID.value(),
+            self.information_schema_sequences_rows(&db_name),
+        );
+        out.insert(
+            INFO_SCHEMA_DOMAINS_OID.value(),
+            self.information_schema_domains_rows(&db_name),
+        );
         out
+    }
+
+    /// Returns a relation and its schema when it is a user-visible relation.
+    fn information_schema_relation(&self, relation_oid: u32) -> Option<(&Relation, String)> {
+        let relation = self
+            .catalog
+            .relation_by_oid(Oid::new(relation_oid))
+            .ok()?;
+        let schema = self
+            .catalog
+            .namespace_by_oid(relation.namespace)
+            .ok()?
+            .name
+            .clone();
+        if is_hidden_information_schema_schema(&schema) {
+            return None;
+        }
+        Some((relation, schema))
+    }
+
+    /// Returns the SQL type name of a type OID for information_schema output.
+    fn information_schema_type_name(&self, type_oid: u32) -> String {
+        self.catalog
+            .type_name(Oid::new(type_oid))
+            .unwrap_or_else(|| rusty_funcs::type_name(type_oid).to_owned())
+    }
+
+    /// Collects every table constraint from the catalog and persisted DDL
+    /// metadata, normalizing it for the information_schema constraint views.
+    ///
+    /// `CREATE TABLE` records `PRIMARY KEY` and `UNIQUE` as unique indexes in
+    /// this engine, so simple unique indexes that have no matching catalog
+    /// constraint are included as index-backed constraints.
+    fn information_schema_constraints(&self) -> Vec<InfoSchemaConstraint> {
+        let mut out: Vec<InfoSchemaConstraint> = Vec::new();
+        let mut seen_oids: BTreeSet<u32> = BTreeSet::new();
+        let mut seen_keys: BTreeSet<(u32, String)> = BTreeSet::new();
+
+        let mut catalog_constraints: Vec<ConstraintEntry> =
+            self.catalog.constraints().cloned().collect();
+        catalog_constraints.sort_by_key(|constraint| constraint.oid.value());
+        for constraint in catalog_constraints {
+            if constraint.kind == ConstraintKind::NotNull {
+                continue;
+            }
+            let Some((relation, table_schema)) =
+                self.information_schema_relation(constraint.relation.value())
+            else {
+                continue;
+            };
+            let schema = self
+                .catalog
+                .namespace_by_oid(constraint.namespace)
+                .map(|namespace| namespace.name.clone())
+                .unwrap_or_else(|_| table_schema.clone());
+            if !seen_oids.insert(constraint.oid.value())
+                || !seen_keys.insert((relation.oid.value(), constraint.name.clone()))
+            {
+                continue;
+            }
+            out.push(InfoSchemaConstraint {
+                oid: constraint.oid.value(),
+                name: constraint.name,
+                schema,
+                relation: relation.oid.value(),
+                kind: constraint.kind,
+                columns: constraint.columns,
+                referenced_relation: constraint.referenced_relation.value(),
+                referenced_columns: constraint.referenced_columns,
+                expression: constraint.expression,
+                on_delete: constraint.on_delete,
+                on_update: constraint.on_update,
+            });
+        }
+
+        // Persisted check and foreign key metadata may not have a catalog
+        // entry yet (for example in a very old snapshot); include them once.
+        for check in self.ddl.table_checks.values() {
+            let Some((relation, table_schema)) =
+                self.information_schema_relation(check.relation)
+            else {
+                continue;
+            };
+            if seen_oids.contains(&check.oid)
+                || seen_keys.contains(&(relation.oid.value(), check.name.clone()))
+                || !seen_oids.insert(check.oid)
+                || !seen_keys.insert((relation.oid.value(), check.name.clone()))
+            {
+                continue;
+            }
+            let schema = self
+                .catalog
+                .namespace_by_oid(Oid::new(check.namespace))
+                .map(|namespace| namespace.name.clone())
+                .unwrap_or_else(|_| table_schema.clone());
+            out.push(InfoSchemaConstraint {
+                oid: check.oid,
+                name: check.name.clone(),
+                schema,
+                relation: relation.oid.value(),
+                kind: ConstraintKind::Check,
+                columns: check.columns.clone(),
+                referenced_relation: Oid::INVALID.value(),
+                referenced_columns: Vec::new(),
+                expression: Some(check.expression.clone()),
+                on_delete: ForeignKeyAction::NoAction,
+                on_update: ForeignKeyAction::NoAction,
+            });
+        }
+        for foreign_key in self.ddl.foreign_keys.values() {
+            let Some((relation, table_schema)) =
+                self.information_schema_relation(foreign_key.relation)
+            else {
+                continue;
+            };
+            if seen_oids.contains(&foreign_key.oid)
+                || seen_keys.contains(&(relation.oid.value(), foreign_key.name.clone()))
+                || !seen_oids.insert(foreign_key.oid)
+                || !seen_keys.insert((relation.oid.value(), foreign_key.name.clone()))
+            {
+                continue;
+            }
+            let schema = self
+                .catalog
+                .namespace_by_oid(Oid::new(foreign_key.namespace))
+                .map(|namespace| namespace.name.clone())
+                .unwrap_or_else(|_| table_schema.clone());
+            out.push(InfoSchemaConstraint {
+                oid: foreign_key.oid,
+                name: foreign_key.name.clone(),
+                schema,
+                relation: relation.oid.value(),
+                kind: ConstraintKind::ForeignKey,
+                columns: foreign_key.columns.clone(),
+                referenced_relation: foreign_key.referenced_relation,
+                referenced_columns: foreign_key.referenced_columns.clone(),
+                expression: None,
+                on_delete: foreign_key.on_delete,
+                on_update: foreign_key.on_update,
+            });
+        }
+
+        let mut indexes: BTreeMap<u32, IndexEntry> = BTreeMap::new();
+        for index in self.catalog.indexes() {
+            indexes.insert(index.oid.value(), index.clone());
+        }
+        for storage in self.indexes.values() {
+            indexes.insert(storage.entry.oid.value(), storage.entry.clone());
+        }
+        let mut indexes: Vec<IndexEntry> = indexes.into_values().collect();
+        indexes.sort_by_key(|index| index.oid.value());
+        for index in indexes {
+            if !index.unique
+                || !index.expressions.is_empty()
+                || index.predicate.is_some()
+                || index.columns.is_empty()
+                || index.columns.iter().any(|column| *column <= 0)
+            {
+                continue;
+            }
+            let Some((relation, schema)) =
+                self.information_schema_relation(index.relation.value())
+            else {
+                continue;
+            };
+            let primary = index.primary || index.name == format!("{}_pkey", relation.name);
+            let kind = if primary {
+                ConstraintKind::PrimaryKey
+            } else {
+                ConstraintKind::Unique
+            };
+            if seen_keys.contains(&(relation.oid.value(), index.name.clone())) {
+                continue;
+            }
+            if out.iter().any(|constraint| {
+                constraint.relation == relation.oid.value()
+                    && (constraint.kind == kind && constraint.columns == index.columns
+                        || (primary && constraint.kind == ConstraintKind::PrimaryKey))
+            }) {
+                continue;
+            }
+            seen_oids.insert(index.oid.value());
+            seen_keys.insert((relation.oid.value(), index.name.clone()));
+            out.push(InfoSchemaConstraint {
+                oid: index.oid.value(),
+                name: index.name.clone(),
+                schema: schema.clone(),
+                relation: relation.oid.value(),
+                kind,
+                columns: index.columns.clone(),
+                referenced_relation: Oid::INVALID.value(),
+                referenced_columns: Vec::new(),
+                expression: None,
+                on_delete: ForeignKeyAction::NoAction,
+                on_update: ForeignKeyAction::NoAction,
+            });
+        }
+
+        out.sort_by(|left, right| {
+            (&left.schema, &left.name, left.oid).cmp(&(&right.schema, &right.name, right.oid))
+        });
+        out
+    }
+
+    /// Builds the rows of `information_schema.routines`.
+    fn information_schema_routines_rows(&self, db_name: &str) -> Vec<Vec<Datum>> {
+        static BUILTINS: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+        let builtins = BUILTINS.get_or_init(Registry::bootstrap);
+        let mut entries: Vec<(String, String, u32, Vec<Datum>)> = Vec::new();
+        let mut seen_oids: BTreeSet<u32> = BTreeSet::new();
+        for def in builtins.iter() {
+            if !seen_oids.insert(def.oid) {
+                continue;
+            }
+            entries.push((
+                "pg_catalog".to_owned(),
+                def.name.to_owned(),
+                def.oid,
+                vec![
+                    Datum::Text(db_name.to_owned()),
+                    Datum::Text("pg_catalog".to_owned()),
+                    Datum::Text(format!("{}_{}", def.name, def.oid)),
+                    Datum::Text(db_name.to_owned()),
+                    Datum::Text("pg_catalog".to_owned()),
+                    Datum::Text(def.name.to_owned()),
+                    Datum::Text("FUNCTION".to_owned()),
+                    Datum::Text(self.information_schema_type_name(def.ret)),
+                    Datum::Text("internal".to_owned()),
+                ],
+            ));
+        }
+        let mut user_functions: Vec<&FunctionEntry> = self.catalog.functions().collect();
+        user_functions.sort_by_key(|entry| entry.oid.value());
+        for entry in user_functions {
+            let Ok(namespace) = self.catalog.namespace_by_oid(entry.namespace) else {
+                continue;
+            };
+            if is_hidden_information_schema_schema(&namespace.name)
+                || !seen_oids.insert(entry.oid.value())
+            {
+                continue;
+            }
+            let routine_type = if entry.kind == FunctionKind::Procedure {
+                "PROCEDURE"
+            } else {
+                "FUNCTION"
+            };
+            let data_type = if entry.kind == FunctionKind::Procedure {
+                Datum::Null
+            } else {
+                Datum::Text(self.information_schema_type_name(entry.return_type.value()))
+            };
+            let language = self
+                .ddl
+                .functions
+                .get(&entry.oid.value())
+                .map(|meta| meta.language.clone())
+                .unwrap_or_else(|| "sql".to_owned());
+            entries.push((
+                namespace.name.clone(),
+                entry.name.clone(),
+                entry.oid.value(),
+                vec![
+                    Datum::Text(db_name.to_owned()),
+                    Datum::Text(namespace.name.clone()),
+                    Datum::Text(format!("{}_{}", entry.name, entry.oid.value())),
+                    Datum::Text(db_name.to_owned()),
+                    Datum::Text(namespace.name.clone()),
+                    Datum::Text(entry.name.clone()),
+                    Datum::Text(routine_type.to_owned()),
+                    data_type,
+                    Datum::Text(language),
+                ],
+            ));
+        }
+        entries.sort_by(|left, right| {
+            (&left.0, &left.1, left.2).cmp(&(&right.0, &right.1, right.2))
+        });
+        entries.into_iter().map(|(_, _, _, row)| row).collect()
+    }
+
+    /// Builds the rows of `information_schema.triggers`.
+    fn information_schema_triggers_rows(&self, db_name: &str) -> Vec<Vec<Datum>> {
+        let mut triggers: Vec<&TriggerMeta> = self.ddl.triggers.values().collect();
+        triggers.sort_by_key(|trigger| trigger.oid);
+        let mut orders: BTreeMap<(u32, String), i32> = BTreeMap::new();
+        let mut rows = Vec::new();
+        for trigger in triggers {
+            let Some((relation, schema)) = self.information_schema_relation(trigger.relation)
+            else {
+                continue;
+            };
+            let function_name = self
+                .catalog
+                .function_by_oid(Oid::new(trigger.function_oid))
+                .map(|entry| entry.name.clone())
+                .unwrap_or_else(|_| trigger.function_oid.to_string());
+            let statement = if trigger.args.is_empty() {
+                format!("EXECUTE FUNCTION {function_name}()")
+            } else {
+                let args = trigger
+                    .args
+                    .iter()
+                    .map(|arg| format!("'{}'", arg.replace('\'', "''")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("EXECUTE FUNCTION {function_name}({args})")
+            };
+            let orientation = if trigger.for_each_row {
+                "ROW"
+            } else {
+                "STATEMENT"
+            };
+            let events: Vec<&str> = trigger
+                .events
+                .split(" OR ")
+                .map(str::trim)
+                .filter(|event| !event.is_empty())
+                .collect();
+            let events: Vec<&str> = if events.is_empty() {
+                vec![""]
+            } else {
+                events
+            };
+            for event in events {
+                let key = (trigger.relation, format!("{}:{event}", trigger.timing));
+                let order = orders.entry(key).or_insert(0);
+                *order += 1;
+                rows.push(vec![
+                    Datum::Text(db_name.to_owned()),
+                    Datum::Text(schema.clone()),
+                    Datum::Text(trigger.name.clone()),
+                    Datum::Text(event.to_owned()),
+                    Datum::Text(db_name.to_owned()),
+                    Datum::Text(schema.clone()),
+                    Datum::Text(relation.name.clone()),
+                    Datum::Int4(*order),
+                    trigger
+                        .when
+                        .clone()
+                        .map(Datum::Text)
+                        .unwrap_or(Datum::Null),
+                    Datum::Text(statement.clone()),
+                    Datum::Text(orientation.to_owned()),
+                    Datum::Text(trigger.timing.clone()),
+                ]);
+            }
+        }
+        rows.sort_by(|left, right| {
+            let key = |row: &Vec<Datum>| {
+                (
+                    match row.get(5) {
+                        Some(Datum::Text(value)) => value.clone(),
+                        _ => String::new(),
+                    },
+                    match row.get(6) {
+                        Some(Datum::Text(value)) => value.clone(),
+                        _ => String::new(),
+                    },
+                    match row.get(2) {
+                        Some(Datum::Text(value)) => value.clone(),
+                        _ => String::new(),
+                    },
+                    match row.get(3) {
+                        Some(Datum::Text(value)) => value.clone(),
+                        _ => String::new(),
+                    },
+                )
+            };
+            key(left).cmp(&key(right))
+        });
+        rows
+    }
+
+    /// Builds the rows of `information_schema.sequences`.
+    fn information_schema_sequences_rows(&self, db_name: &str) -> Vec<Vec<Datum>> {
+        let mut sequences: Vec<&SequenceMeta> = self.ddl.sequences.values().collect();
+        sequences.sort_by_key(|sequence| sequence.oid);
+        let mut rows = Vec::new();
+        for meta in sequences {
+            let Some((relation, schema)) = self.information_schema_relation(meta.oid) else {
+                continue;
+            };
+            let precision = match meta.data_type {
+                type_oid if type_oid == oid::OID_INT2 => 16,
+                type_oid if type_oid == oid::OID_INT4 => 32,
+                _ => 64,
+            };
+            rows.push(vec![
+                Datum::Text(db_name.to_owned()),
+                Datum::Text(schema),
+                Datum::Text(relation.name.clone()),
+                Datum::Text(self.information_schema_type_name(meta.data_type)),
+                Datum::Int4(precision),
+                Datum::Int4(2),
+                Datum::Int4(0),
+                Datum::Text(meta.start.to_string()),
+                Datum::Text(meta.min_value.to_string()),
+                Datum::Text(meta.max_value.to_string()),
+                Datum::Text(meta.increment.to_string()),
+                Datum::Text(if meta.cycle { "YES" } else { "NO" }.to_owned()),
+            ]);
+        }
+        rows
+    }
+
+    /// Builds the rows of `information_schema.domains`.
+    fn information_schema_domains_rows(&self, db_name: &str) -> Vec<Vec<Datum>> {
+        let mut domains: Vec<&TypeMeta> = self
+            .ddl
+            .types
+            .values()
+            .filter(|meta| meta.kind == UserTypeKind::Domain)
+            .collect();
+        domains.sort_by(|left, right| {
+            (&left.name, left.oid).cmp(&(&right.name, right.oid))
+        });
+        let mut rows = Vec::new();
+        for meta in domains {
+            let Ok(namespace) = self.catalog.namespace_by_oid(Oid::new(meta.namespace)) else {
+                continue;
+            };
+            if is_hidden_information_schema_schema(&namespace.name) {
+                continue;
+            }
+            rows.push(vec![
+                Datum::Text(db_name.to_owned()),
+                Datum::Text(namespace.name.clone()),
+                Datum::Text(meta.name.clone()),
+                Datum::Text(self.information_schema_type_name(meta.base_type)),
+                meta.default_expr
+                    .clone()
+                    .map(Datum::Text)
+                    .unwrap_or(Datum::Null),
+                Datum::Text(if meta.not_null { "NO" } else { "YES" }.to_owned()),
+            ]);
+        }
+        rows
     }
 
     // -- plan execution -----------------------------------------------------
@@ -24995,14 +25695,26 @@ const INFO_SCHEMA_TABLES_OID: Oid = Oid::new(13_300);
 const INFO_SCHEMA_COLUMNS_OID: Oid = Oid::new(13_301);
 const INFO_SCHEMA_VIEWS_OID: Oid = Oid::new(13_302);
 const INFO_SCHEMA_SCHEMATA_OID: Oid = Oid::new(13_303);
+const INFO_SCHEMA_TABLE_CONSTRAINTS_OID: Oid = Oid::new(13_304);
+const INFO_SCHEMA_KEY_COLUMN_USAGE_OID: Oid = Oid::new(13_305);
+const INFO_SCHEMA_REFERENTIAL_CONSTRAINTS_OID: Oid = Oid::new(13_306);
+const INFO_SCHEMA_CONSTRAINT_COLUMN_USAGE_OID: Oid = Oid::new(13_307);
+const INFO_SCHEMA_CHECK_CONSTRAINTS_OID: Oid = Oid::new(13_308);
+const INFO_SCHEMA_ROUTINES_OID: Oid = Oid::new(13_309);
+const INFO_SCHEMA_TRIGGERS_OID: Oid = Oid::new(13_310);
+const INFO_SCHEMA_SEQUENCES_OID: Oid = Oid::new(13_311);
+const INFO_SCHEMA_DOMAINS_OID: Oid = Oid::new(13_312);
 
 /// Returns `true` when `oid` is a virtual information_schema relation handled
 /// by the server rather than heap storage.
 pub(crate) fn is_information_schema_relation(oid: Oid) -> bool {
-    matches!(
-        oid.value(),
-        13_300 | 13_301 | 13_302 | 13_303
-    )
+    matches!(oid.value(), 13_300..=13_312)
+}
+
+/// Returns `true` for schemas whose relations are internal and must not
+/// appear as user objects in information_schema views.
+fn is_hidden_information_schema_schema(schema: &str) -> bool {
+    schema == "pg_catalog" || schema == "information_schema" || schema.starts_with("pg_toast")
 }
 
 /// Returns `true` when `oid` is a virtual relation generated by the server
@@ -25062,6 +25774,138 @@ fn add_information_schema_relations(catalog: &mut Catalog) -> Result<(), DbError
                 ("default_character_set_schema", oid::OID_TEXT),
                 ("default_character_set_name", oid::OID_TEXT),
                 ("sql_path", oid::OID_TEXT),
+            ],
+        ),
+        (
+            INFO_SCHEMA_TABLE_CONSTRAINTS_OID,
+            "table_constraints",
+            &[
+                ("constraint_catalog", oid::OID_TEXT),
+                ("constraint_schema", oid::OID_TEXT),
+                ("constraint_name", oid::OID_TEXT),
+                ("table_catalog", oid::OID_TEXT),
+                ("table_schema", oid::OID_TEXT),
+                ("table_name", oid::OID_TEXT),
+                ("constraint_type", oid::OID_TEXT),
+                ("is_deferrable", oid::OID_TEXT),
+                ("initially_deferred", oid::OID_TEXT),
+                ("enforced", oid::OID_TEXT),
+            ],
+        ),
+        (
+            INFO_SCHEMA_KEY_COLUMN_USAGE_OID,
+            "key_column_usage",
+            &[
+                ("constraint_catalog", oid::OID_TEXT),
+                ("constraint_schema", oid::OID_TEXT),
+                ("constraint_name", oid::OID_TEXT),
+                ("table_catalog", oid::OID_TEXT),
+                ("table_schema", oid::OID_TEXT),
+                ("table_name", oid::OID_TEXT),
+                ("column_name", oid::OID_TEXT),
+                ("ordinal_position", oid::OID_INT4),
+                ("position_in_unique_constraint", oid::OID_INT4),
+            ],
+        ),
+        (
+            INFO_SCHEMA_REFERENTIAL_CONSTRAINTS_OID,
+            "referential_constraints",
+            &[
+                ("constraint_catalog", oid::OID_TEXT),
+                ("constraint_schema", oid::OID_TEXT),
+                ("constraint_name", oid::OID_TEXT),
+                ("unique_constraint_catalog", oid::OID_TEXT),
+                ("unique_constraint_schema", oid::OID_TEXT),
+                ("unique_constraint_name", oid::OID_TEXT),
+                ("match_option", oid::OID_TEXT),
+                ("update_rule", oid::OID_TEXT),
+                ("delete_rule", oid::OID_TEXT),
+            ],
+        ),
+        (
+            INFO_SCHEMA_CONSTRAINT_COLUMN_USAGE_OID,
+            "constraint_column_usage",
+            &[
+                ("table_catalog", oid::OID_TEXT),
+                ("table_schema", oid::OID_TEXT),
+                ("table_name", oid::OID_TEXT),
+                ("column_name", oid::OID_TEXT),
+                ("constraint_catalog", oid::OID_TEXT),
+                ("constraint_schema", oid::OID_TEXT),
+                ("constraint_name", oid::OID_TEXT),
+            ],
+        ),
+        (
+            INFO_SCHEMA_CHECK_CONSTRAINTS_OID,
+            "check_constraints",
+            &[
+                ("constraint_catalog", oid::OID_TEXT),
+                ("constraint_schema", oid::OID_TEXT),
+                ("constraint_name", oid::OID_TEXT),
+                ("check_clause", oid::OID_TEXT),
+            ],
+        ),
+        (
+            INFO_SCHEMA_ROUTINES_OID,
+            "routines",
+            &[
+                ("specific_catalog", oid::OID_TEXT),
+                ("specific_schema", oid::OID_TEXT),
+                ("specific_name", oid::OID_TEXT),
+                ("routine_catalog", oid::OID_TEXT),
+                ("routine_schema", oid::OID_TEXT),
+                ("routine_name", oid::OID_TEXT),
+                ("routine_type", oid::OID_TEXT),
+                ("data_type", oid::OID_TEXT),
+                ("external_language", oid::OID_TEXT),
+            ],
+        ),
+        (
+            INFO_SCHEMA_TRIGGERS_OID,
+            "triggers",
+            &[
+                ("trigger_catalog", oid::OID_TEXT),
+                ("trigger_schema", oid::OID_TEXT),
+                ("trigger_name", oid::OID_TEXT),
+                ("event_manipulation", oid::OID_TEXT),
+                ("event_object_catalog", oid::OID_TEXT),
+                ("event_object_schema", oid::OID_TEXT),
+                ("event_object_table", oid::OID_TEXT),
+                ("action_order", oid::OID_INT4),
+                ("action_condition", oid::OID_TEXT),
+                ("action_statement", oid::OID_TEXT),
+                ("action_orientation", oid::OID_TEXT),
+                ("action_timing", oid::OID_TEXT),
+            ],
+        ),
+        (
+            INFO_SCHEMA_SEQUENCES_OID,
+            "sequences",
+            &[
+                ("sequence_catalog", oid::OID_TEXT),
+                ("sequence_schema", oid::OID_TEXT),
+                ("sequence_name", oid::OID_TEXT),
+                ("data_type", oid::OID_TEXT),
+                ("numeric_precision", oid::OID_INT4),
+                ("numeric_precision_radix", oid::OID_INT4),
+                ("numeric_scale", oid::OID_INT4),
+                ("start_value", oid::OID_TEXT),
+                ("minimum_value", oid::OID_TEXT),
+                ("maximum_value", oid::OID_TEXT),
+                ("increment", oid::OID_TEXT),
+                ("cycle_option", oid::OID_TEXT),
+            ],
+        ),
+        (
+            INFO_SCHEMA_DOMAINS_OID,
+            "domains",
+            &[
+                ("domain_catalog", oid::OID_TEXT),
+                ("domain_schema", oid::OID_TEXT),
+                ("domain_name", oid::OID_TEXT),
+                ("data_type", oid::OID_TEXT),
+                ("domain_default", oid::OID_TEXT),
+                ("is_nullable", oid::OID_TEXT),
             ],
         ),
     ];
