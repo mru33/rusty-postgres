@@ -135,6 +135,7 @@ mod text;
 mod textsearch;
 mod typeinfo;
 mod uuid;
+mod wal;
 mod xml;
 
 pub use aggregate::{AggregateKind, AggregateState};
