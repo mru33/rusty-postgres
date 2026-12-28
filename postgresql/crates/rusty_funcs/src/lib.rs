@@ -138,6 +138,7 @@ mod range;
 mod registry;
 mod sequence;
 mod session;
+mod session_context;
 mod sha2;
 mod size;
 mod stat_funcs;
@@ -167,6 +168,7 @@ pub use json_query::{
 pub use oid_names::{OID_JSONB_ARRAY, OID_TEXT_ARRAY, type_name};
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};
 pub use sequence::{SequenceProvider, set_sequence_provider};
+pub use session_context::{SessionContext, set_session_context};
 pub use stats::{
     DatabaseStat, RelationStat, SessionStat, StatsProvider, StatsSnapshot, set_stats_provider,
     stats_snapshot,

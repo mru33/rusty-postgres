@@ -2391,6 +2391,23 @@ fn analyze_expr(
 ) -> Result<Expr, PlannerError> {
     match &expr.kind {
         ExprKind::ColumnRef(column_ref) => {
+            if column_ref.parts.len() == 1 && !column_ref.parts[0].quoted {
+                let name = column_ref.parts[0].value.to_ascii_lowercase();
+                let function = match name.as_str() {
+                    "current_user" | "user" | "current_role" => Some("current_user"),
+                    "session_user" => Some("session_user"),
+                    "current_schema" => Some("current_schema"),
+                    "current_catalog" | "current_database" => Some("current_database"),
+                    _ => None,
+                };
+                if let Some(name) = function {
+                    return Ok(Expr::Func {
+                        name: name.to_owned(),
+                        args: Vec::new(),
+                        result_type: OID_TEXT,
+                    });
+                }
+            }
             let var = resolve_column_ref(ctx, column_ref)?;
             // `tableoid` of a plain relation is a constant; a relation with
             // inheritance children exposes it as a real subquery column.

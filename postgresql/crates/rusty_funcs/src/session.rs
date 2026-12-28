@@ -18,6 +18,7 @@ use crate::function::{FunctionKind, Implementation, Volatility};
 use crate::introspect::catalog_introspect;
 use crate::oid_names::OID_TEXT_ARRAY;
 use crate::registry::{OID_ANY, Registry};
+use crate::session_context::session_context;
 use crate::typeinfo::resolve_relation_name;
 
 /// Relation argument signatures accepted by relation-oriented helpers.
@@ -648,11 +649,17 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
 
 /// `current_database()`: returns the current database name.
 fn current_database(_: &[Datum]) -> Result<Datum, FuncError> {
+    if let Some(context) = session_context() {
+        return Ok(Datum::Text(context.database));
+    }
     Ok(Datum::Text("postgres".to_owned()))
 }
 
 /// `current_schema()`: returns the first schema on the search path.
 fn current_schema(_: &[Datum]) -> Result<Datum, FuncError> {
+    if let Some(context) = session_context() {
+        return Ok(Datum::Text(context.current_schema));
+    }
     Ok(Datum::Text("public".to_owned()))
 }
 
@@ -674,20 +681,67 @@ fn current_schemas(args: &[Datum]) -> Result<Datum, FuncError> {
     };
     let mut schemas = Vec::new();
     if include_implicit {
-        schemas.push(Datum::Text("pg_catalog".to_owned()));
+        schemas.push("pg_catalog".to_owned());
     }
-    schemas.push(Datum::Text("public".to_owned()));
-    Ok(Datum::Array(schemas))
+    match session_context() {
+        Some(context) => {
+            if let Some(search_path) = context.setting("search_path") {
+                for schema in search_path_schemas(search_path) {
+                    if !schemas.contains(&schema) {
+                        schemas.push(schema);
+                    }
+                }
+            } else if !schemas.contains(&"public".to_owned()) {
+                schemas.push("public".to_owned());
+            }
+        }
+        None => schemas.push("public".to_owned()),
+    }
+    Ok(Datum::Array(
+        schemas.into_iter().map(Datum::Text).collect(),
+    ))
 }
 
 /// `current_user`: returns the current execution role.
 fn current_user(_: &[Datum]) -> Result<Datum, FuncError> {
+    if let Some(context) = session_context() {
+        return Ok(Datum::Text(context.user));
+    }
     Ok(Datum::Text("postgres".to_owned()))
 }
 
 /// `session_user`: returns the session login role.
 fn session_user(_: &[Datum]) -> Result<Datum, FuncError> {
+    if let Some(context) = session_context() {
+        return Ok(Datum::Text(context.user));
+    }
     Ok(Datum::Text("postgres".to_owned()))
+}
+
+/// Extracts schema names from a `search_path` value, ignoring `$user`.
+fn search_path_schemas(search_path: &str) -> Vec<String> {
+    let mut schemas = Vec::new();
+    for raw in search_path.split(',') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let unquoted = if trimmed.len() >= 2
+            && trimmed.starts_with('"')
+            && trimmed.ends_with('"')
+        {
+            trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
+        } else {
+            trimmed.to_owned()
+        };
+        if unquoted.is_empty() || unquoted == "$user" {
+            continue;
+        }
+        if !schemas.contains(&unquoted) {
+            schemas.push(unquoted);
+        }
+    }
+    schemas
 }
 
 /// `inet_server_addr()`: server address, unavailable without session context.
@@ -745,8 +799,11 @@ fn pg_export_snapshot(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Text("00000001-00000001-1".to_owned()))
 }
 
-/// `pg_backend_pid()`: backend process id, placeholder without session context.
+/// `pg_backend_pid()`: backend process id.
 fn pg_backend_pid(_: &[Datum]) -> Result<Datum, FuncError> {
+    if let Some(context) = session_context() {
+        return Ok(Datum::Int4(context.backend_pid));
+    }
     Ok(Datum::Int4(0))
 }
 
@@ -765,13 +822,17 @@ fn current_setting(args: &[Datum]) -> Result<Datum, FuncError> {
         Some(Datum::Bool(value)) => *value,
         Some(other) => return Err(wrong_type("boolean", Some(other))),
     };
-    match setting_value(name) {
+    let value = match session_context() {
+        Some(context) => context.setting(name).map(str::to_owned),
+        None => setting_value(name),
+    };
+    match value {
         Some(value) => Ok(Datum::Text(value)),
         None if missing_ok => Ok(Datum::Null),
-        None => Err(FuncError::InvalidArgument(format!(
-            "unrecognized configuration parameter \"{}\"",
-            name
-        ))),
+        None => Err(FuncError::Runtime {
+            sqlstate: "42704",
+            message: format!("unrecognized configuration parameter \"{name}\""),
+        }),
     }
 }
 
@@ -938,6 +999,9 @@ fn current_query(_: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `getpgusername()`: the current user name.
 fn getpgusername(_: &[Datum]) -> Result<Datum, FuncError> {
+    if let Some(context) = session_context() {
+        return Ok(Datum::Text(context.user));
+    }
     Ok(Datum::Text("postgres".to_owned()))
 }
 

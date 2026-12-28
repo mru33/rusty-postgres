@@ -56,7 +56,9 @@ use rusty_exec::{
     Batch, ExecConfig, ExecError, Executor, IndexProvider, KeyRange, TableCursor, TableProvider,
     TableSink, Tid as ExecTid, TidBitmap,
 };
-use rusty_funcs::{CatalogIntrospectData, Registry, cast, set_catalog_introspect_provider};
+use rusty_funcs::{
+    CatalogIntrospectData, Registry, SessionContext, cast, set_catalog_introspect_provider,
+};
 use rusty_heap::{HeapTable, Tid};
 use rusty_index::{BTreeIndex, OrdComparator};
 use rusty_initdb::{CatalogSnapshot, read_snapshot, write_snapshot};
@@ -497,6 +499,7 @@ enum Request {
         params: Vec<rusty_types::Datum>,
         batch_size: usize,
         access_method: String,
+        session: SessionContext,
         reply: SyncSender<(TxnContext, Result<QueryResult, DbError>)>,
     },
     Reindex {
@@ -1014,6 +1017,7 @@ impl Engine {
         params: &[rusty_types::Datum],
         batch_size: usize,
         access_method: &str,
+        session: &SessionContext,
     ) -> Result<QueryResult, DbError> {
         let (reply_tx, reply_rx) = sync_channel(0);
         self.send(Request::Execute {
@@ -1022,11 +1026,21 @@ impl Engine {
             params: params.to_vec(),
             batch_size,
             access_method: access_method.to_owned(),
+            session: session.clone(),
             reply: reply_tx,
         })?;
         let (updated, result) = reply_rx.recv().map_err(|_| engine_gone())?;
         *context = updated;
         result
+    }
+}
+
+/// Clears the thread-local session context installed for one engine request.
+struct SessionContextGuard;
+
+impl Drop for SessionContextGuard {
+    fn drop(&mut self) {
+        rusty_funcs::set_session_context(None);
     }
 }
 
@@ -1124,10 +1138,13 @@ fn engine_loop(requests: Receiver<Request>) {
                 params,
                 batch_size,
                 access_method,
+                session,
                 reply,
             } => {
                 let outcome = match inner.as_mut() {
                     Some(inner) => {
+                        rusty_funcs::set_session_context(Some(session));
+                        let _guard = SessionContextGuard;
                         inner.run_context(context, statement, params, batch_size, &access_method)
                     }
                     None => (context, Err(engine_gone())),
