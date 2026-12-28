@@ -22,7 +22,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 10;
+const DDL_VERSION: u32 = 11;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -140,6 +140,8 @@ pub(crate) struct FunctionMeta {
     pub returns_table: Vec<(String, u32)>,
     /// Deparsed default expressions aligned with input arguments.
     pub arg_defaults: Vec<Option<String>>,
+    /// Whether the function runs with its owner's privileges (`SECURITY DEFINER`).
+    pub security_definer: bool,
 }
 
 /// Metadata of a view or materialized view.
@@ -864,6 +866,11 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 } else {
                     Vec::new()
                 };
+                let security_definer = if version >= 11 {
+                    reader.bool()?
+                } else {
+                    false
+                };
                 let mut entry = FunctionEntry::new(
                     rusty_catalog::Oid::new(oid),
                     &name,
@@ -889,6 +896,7 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                         returns_set,
                         returns_table,
                         arg_defaults,
+                        security_definer,
                     },
                 );
             }
@@ -1418,6 +1426,7 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         for default in &entry.arg_defaults {
             put_opt_str(&mut body, default.as_deref());
         }
+        put_bool(&mut body, entry.security_definer);
     }
     for entry in state.views.values() {
         put_u8(&mut body, b'V');

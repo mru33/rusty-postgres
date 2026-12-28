@@ -4146,6 +4146,14 @@ impl EngineInner {
             }
             _ => {}
         }
+        let original_statement = statement.clone();
+        if let Err(error) = self.check_table_privileges(&statement, &context.user) {
+            if !context.explicit {
+                context.clear();
+            }
+            self.current_xid = TransactionId::INVALID;
+            return (context, Err(error));
+        }
         if let Err(error) = crate::user_functions::expand_statement(
             &self.ddl.functions,
             &self.catalog,
@@ -4164,13 +4172,6 @@ impl EngineInner {
         }
         if !cacheable {
             self.invalidate_plan_cache();
-        }
-        if let Err(error) = self.check_table_privileges(&statement, &context.user) {
-            if !context.explicit {
-                context.clear();
-            }
-            self.current_xid = TransactionId::INVALID;
-            return (context, Err(error));
         }
         if context.read_only && is_write(&statement) {
             let command = read_only_command_name(&statement);
@@ -4247,7 +4248,7 @@ impl EngineInner {
         }
 
         let mut result = self.run(
-            &statement,
+            &original_statement,
             &params,
             &snapshot,
             current_xid,
@@ -4453,71 +4454,7 @@ impl EngineInner {
             return Ok(());
         }
         self.check_create_schema_privileges(statement, role_oid)?;
-        let mut checks = Vec::new();
-        collect_statement_privileges(statement, &mut checks);
-        let column_needs = collect_statement_column_needs_map(self, statement);
-        let mut checked_schemas: BTreeMap<Oid, bool> = BTreeMap::new();
-        for (name, privilege) in checks {
-            let Ok(relation) = self.resolve_relation(&name) else {
-                continue;
-            };
-            if relation.is_system() || is_virtual_relation(relation.oid) {
-                continue;
-            }
-            let namespace_oid = relation.namespace;
-            let schema_allowed = if let Some(allowed) = checked_schemas.get(&namespace_oid) {
-                *allowed
-            } else {
-                let allowed = self.schema_has_privilege(
-                    role_oid,
-                    namespace_oid,
-                    CatalogPrivilege::Usage,
-                )?;
-                checked_schemas.insert(namespace_oid, allowed);
-                allowed
-            };
-            if !schema_allowed {
-                let schema_name = self
-                    .catalog
-                    .namespace_by_oid(namespace_oid)
-                    .map(|namespace| namespace.name.clone())
-                    .unwrap_or_default();
-                return Err(DbError::new(
-                    "42501",
-                    format!("permission denied for schema {schema_name}"),
-                ));
-            }
-            let relation_oid = relation.oid;
-            let relation_name = relation.name.clone();
-            let allowed = self
-                .catalog
-                .has_privilege(
-                    role_oid,
-                    ObjectAddress::new(PG_CLASS_RELATION, relation_oid),
-                    privilege,
-                )
-                .unwrap_or(false);
-            if allowed {
-                continue;
-            }
-            if matches!(
-                privilege,
-                CatalogPrivilege::Select | CatalogPrivilege::Insert | CatalogPrivilege::Update
-            ) && self.column_privileges_allow(
-                role_oid,
-                relation_oid,
-                privilege,
-                column_needs
-                    .get(&(relation_oid.value(), privilege.bit())),
-            ) {
-                continue;
-            }
-            return Err(DbError::new(
-                "42501",
-                format!("permission denied for table {relation_name}"),
-            ));
-        }
-        Ok(())
+        check_relation_privileges(&self.catalog, self, statement, role_oid)
     }
 
     /// Checks whether `role_oid` has `privilege` on a namespace, skipping
@@ -4528,19 +4465,7 @@ impl EngineInner {
         namespace_oid: Oid,
         privilege: CatalogPrivilege,
     ) -> Result<bool, DbError> {
-        let Ok(namespace) = self.catalog.namespace_by_oid(namespace_oid) else {
-            return Ok(true);
-        };
-        if is_system_schema_name(&namespace.name) {
-            return Ok(true);
-        }
-        self.catalog
-            .has_privilege(
-                role_oid,
-                ObjectAddress::new(PG_NAMESPACE_RELATION, namespace_oid),
-                privilege,
-            )
-            .map_err(catalog_error)
+        schema_has_privilege(&self.catalog, role_oid, namespace_oid, privilege)
     }
 
     /// Checks the schema CREATE privilege needed by object-creating statements.
@@ -4598,40 +4523,6 @@ impl EngineInner {
             "42501",
             format!("permission denied for schema {schema_name}"),
         ))
-    }
-
-    /// Returns whether every required column carries `privilege` for `role_oid`.
-    fn column_privileges_allow(
-        &self,
-        role_oid: Oid,
-        relation_oid: Oid,
-        privilege: CatalogPrivilege,
-        needs: Option<&ColumnNeeds>,
-    ) -> bool {
-        let Some(needs) = needs else {
-            return false;
-        };
-        if needs.all || needs.columns.is_empty() {
-            return false;
-        }
-        let Ok(relation) = self.catalog.relation_by_oid(relation_oid) else {
-            return false;
-        };
-        needs.columns.iter().all(|column| {
-            let Ok(attribute) = relation.attribute(column) else {
-                return false;
-            };
-            let Ok(attnum) = u32::try_from(attribute.attnum) else {
-                return false;
-            };
-            self.catalog
-                .has_privilege(
-                    role_oid,
-                    ObjectAddress::with_sub_id(PG_ATTRIBUTE_RELATION, relation_oid, attnum),
-                    privilege,
-                )
-                .unwrap_or(false)
-        })
     }
 
     /// Returns the relations a statement reads and writes.
@@ -5713,6 +5604,7 @@ impl EngineInner {
         database: &str,
         command_counter: &mut u32,
     ) -> Result<QueryResult, DbError> {
+        self.check_table_privileges(statement, user)?;
         let mut expanded = statement.clone();
         if !self.ddl.functions.is_empty() {
             let functions = self.ddl.functions.clone();
@@ -5724,7 +5616,6 @@ impl EngineInner {
                 batch_size: batch_size.max(1),
                 access_method: access_method.to_owned(),
                 session_id,
-                user: user.to_owned(),
                 database: database.to_owned(),
             };
             crate::user_functions::expand_statement(
@@ -14862,6 +14753,7 @@ impl EngineInner {
             returns_set: false,
             returns_table: Vec::new(),
             arg_defaults: Vec::new(),
+            security_definer: false,
         };
         self.insert_function_row(&meta, xid, command_id)?;
         if meta.entry.acl.is_empty() {
@@ -17418,12 +17310,19 @@ impl EngineInner {
         };
         let mut volatility = Volatility::Volatile;
         let mut strict = false;
+        let mut security_definer = false;
         for option in &create.options {
             match option.name.as_str() {
                 "IMMUTABLE" => volatility = Volatility::Immutable,
                 "STABLE" => volatility = Volatility::Stable,
                 "VOLATILE" => volatility = Volatility::Volatile,
                 "STRICT" => strict = true,
+                "SECURITY" => {
+                    security_definer = option
+                        .value
+                        .as_deref()
+                        .is_some_and(|value| value.eq_ignore_ascii_case("DEFINER"));
+                }
                 _ => {}
             }
         }
@@ -17486,6 +17385,7 @@ impl EngineInner {
             returns_set,
             returns_table,
             arg_defaults,
+            security_definer,
         };
         if existing.is_some() {
             self.catalog
@@ -17644,6 +17544,7 @@ impl EngineInner {
             ));
         };
         crate::user_functions::check_function_privilege(&self.catalog, user, &meta.entry)?;
+        let effective_user = crate::user_functions::effective_user(&self.catalog, user, &meta);
         let body = meta.body.as_deref().unwrap_or(&meta.entry.source);
         let mut argument_state = SessionState::new(
             GucMap::with_defaults(),
@@ -17676,13 +17577,6 @@ impl EngineInner {
                         &call.args,
                     )?;
                 }
-                crate::user_functions::expand_statement(
-                    &self.ddl.functions,
-                    &self.catalog,
-                    user,
-                    &mut statement,
-                    None,
-                )?;
                 *command_counter = command_counter.saturating_add(1);
                 let inner_command_id = CommandId::from_u32(*command_counter);
                 let snapshot = self.snapshot(inner_command_id);
@@ -17695,7 +17589,7 @@ impl EngineInner {
                     batch_size.max(1),
                     access_method,
                     session_id,
-                    user,
+                    &effective_user,
                     database,
                     command_counter,
                 )?;
@@ -17716,7 +17610,7 @@ impl EngineInner {
                 batch_size: batch_size.max(1),
                 access_method: access_method.to_owned(),
                 session_id,
-                user: user.to_owned(),
+                user: effective_user,
                 database: database.to_owned(),
             };
             function.call(&args, &mut spi).map_err(plpgsql_to_db)?;
@@ -26439,12 +26333,16 @@ struct EnginePlpgsqlRunner<'a> {
     batch_size: usize,
     access_method: String,
     session_id: i32,
-    user: String,
     database: String,
 }
 
 impl crate::user_functions::PlpgsqlRunner for EnginePlpgsqlRunner<'_> {
-    fn call_function(&mut self, meta: &FunctionMeta, args: &[Datum]) -> Result<Datum, DbError> {
+    fn call_function(
+        &mut self,
+        meta: &FunctionMeta,
+        args: &[Datum],
+        user: &str,
+    ) -> Result<Datum, DbError> {
         self.inner.invoke_plpgsql_function(
             meta,
             args,
@@ -26453,7 +26351,7 @@ impl crate::user_functions::PlpgsqlRunner for EnginePlpgsqlRunner<'_> {
             self.batch_size,
             &self.access_method,
             self.session_id,
-            &self.user,
+            user,
             &self.database,
         )
     }
@@ -26462,6 +26360,7 @@ impl crate::user_functions::PlpgsqlRunner for EnginePlpgsqlRunner<'_> {
         &mut self,
         meta: &FunctionMeta,
         args: &[Datum],
+        user: &str,
     ) -> Result<Vec<Vec<Datum>>, DbError> {
         let result = self.inner.invoke_plpgsql_call(
             meta,
@@ -26471,7 +26370,7 @@ impl crate::user_functions::PlpgsqlRunner for EnginePlpgsqlRunner<'_> {
             self.batch_size,
             &self.access_method,
             self.session_id,
-            &self.user,
+            user,
             &self.database,
         )?;
         Ok(result.rows)
@@ -26589,6 +26488,13 @@ impl Spi for EngineSpi<'_> {
             *self.command_counter = self.command_counter.saturating_add(1);
             let command_id = CommandId::from_u32(*self.command_counter);
             let snapshot = self.inner.snapshot(command_id);
+            let previous_context = rusty_funcs::session_context();
+            if let Some(mut session_context) = previous_context.clone()
+                && session_context.user != self.user
+            {
+                session_context.user.clone_from(&self.user);
+                rusty_funcs::set_session_context(Some(session_context));
+            }
             let outcome = self.inner.run(
                 &statement,
                 params,
@@ -26602,6 +26508,7 @@ impl Spi for EngineSpi<'_> {
                 &self.database,
                 &mut *self.command_counter,
             );
+            rusty_funcs::set_session_context(previous_context);
             let outcome = outcome.map_err(db_to_spi)?;
             result = SpiResult::new(outcome.rows.clone(), outcome.tag.clone())
                 .with_columns(
@@ -29918,8 +29825,197 @@ fn local_relation_for(relation: &Relation, alias: Option<String>) -> LocalRelati
     }
 }
 
+/// Resolves relation names while analyzing statement privileges.
+trait RelationLookup {
+    /// Finds the relation named `name`.
+    fn lookup_relation(&self, name: &ObjectName) -> Result<&Relation, DbError>;
+}
+
+impl RelationLookup for EngineInner {
+    fn lookup_relation(&self, name: &ObjectName) -> Result<&Relation, DbError> {
+        self.resolve_relation(name)
+    }
+}
+
+/// Resolves relation names from a catalog snapshot.
+struct CatalogRelationLookup<'a> {
+    catalog: &'a Catalog,
+}
+
+impl RelationLookup for CatalogRelationLookup<'_> {
+    fn lookup_relation(&self, name: &ObjectName) -> Result<&Relation, DbError> {
+        match name.parts.len() {
+            1 => self.catalog.relation(&name.parts[0].value).map_err(|_| {
+                undefined_relation(&name.parts[0].value)
+            }),
+            2 => {
+                let namespace = self.catalog.namespace(&name.parts[0].value).map_err(|_| {
+                    DbError::new(
+                        sqlstate::INVALID_SCHEMA_NAME,
+                        format!("schema \"{}\" does not exist", name.parts[0].value),
+                    )
+                })?;
+                self.catalog
+                    .relation_in(namespace.oid, &name.parts[1].value)
+                    .map_err(|_| undefined_relation(&name.parts[1].value))
+            }
+            _ => Err(DbError::new(
+                sqlstate::SYNTAX_ERROR,
+                "improper qualified name (too many dotted names)",
+            )),
+        }
+    }
+}
+
+/// Checks the table privileges `statement` needs for `user` using `catalog`.
+pub(crate) fn check_table_privileges_for_user(
+    catalog: &Catalog,
+    statement: &Statement,
+    user: &str,
+) -> Result<(), DbError> {
+    let Ok(role) = catalog.role(user) else {
+        return Ok(());
+    };
+    let role_oid = role.oid;
+    if catalog.is_superuser(role_oid) {
+        return Ok(());
+    }
+    let lookup = CatalogRelationLookup { catalog };
+    check_relation_privileges(catalog, &lookup, statement, role_oid)
+}
+
+/// Checks the table privileges `statement` needs for `role_oid`.
+fn check_relation_privileges(
+    catalog: &Catalog,
+    lookup: &dyn RelationLookup,
+    statement: &Statement,
+    role_oid: Oid,
+) -> Result<(), DbError> {
+    let mut checks = Vec::new();
+    collect_statement_privileges(statement, &mut checks);
+    let column_needs = collect_statement_column_needs_map(lookup, statement);
+    let mut checked_schemas: BTreeMap<Oid, bool> = BTreeMap::new();
+    for (name, privilege) in checks {
+        let Ok(relation) = lookup.lookup_relation(&name) else {
+            continue;
+        };
+        if relation.is_system() || is_virtual_relation(relation.oid) {
+            continue;
+        }
+        let namespace_oid = relation.namespace;
+        let schema_allowed = if let Some(allowed) = checked_schemas.get(&namespace_oid) {
+            *allowed
+        } else {
+            let allowed = schema_has_privilege(
+                catalog,
+                role_oid,
+                namespace_oid,
+                CatalogPrivilege::Usage,
+            )?;
+            checked_schemas.insert(namespace_oid, allowed);
+            allowed
+        };
+        if !schema_allowed {
+            let schema_name = catalog
+                .namespace_by_oid(namespace_oid)
+                .map(|namespace| namespace.name.clone())
+                .unwrap_or_default();
+            return Err(DbError::new(
+                "42501",
+                format!("permission denied for schema {schema_name}"),
+            ));
+        }
+        let relation_oid = relation.oid;
+        let relation_name = relation.name.clone();
+        let allowed = catalog
+            .has_privilege(
+                role_oid,
+                ObjectAddress::new(PG_CLASS_RELATION, relation_oid),
+                privilege,
+            )
+            .unwrap_or(false);
+        if allowed {
+            continue;
+        }
+        if matches!(
+            privilege,
+            CatalogPrivilege::Select | CatalogPrivilege::Insert | CatalogPrivilege::Update
+        ) && column_privileges_allow(
+            catalog,
+            role_oid,
+            relation_oid,
+            privilege,
+            column_needs.get(&(relation_oid.value(), privilege.bit())),
+        ) {
+            continue;
+        }
+        return Err(DbError::new(
+            "42501",
+            format!("permission denied for table {relation_name}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks whether `role_oid` has `privilege` on a namespace, skipping
+/// PostgreSQL's built-in and temporary schemas.
+fn schema_has_privilege(
+    catalog: &Catalog,
+    role_oid: Oid,
+    namespace_oid: Oid,
+    privilege: CatalogPrivilege,
+) -> Result<bool, DbError> {
+    let Ok(namespace) = catalog.namespace_by_oid(namespace_oid) else {
+        return Ok(true);
+    };
+    if is_system_schema_name(&namespace.name) {
+        return Ok(true);
+    }
+    catalog
+        .has_privilege(
+            role_oid,
+            ObjectAddress::new(PG_NAMESPACE_RELATION, namespace_oid),
+            privilege,
+        )
+        .map_err(catalog_error)
+}
+
+/// Returns whether every required column carries `privilege` for `role_oid`.
+fn column_privileges_allow(
+    catalog: &Catalog,
+    role_oid: Oid,
+    relation_oid: Oid,
+    privilege: CatalogPrivilege,
+    needs: Option<&ColumnNeeds>,
+) -> bool {
+    let Some(needs) = needs else {
+        return false;
+    };
+    if needs.all || needs.columns.is_empty() {
+        return false;
+    }
+    let Ok(relation) = catalog.relation_by_oid(relation_oid) else {
+        return false;
+    };
+    needs.columns.iter().all(|column| {
+        let Ok(attribute) = relation.attribute(column) else {
+            return false;
+        };
+        let Ok(attnum) = u32::try_from(attribute.attnum) else {
+            return false;
+        };
+        catalog
+            .has_privilege(
+                role_oid,
+                ObjectAddress::with_sub_id(PG_ATTRIBUTE_RELATION, relation_oid, attnum),
+                privilege,
+            )
+            .unwrap_or(false)
+    })
+}
+
 fn collect_statement_column_needs_map(
-    engine: &EngineInner,
+    engine: &dyn RelationLookup,
     statement: &Statement,
 ) -> BTreeMap<(u32, u32), ColumnNeeds> {
     let mut out = BTreeMap::new();
@@ -29929,7 +30025,7 @@ fn collect_statement_column_needs_map(
 }
 
 fn collect_statement_column_needs(
-    engine: &EngineInner,
+    engine: &dyn RelationLookup,
     statement: &Statement,
     inherited_ctes: &BTreeSet<String>,
     out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
@@ -29949,7 +30045,7 @@ fn collect_statement_column_needs(
                 }
             }
             let target = engine
-                .resolve_relation(&insert.table)
+                .lookup_relation(&insert.table)
                 .ok()
                 .filter(|relation| {
                     !relation.is_system() && !is_virtual_relation(relation.oid)
@@ -30058,7 +30154,7 @@ fn collect_statement_column_needs(
                 }
             }
             let target = engine
-                .resolve_relation(&update.table)
+                .lookup_relation(&update.table)
                 .ok()
                 .filter(|relation| {
                     !relation.is_system() && !is_virtual_relation(relation.oid)
@@ -30162,7 +30258,7 @@ fn collect_statement_column_needs(
                 }
             }
             let target = engine
-                .resolve_relation(&delete.table)
+                .lookup_relation(&delete.table)
                 .ok()
                 .filter(|relation| {
                     !relation.is_system() && !is_virtual_relation(relation.oid)
@@ -30210,7 +30306,7 @@ fn collect_statement_column_needs(
 }
 
 fn collect_select_column_needs(
-    engine: &EngineInner,
+    engine: &dyn RelationLookup,
     select: &SelectStmt,
     inherited_ctes: &BTreeSet<String>,
     out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
@@ -30385,7 +30481,7 @@ fn collect_select_column_needs(
 }
 
 fn collect_select_body_column_needs(
-    engine: &EngineInner,
+    engine: &dyn RelationLookup,
     body: &SelectBody,
     cte_names: &BTreeSet<String>,
     out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
@@ -30431,7 +30527,7 @@ fn collect_select_body_column_needs(
 }
 
 fn collect_local_relations_from_items(
-    engine: &EngineInner,
+    engine: &dyn RelationLookup,
     items: &[FromItem],
     cte_names: &BTreeSet<String>,
     locals: &mut Vec<LocalRelation>,
@@ -30461,7 +30557,7 @@ fn collect_local_relations_from_items(
 }
 
 fn collect_local_relations_from_relation(
-    engine: &EngineInner,
+    engine: &dyn RelationLookup,
     relation: &FromRelation,
     cte_names: &BTreeSet<String>,
     locals: &mut Vec<LocalRelation>,
@@ -30479,7 +30575,7 @@ fn collect_local_relations_from_relation(
                 *has_unknown = true;
                 return;
             }
-            match engine.resolve_relation(name) {
+            match engine.lookup_relation(name) {
                 Ok(relation)
                     if !relation.is_system() && !is_virtual_relation(relation.oid) =>
                 {
@@ -30542,7 +30638,7 @@ fn collect_local_relations_from_relation(
 }
 
 fn collect_join_constraint_column_needs(
-    engine: &EngineInner,
+    engine: &dyn RelationLookup,
     items: &[FromItem],
     privilege: CatalogPrivilege,
     locals: &[LocalRelation],
@@ -30608,7 +30704,7 @@ fn collect_join_constraint_column_needs(
 }
 
 fn collect_group_by_column_needs(
-    engine: &EngineInner,
+    engine: &dyn RelationLookup,
     group: &rusty_sql::ast::GroupByItem,
     locals: &[LocalRelation],
     has_unknown: bool,
@@ -30641,7 +30737,7 @@ fn collect_group_by_column_needs(
 }
 
 fn collect_select_items_column_needs(
-    engine: &EngineInner,
+    engine: &dyn RelationLookup,
     items: &[SelectItem],
     privilege: CatalogPrivilege,
     locals: &[LocalRelation],
@@ -30664,7 +30760,7 @@ fn collect_select_items_column_needs(
 }
 
 fn collect_window_spec_column_needs(
-    engine: &EngineInner,
+    engine: &dyn RelationLookup,
     spec: &rusty_sql::ast::WindowSpec,
     locals: &[LocalRelation],
     has_unknown: bool,
@@ -30717,7 +30813,7 @@ fn collect_window_spec_column_needs(
 }
 
 fn collect_expr_column_needs(
-    engine: &EngineInner,
+    engine: &dyn RelationLookup,
     expr: &Expr,
     privilege: CatalogPrivilege,
     locals: &[LocalRelation],
