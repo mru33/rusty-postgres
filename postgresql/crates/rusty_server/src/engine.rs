@@ -89,8 +89,8 @@ use rusty_sql::ast::{
 };
 use rusty_storage::BufferPool;
 use rusty_txn::{
-    IsolationLevel, LockMode as TxnLockMode, LockOwner, LockRequest, LockTag, SavepointStack,
-    SharedTransactions, WaitPolicy,
+    IsolationLevel, LockMode as TxnLockMode, LockOwner, LockRequest, LockTag, PreparedEntry,
+    SavepointStack, SharedTransactions, WaitPolicy,
 };
 use rusty_types::Datum;
 use rusty_types::typeio::TypeIo;
@@ -577,6 +577,13 @@ pub(crate) struct EngineInner {
     /// Transaction that created each temporary table, so rolling it back removes
     /// the table like PostgreSQL's transactional DDL.
     temp_create_xids: BTreeMap<u32, u32>,
+    /// Relations created by an uncommitted transaction, keyed by relation OID
+    /// with the creating xid. They are hidden from other transactions until
+    /// that transaction commits.
+    pending_relations: BTreeMap<u32, u32>,
+    /// Transaction id of the statement currently executing, used to decide
+    /// which pending relations are visible.
+    current_xid: TransactionId,
     /// The search_path entries from the current session, without the implicit
     /// `pg_temp` prefix, used to choose where new unqualified objects go.
     session_search_path: Vec<String>,
@@ -853,6 +860,8 @@ impl Engine {
             temp_namespaces: BTreeMap::new(),
             temp_on_commit: BTreeMap::new(),
             temp_create_xids: BTreeMap::new(),
+            pending_relations: BTreeMap::new(),
+            current_xid: TransactionId::INVALID,
             session_search_path: initial_search_path,
             sequence_sessions: BTreeMap::new(),
             next_xid_path,
@@ -3287,6 +3296,25 @@ impl EngineInner {
         batch_size: usize,
         access_method: &str,
     ) -> (TxnContext, Result<QueryResult, DbError>) {
+        self.current_xid = context.xid.unwrap_or(TransactionId::INVALID);
+        match &statement {
+            Statement::PrepareTransaction(stmt) => {
+                let result = self.prepare_transaction(&mut context, &stmt.gid);
+                self.current_xid = TransactionId::INVALID;
+                return (context, result);
+            }
+            Statement::CommitPrepared(stmt) => {
+                let result = self.commit_prepared(&context, &stmt.gid);
+                self.current_xid = TransactionId::INVALID;
+                return (context, result);
+            }
+            Statement::RollbackPrepared(stmt) => {
+                let result = self.rollback_prepared(&context, &stmt.gid);
+                self.current_xid = TransactionId::INVALID;
+                return (context, result);
+            }
+            _ => {}
+        }
         if let Err(error) = crate::user_functions::expand_statement(
             &self.ddl.functions,
             &self.catalog,
@@ -3296,12 +3324,14 @@ impl EngineInner {
             if !context.explicit {
                 context.clear();
             }
+            self.current_xid = TransactionId::INVALID;
             return (context, Err(error));
         }
         if let Err(error) = self.check_table_privileges(&statement, &context.user) {
             if !context.explicit {
                 context.clear();
             }
+            self.current_xid = TransactionId::INVALID;
             return (context, Err(error));
         }
         let write = is_write(&statement);
@@ -3311,18 +3341,22 @@ impl EngineInner {
                 if !context.explicit {
                     context.clear();
                 }
+                self.current_xid = TransactionId::INVALID;
                 return (context, Err(error));
             }
         };
+        self.current_xid = context.xid.unwrap_or(TransactionId::INVALID);
         if let Err(error) = self.acquire_statement_locks(&statement, &mut context) {
             // A pending lock wait leaves the transaction open so the session
             // can wait and retry the statement; any other error ends it.
             if error.wait.is_none() {
                 self.end_statement(&mut context, implicit, false);
             }
+            self.current_xid = TransactionId::INVALID;
             return (context, Err(error));
         }
         let current_xid = context.xid.unwrap_or(TransactionId::INVALID);
+        self.current_xid = current_xid;
 
         let result = self.run(
             &statement,
@@ -3346,6 +3380,7 @@ impl EngineInner {
         }
 
         self.end_statement(&mut context, implicit, result.is_ok());
+        self.current_xid = TransactionId::INVALID;
         (context, result)
     }
 
@@ -3640,6 +3675,149 @@ impl EngineInner {
         Snapshot::new(xmin, self.next_xid, xip, command_id)
     }
 
+    /// Executes `PREPARE TRANSACTION 'gid'`.
+    fn prepare_transaction(
+        &mut self,
+        context: &mut TxnContext,
+        gid: &str,
+    ) -> Result<QueryResult, DbError> {
+        if !context.explicit {
+            return Err(DbError::new(
+                "25P01",
+                "PREPARE TRANSACTION can only be used in transaction blocks",
+            ));
+        }
+        let xid = match context.xid {
+            Some(xid) => xid,
+            None => {
+                let xid = self.assign_xid()?;
+                context.xid = Some(xid);
+                xid
+            }
+        };
+        let mut entry = PreparedEntry::new(gid, xid.as_u32(), context.isolation)
+            .with_owner(context.user.clone())
+            .with_database(context.database.clone());
+        for (relation, mode) in &context.table_locks {
+            entry = entry.with_relation(*relation, *mode);
+        }
+        self.transactions
+            .prepared
+            .prepare(entry)
+            .map_err(DbError::from)?;
+        self.transactions.locks.transfer(
+            LockOwner::transaction(context.backend_pid, xid.as_u32()),
+            LockOwner::transaction(0, xid.as_u32()),
+        );
+        write_next_xid(&self.next_xid_path, self.next_xid)?;
+        context.clear();
+        Ok(QueryResult::command("PREPARE TRANSACTION"))
+    }
+
+    /// Executes `COMMIT PREPARED 'gid'`.
+    fn commit_prepared(
+        &mut self,
+        context: &TxnContext,
+        gid: &str,
+    ) -> Result<QueryResult, DbError> {
+        if context.explicit {
+            return Err(DbError::new(
+                "25P01",
+                "COMMIT PREPARED cannot be run in a transaction block",
+            ));
+        }
+        let entry = self
+            .transactions
+            .prepared
+            .commit(gid)
+            .map_err(DbError::from)?;
+        let xid = TransactionId::from_u32(entry.xid);
+        if entry.isolation.uses_ssi() {
+            let _ = self
+                .transactions
+                .ssi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit(xid);
+        }
+        self.clog
+            .set_status(xid, TransactionStatus::Committed)
+            .map_err(mvcc_error)?;
+        self.active.remove(&entry.xid);
+        self.clog.checkpoint().map_err(mvcc_error)?;
+        write_next_xid(&self.next_xid_path, self.next_xid)?;
+        self.transactions
+            .locks
+            .release_owner(LockOwner::transaction(0, entry.xid));
+        self.publish_pending_relations(entry.xid);
+        self.temp_create_xids
+            .retain(|_, created| *created != entry.xid);
+        Ok(QueryResult::command("COMMIT PREPARED"))
+    }
+
+    /// Executes `ROLLBACK PREPARED 'gid'`.
+    fn rollback_prepared(
+        &mut self,
+        context: &TxnContext,
+        gid: &str,
+    ) -> Result<QueryResult, DbError> {
+        if context.explicit {
+            return Err(DbError::new(
+                "25P01",
+                "ROLLBACK PREPARED cannot be run in a transaction block",
+            ));
+        }
+        let entry = self
+            .transactions
+            .prepared
+            .rollback(gid)
+            .map_err(DbError::from)?;
+        let xid = TransactionId::from_u32(entry.xid);
+        self.transactions
+            .ssi
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .abort(xid);
+        self.clog
+            .set_status(xid, TransactionStatus::Aborted)
+            .map_err(mvcc_error)?;
+        self.active.remove(&entry.xid);
+        self.clog.checkpoint().map_err(mvcc_error)?;
+        write_next_xid(&self.next_xid_path, self.next_xid)?;
+        self.transactions
+            .locks
+            .release_owner(LockOwner::transaction(0, entry.xid));
+        self.rollback_pending_relations(entry.xid)?;
+        Ok(QueryResult::command("ROLLBACK PREPARED"))
+    }
+
+    /// Drops the relations created by an uncommitted transaction that is
+    /// being rolled back.
+    fn rollback_pending_relations(&mut self, xid: u32) -> Result<(), DbError> {
+        let oids: Vec<u32> = self
+            .pending_relations
+            .iter()
+            .filter(|(_, creating)| **creating == xid)
+            .map(|(oid, _)| *oid)
+            .collect();
+        if oids.is_empty() {
+            return Ok(());
+        }
+        let fresh = self.assign_xid()?;
+        let snapshot = Snapshot::new(self.next_xid, self.next_xid, Vec::new(), CommandId::MAX);
+        for raw in oids {
+            self.pending_relations.remove(&raw);
+            self.drop_relation_oid(Oid::new(raw), &snapshot, fresh, CommandId::MAX)?;
+        }
+        self.clog
+            .set_status(fresh, TransactionStatus::Committed)
+            .map_err(mvcc_error)?;
+        self.active.remove(&fresh.as_u32());
+        self.clog.checkpoint().map_err(mvcc_error)?;
+        write_next_xid(&self.next_xid_path, self.next_xid)?;
+        Ok(())
+    }
+
     fn commit(&mut self, context: &TxnContext) -> Result<(), DbError> {
         self.stats.release_locks(context.backend_pid);
         if let Some(xid) = context.xid {
@@ -3666,6 +3844,7 @@ impl EngineInner {
             self.transactions
                 .locks
                 .release_owner(LockOwner::transaction(context.backend_pid, xid.as_u32()));
+            self.publish_pending_relations(xid.as_u32());
         }
         self.apply_on_commit_actions(context.backend_pid)?;
         if let Some(xid) = context.xid {
@@ -3692,6 +3871,7 @@ impl EngineInner {
             self.transactions
                 .locks
                 .release_owner(LockOwner::transaction(context.backend_pid, xid.as_u32()));
+            self.publish_pending_relations(xid.as_u32());
         }
         self.rollback_temporary_creations(context.xid)?;
         Ok(())
@@ -5001,6 +5181,9 @@ impl EngineInner {
         relation.parents = parents.clone();
 
         self.catalog.add_relation(relation).map_err(catalog_error)?;
+        if xid.is_normal() {
+            self.pending_relations.insert(oid.value(), xid.as_u32());
+        }
         for attribute in &attributes {
             self.catalog
                 .add_attribute(oid, attribute.clone())
@@ -7320,6 +7503,12 @@ impl EngineInner {
         let statement = &rewritten;
         let registry = self.index_registry();
         let mut catalog = self.catalog.clone();
+        for relation in self.pending_relations.keys() {
+            let oid = Oid::new(*relation);
+            if !self.relation_visible(oid) {
+                let _ = catalog.drop_relation(oid);
+            }
+        }
         if let Some(namespace) = self.temp_namespaces.get(&session_id) {
             let mut path = vec![namespace.clone()];
             path.extend(catalog.search_path().to_vec());
@@ -7542,10 +7731,17 @@ impl EngineInner {
 
     pub(crate) fn resolve_relation(&self, name: &ObjectName) -> Result<&Relation, DbError> {
         match name.parts.len() {
-            1 => self
-                .catalog
-                .relation(&name.parts[0].value)
-                .map_err(|_| undefined_relation(&name.parts[0].value)),
+            1 => {
+                let relation = self
+                    .catalog
+                    .relation(&name.parts[0].value)
+                    .map_err(|_| undefined_relation(&name.parts[0].value))?;
+                if self.relation_visible(relation.oid) {
+                    Ok(relation)
+                } else {
+                    Err(undefined_relation(&name.parts[0].value))
+                }
+            }
             2 => {
                 let namespace = self.catalog.namespace(&name.parts[0].value).map_err(|_| {
                     DbError::new(
@@ -7553,15 +7749,41 @@ impl EngineInner {
                         format!("schema \"{}\" does not exist", name.parts[0].value),
                     )
                 })?;
-                self.catalog
+                let relation = self
+                    .catalog
                     .relation_in(namespace.oid, &name.parts[1].value)
-                    .map_err(|_| undefined_relation(&name.parts[1].value))
+                    .map_err(|_| undefined_relation(&name.parts[1].value))?;
+                if self.relation_visible(relation.oid) {
+                    Ok(relation)
+                } else {
+                    Err(undefined_relation(&name.parts[1].value))
+                }
             }
             _ => Err(DbError::new(
                 sqlstate::SYNTAX_ERROR,
                 "improper qualified name (too many dotted names)",
             )),
         }
+    }
+
+    /// Whether a relation created by an uncommitted transaction is visible to
+    /// the statement currently executing.
+    fn relation_visible(&self, oid: Oid) -> bool {
+        match self.pending_relations.get(&oid.value()) {
+            Some(creating_xid) => {
+                *creating_xid == self.current_xid.as_u32()
+                    || self.clog.get_status(TransactionId::from_u32(*creating_xid))
+                        == TransactionStatus::Committed
+            }
+            None => true,
+        }
+    }
+
+    /// Removes relations whose creating transaction is `xid` from the pending
+    /// relation set, making them visible.
+    fn publish_pending_relations(&mut self, xid: u32) {
+        self.pending_relations
+            .retain(|_, creating_xid| *creating_xid != xid);
     }
 
     /// Rejects explicit values supplied for `GENERATED ALWAYS AS IDENTITY`
@@ -10795,6 +11017,7 @@ impl EngineInner {
         }
         self.temp_on_commit.remove(&oid.value());
         self.temp_create_xids.remove(&oid.value());
+        self.pending_relations.remove(&oid.value());
         for oids in self.temporary.values_mut() {
             oids.remove(&oid.value());
         }
@@ -15652,6 +15875,9 @@ impl EngineInner {
                     relation.columns.push(attribute);
                 }
                 self.catalog.add_relation(relation).map_err(catalog_error)?;
+                if xid.is_normal() {
+                    self.pending_relations.insert(oid.value(), xid.as_u32());
+                }
                 self.write_relation_rows(oid, xid, command_id)?;
                 oid
             }
@@ -15781,6 +16007,9 @@ impl EngineInner {
             );
         }
         self.catalog.add_relation(relation).map_err(catalog_error)?;
+        if xid.is_normal() {
+            self.pending_relations.insert(oid.value(), xid.as_u32());
+        }
         let storage = match method {
             AccessMethod::Heap => {
                 let path = relation_path(&self.data_dir, oid.value());
@@ -15889,6 +16118,9 @@ impl EngineInner {
             );
         }
         self.catalog.add_relation(relation).map_err(catalog_error)?;
+        if xid.is_normal() {
+            self.pending_relations.insert(oid.value(), xid.as_u32());
+        }
         let storage = match method {
             AccessMethod::Heap => {
                 let path = relation_path(&self.data_dir, oid.value());
@@ -16443,6 +16675,9 @@ impl EngineInner {
         self.catalog
             .add_relation(relation)
             .map_err(catalog_error)?;
+        if xid.is_normal() {
+            self.pending_relations.insert(oid.value(), xid.as_u32());
+        }
         self.write_relation_rows(oid, xid, command_id)?;
         self.ddl.sequences.insert(oid.value(), sequence);
         Ok(oid)
@@ -18638,7 +18873,11 @@ impl EngineInner {
             })
             .collect();
         let mut virtual_rows = self.information_schema_rows();
-        virtual_rows.extend(crate::system_views::rows(&self.catalog, &self.ddl));
+        virtual_rows.extend(crate::system_views::rows(
+            &self.catalog,
+            &self.ddl,
+            &self.transactions.prepared,
+        ));
         let check_constraints = self.collect_check_constraints();
         let domain_constraints = self.collect_domain_constraints();
         let generated_columns = self.collect_generated_columns();
@@ -20971,6 +21210,9 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Explain(_) => "EXPLAIN",
         Statement::Copy(_) => "COPY",
         Statement::Prepare(_) => "PREPARE",
+        Statement::PrepareTransaction(_) => "PREPARE TRANSACTION",
+        Statement::CommitPrepared(_) => "COMMIT PREPARED",
+        Statement::RollbackPrepared(_) => "ROLLBACK PREPARED",
         Statement::Execute(_) => "EXECUTE",
         Statement::Deallocate(_) => "DEALLOCATE",
         Statement::Discard(_) => "DISCARD",

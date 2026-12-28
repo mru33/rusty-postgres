@@ -724,7 +724,13 @@ impl<'a> Parser<'a> {
             Some(Keyword::Commit | Keyword::Rollback)
         ) && self.word_at(1).as_deref() == Some("prepared")
         {
-            return Ok(Statement::Utility(self.parse_utility("TWO-PHASE COMMIT")?));
+            let commit = self.peek_keyword() == Some(Keyword::Commit);
+            let stmt = self.parse_two_phase()?;
+            return Ok(if commit {
+                Statement::CommitPrepared(stmt)
+            } else {
+                Statement::RollbackPrepared(stmt)
+            });
         }
         if self.check_word("create")
             && (self.word_at(1).as_deref() == Some("rule")
@@ -864,7 +870,7 @@ impl<'a> Parser<'a> {
             Some(Keyword::Explain) => Ok(Statement::Explain(self.parse_explain()?)),
             Some(Keyword::Copy) => Ok(Statement::Copy(self.parse_copy()?)),
             Some(Keyword::Prepare) if self.word_at(1).as_deref() == Some("transaction") => Ok(
-                Statement::Utility(self.parse_utility("PREPARE TRANSACTION")?),
+                Statement::PrepareTransaction(self.parse_prepare_transaction()?),
             ),
             Some(Keyword::Prepare) => Ok(Statement::Prepare(self.parse_prepare()?)),
             Some(Keyword::Execute) => Ok(Statement::Execute(self.parse_execute()?)),
@@ -9351,6 +9357,30 @@ impl<'a> Parser<'a> {
         };
         self.advance();
         Some(value)
+    }
+
+    /// Parses `PREPARE TRANSACTION 'gid'`.
+    fn parse_prepare_transaction(&mut self) -> Result<TwoPhaseStmt, ParseError> {
+        let start = self.peek().span.start;
+        self.expect_keyword(Keyword::Prepare)?;
+        self.expect_keyword(Keyword::Transaction)?;
+        let gid = self.parse_string()?;
+        Ok(TwoPhaseStmt {
+            gid,
+            span: self.span_from(start),
+        })
+    }
+
+    /// Parses `COMMIT PREPARED 'gid'` or `ROLLBACK PREPARED 'gid'`.
+    fn parse_two_phase(&mut self) -> Result<TwoPhaseStmt, ParseError> {
+        let start = self.peek().span.start;
+        self.advance();
+        self.expect_word("prepared")?;
+        let gid = self.parse_string()?;
+        Ok(TwoPhaseStmt {
+            gid,
+            span: self.span_from(start),
+        })
     }
 
     fn parse_prepare(&mut self) -> Result<PrepareStmt, ParseError> {

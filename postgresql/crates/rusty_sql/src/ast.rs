@@ -118,6 +118,12 @@ pub enum Statement {
     Copy(CopyStmt),
     /// A `PREPARE`.
     Prepare(PrepareStmt),
+    /// A `PREPARE TRANSACTION 'gid'`.
+    PrepareTransaction(TwoPhaseStmt),
+    /// A `COMMIT PREPARED 'gid'`.
+    CommitPrepared(TwoPhaseStmt),
+    /// A `ROLLBACK PREPARED 'gid'`.
+    RollbackPrepared(TwoPhaseStmt),
     /// An `EXECUTE`.
     Execute(ExecuteStmt),
     /// A `DEALLOCATE`.
@@ -285,6 +291,9 @@ impl Statement {
             Self::Explain(stmt) => stmt.span,
             Self::Copy(stmt) => stmt.span,
             Self::Prepare(stmt) => stmt.span,
+            Self::PrepareTransaction(stmt) => stmt.span,
+            Self::CommitPrepared(stmt) => stmt.span,
+            Self::RollbackPrepared(stmt) => stmt.span,
             Self::Execute(stmt) => stmt.span,
             Self::Deallocate(stmt) => stmt.span,
             Self::Discard(stmt) => stmt.span,
@@ -3362,6 +3371,16 @@ pub enum CopyOptionValue {
     Star,
     /// A parenthesized column list.
     Columns(Vec<Ident>),
+}
+
+/// A two-phase commit statement: `PREPARE TRANSACTION`, `COMMIT PREPARED`
+/// or `ROLLBACK PREPARED`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TwoPhaseStmt {
+    /// Global transaction identifier.
+    pub gid: String,
+    /// Source span.
+    pub span: Span,
 }
 
 /// A `PREPARE` statement.

@@ -12,7 +12,8 @@ use rusty_catalog::{
     PG_PROC_RELATION, RelKind, Relation, RelationOptions,
 };
 use rusty_types::Datum;
-use rusty_types::catalog::{RegProc, RegType};
+use rusty_types::catalog::{RegProc, RegType, Xid};
+use rusty_types::datetime::TimestampTz;
 use rusty_types::oid;
 
 use crate::ddl::DdlState;
@@ -29,6 +30,7 @@ const PG_OPERATOR_OID: u32 = 13_407;
 const PG_OPCLASS_OID: u32 = 13_408;
 const PG_CAST_OID: u32 = 13_409;
 const PG_POLICIES_OID: u32 = 13_410;
+const PG_PREPARED_XACTS_OID: u32 = 13_411;
 
 /// One column of a virtual catalog view.
 struct ViewColumn {
@@ -183,6 +185,14 @@ const PG_POLICIES_COLUMNS: &[ViewColumn] = &[
     column("with_check", oid::OID_TEXT),
 ];
 
+const PG_PREPARED_XACTS_COLUMNS: &[ViewColumn] = &[
+    column("transaction", oid::OID_XID),
+    column("gid", oid::OID_TEXT),
+    column("prepared", oid::OID_TIMESTAMPTZ),
+    column("owner", oid::OID_NAME),
+    column("database", oid::OID_NAME),
+];
+
 /// PostgreSQL 18's complete set of operator names, used to pick operator
 /// function definitions out of the built-in registry.
 const PG18_OPERATOR_NAMES: &[&str] = &[
@@ -248,6 +258,11 @@ const VIEW_RELATIONS: &[ViewRelation] = &[
         oid: PG_POLICIES_OID,
         name: "pg_policies",
         columns: PG_POLICIES_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_PREPARED_XACTS_OID,
+        name: "pg_prepared_xacts",
+        columns: PG_PREPARED_XACTS_COLUMNS,
     },
 ];
 
@@ -495,8 +510,62 @@ fn pg_policies_rows(catalog: &Catalog, ddl: &DdlState) -> Vec<Vec<Datum>> {
     entries.into_iter().map(|entry| entry.3).collect()
 }
 
+/// Converts seconds since the Unix epoch to a `timestamptz` datum.
+fn timestamp_datum(seconds: u64) -> Datum {
+    const POSTGRES_EPOCH_UNIX_SECS: i64 = 946_684_800;
+    let micros = (seconds as i64)
+        .saturating_sub(POSTGRES_EPOCH_UNIX_SECS)
+        .saturating_mul(1_000_000);
+    Datum::TimestampTz(TimestampTz::from_micros(micros))
+}
+
+/// Builds the rows of `pg_prepared_xacts` from the prepared-transaction
+/// registry.
+fn pg_prepared_xacts_rows(
+    catalog: &Catalog,
+    prepared: &rusty_txn::PreparedTransactions,
+) -> Vec<Vec<Datum>> {
+    let fallback_owner = catalog
+        .role_by_oid(BOOTSTRAP_SUPERUSER)
+        .map(|role| role.name.clone())
+        .unwrap_or_else(|_| "postgres".to_owned());
+    let fallback_database = catalog
+        .database("postgres")
+        .map(|database| database.name.clone())
+        .ok()
+        .or_else(|| catalog.databases().next().map(|database| database.name.clone()))
+        .unwrap_or_else(|| "postgres".to_owned());
+    prepared
+        .list()
+        .into_iter()
+        .map(|entry| {
+            let owner = if entry.owner.is_empty() {
+                fallback_owner.clone()
+            } else {
+                entry.owner.clone()
+            };
+            let database = if entry.database.is_empty() {
+                fallback_database.clone()
+            } else {
+                entry.database.clone()
+            };
+            vec![
+                Datum::Xid(Xid(entry.xid)),
+                Datum::Text(entry.gid),
+                timestamp_datum(entry.prepared_at),
+                Datum::Text(owner),
+                Datum::Text(database),
+            ]
+        })
+        .collect()
+}
+
 /// Generates the rows of every virtual `pg_catalog` view.
-pub(crate) fn rows(catalog: &Catalog, ddl: &DdlState) -> BTreeMap<u32, Vec<Vec<Datum>>> {
+pub(crate) fn rows(
+    catalog: &Catalog,
+    ddl: &DdlState,
+    prepared: &rusty_txn::PreparedTransactions,
+) -> BTreeMap<u32, Vec<Vec<Datum>>> {
     let mut out = BTreeMap::new();
     out.insert(PG_PROC_RELATION.value(), pg_proc_rows(catalog));
 
@@ -724,5 +793,6 @@ pub(crate) fn rows(catalog: &Catalog, ddl: &DdlState) -> BTreeMap<u32, Vec<Vec<D
     out.insert(PG_OPCLASS_OID, Vec::new());
     out.insert(PG_CAST_OID, Vec::new());
     out.insert(PG_POLICIES_OID, pg_policies_rows(catalog, ddl));
+    out.insert(PG_PREPARED_XACTS_OID, pg_prepared_xacts_rows(catalog, prepared));
     out
 }
