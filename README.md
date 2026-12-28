@@ -88,12 +88,12 @@ with signals). The roadmap and open work live in `tmp/TODO.md`; architecture dec
 
 Current measured result (2026-12-28):
 
-| Area | rusty-postgres | PostgreSQL 18 reference |
-| --- | ---: | --- |
-| Built-in functions/operators (distinct names) | 347 | 2782 distinct names (PG18 `pg_proc`: 3397 entries including overloads) |
-| SQL statement types handled by server | 89 / 90 | 90 statement types currently modeled in our AST |
-| Server end-to-end tests (`#[test]`) | 152 | PostgreSQL-shaped behavior checks (command tags, SQLSTATEs, results) where covered |
-| Utility/DDL command e2e tests | 72 | Command-surface smoke/behavior checks |
+| Area | rusty-postgres | PostgreSQL 18 reference | Parity |
+| --- | ---: | ---: | ---: |
+| Built-in functions/operators (distinct names) | 563 | 2782 distinct names (PG18 `pg_proc`: 3397 entries including overloads) | 20.2% |
+| SQL statement types handled by server | 89 / 90 | 90 statement types currently modeled in our AST | 98.9% |
+| Server end-to-end tests (`#[test]`) | 152 | PostgreSQL-shaped behavior checks (command tags, SQLSTATEs, results) where covered | n/a |
+| Utility/DDL command e2e tests | 72 | Command-surface smoke/behavior checks | n/a |
 
 PostgreSQL reference numbers come from the official PostgreSQL 18 catalog source (`pg_proc.dat`, `REL_18_0`).
 
