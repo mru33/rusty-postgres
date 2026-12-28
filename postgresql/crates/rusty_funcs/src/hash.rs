@@ -1002,6 +1002,9 @@ fn hash_range_datum_32(range: &RangeDatum) -> Result<u32, FuncError> {
         RangeDatum::Timestamp(r) => Ok(hash_range_generic(r, &|value| {
             hash_int8_folded(value.micros())
         })),
+        RangeDatum::TimestampTz(r) => Ok(hash_range_generic(r, &|value| {
+            hash_int8_folded(value.micros())
+        })),
     }
 }
 
@@ -1022,6 +1025,9 @@ fn hash_range_datum_64(range: &RangeDatum, seed: u64) -> Result<u64, FuncError> 
             hash_bytes_uint32_extended(value.days() as u32, seed)
         })),
         RangeDatum::Timestamp(r) => Ok(hash_range_generic_extended(r, seed, &|value, seed| {
+            hash_int8_extended_folded(value.micros(), seed)
+        })),
+        RangeDatum::TimestampTz(r) => Ok(hash_range_generic_extended(r, seed, &|value, seed| {
             hash_int8_extended_folded(value.micros(), seed)
         })),
     }

@@ -63,7 +63,7 @@ pub use output::{ByteaOutput, DateOrder, DateStyle, IntervalStyle, OutputStyle};
 pub use range::{
     Bound, DateMultirange, DateRange, Int4Multirange, Int4Range, Int8Multirange, Int8Range,
     Multirange, MultirangeDatum, NumericMultirange, NumericRange, Range, RangeDatum,
-    TimestampMultirange, TimestampRange,
+    TimestampMultirange, TimestampRange, TimestampTzRange,
 };
 pub use timezone::{
     LocalTimeError, LocalTimeType, TimeZone, TimeZoneDatabase, TimeZoneError, TzifZone,

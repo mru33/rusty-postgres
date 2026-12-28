@@ -1432,6 +1432,17 @@ fn cast_value(value: Value, words: &[String], modifiers: &[String]) -> Result<Va
             .map_err(function_error)?,
         oid::OID_BOOL => Datum::Bool(parse_bool(&value.datum)?),
         oid::OID_OID => parse_oid(&value.datum)?,
+        oid::OID_REGCLASS
+        | oid::OID_REGTYPE
+        | oid::OID_REGPROC
+        | oid::OID_REGPROCEDURE
+        | oid::OID_REGOPER
+        | oid::OID_REGOPERATOR
+        | oid::OID_REGCONFIG
+        | oid::OID_REGDICTIONARY
+        | oid::OID_REGNAMESPACE
+        | oid::OID_REGROLE
+        | oid::OID_REGCOLLATION => rusty_funcs::cast(&value.datum, target).map_err(function_error)?,
         oid::OID_NUMERIC => match as_numeric(&value.datum) {
             Some(numeric) => Datum::Numeric(numeric),
             None => match Numeric::parse(&value.datum.to_string()) {
@@ -1515,6 +1526,29 @@ fn cast_target_oid(words: &[String]) -> Option<u32> {
             "float4" | "real" => oid::OID_FLOAT4,
             "float8" | "double" => oid::OID_FLOAT8,
             "oid" => oid::OID_OID,
+            "pg_lsn" => oid::OID_PG_LSN,
+            "regclass" => oid::OID_REGCLASS,
+            "regtype" => oid::OID_REGTYPE,
+            "regproc" => oid::OID_REGPROC,
+            "regprocedure" => oid::OID_REGPROCEDURE,
+            "regoper" => oid::OID_REGOPER,
+            "regoperator" => oid::OID_REGOPERATOR,
+            "regconfig" => oid::OID_REGCONFIG,
+            "regdictionary" => oid::OID_REGDICTIONARY,
+            "regnamespace" => oid::OID_REGNAMESPACE,
+            "regrole" => oid::OID_REGROLE,
+            "regcollation" => oid::OID_REGCOLLATION,
+            "int4range" => oid::OID_INT4RANGE,
+            "int8range" => oid::OID_INT8RANGE,
+            "numrange" => oid::OID_NUMRANGE,
+            "daterange" => oid::OID_DATERANGE,
+            "tsrange" => oid::OID_TSRANGE,
+            "tstzrange" => oid::OID_TSTZRANGE,
+            "int4multirange" => oid::OID_INT4MULTIRANGE,
+            "int8multirange" => oid::OID_INT8MULTIRANGE,
+            "nummultirange" => oid::OID_NUMMULTIRANGE,
+            "datemultirange" => oid::OID_DATEMULTIRANGE,
+            "tsmultirange" => oid::OID_TSMULTIRANGE,
             "bytea" => oid::OID_BYTEA,
             "date" => oid::OID_DATE,
             "time" if joined.contains("time zone") => oid::OID_TIMETZ,

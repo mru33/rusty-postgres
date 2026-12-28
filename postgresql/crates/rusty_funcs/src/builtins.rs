@@ -19,6 +19,7 @@ use crate::hooks;
 use crate::jsonb;
 use crate::jsonpath;
 use crate::keywords;
+use crate::large_object;
 use crate::math;
 use crate::misc;
 use crate::money;
@@ -77,6 +78,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     register_windows(registry)?;
     crate::sequence::register(registry)?;
     stat_funcs::register(registry)?;
+    large_object::register(registry)?;
     Ok(())
 }
 

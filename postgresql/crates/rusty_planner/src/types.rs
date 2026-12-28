@@ -11,8 +11,11 @@
 
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_CHAR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_NAME, OID_NUMERIC, OID_TEXT, OID_TIME,
-    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID,
+    OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN,
+    OID_REGCLASS, OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY, OID_REGNAMESPACE,
+    OID_REGOPER, OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE,
+    OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR,
+    OID_UUID,
 };
 
 use crate::error::PlannerError;
@@ -59,6 +62,19 @@ pub const fn type_name(oid: u32) -> &'static str {
         OID_BYTEA => "bytea",
         OID_NAME => "name",
         OID_CHAR => "\"char\"",
+        OID_OID => "oid",
+        OID_PG_LSN => "pg_lsn",
+        OID_REGCLASS => "regclass",
+        OID_REGTYPE => "regtype",
+        OID_REGPROC => "regproc",
+        OID_REGPROCEDURE => "regprocedure",
+        OID_REGOPER => "regoper",
+        OID_REGOPERATOR => "regoperator",
+        OID_REGCONFIG => "regconfig",
+        OID_REGDICTIONARY => "regdictionary",
+        OID_REGNAMESPACE => "regnamespace",
+        OID_REGROLE => "regrole",
+        OID_REGCOLLATION => "regcollation",
         OID_UNKNOWN => "unknown",
         OID_RECORD => "record",
         _ => "???",

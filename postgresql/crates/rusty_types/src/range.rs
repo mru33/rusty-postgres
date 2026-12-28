@@ -17,12 +17,13 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
-use crate::datetime::{Date, Timestamp};
+use crate::datetime::{Date, Timestamp, TimestampTz};
 use crate::error::TypeError;
 use crate::numeric::Numeric;
 use crate::oid::{
     OID_DATEMULTIRANGE, OID_DATERANGE, OID_INT4MULTIRANGE, OID_INT4RANGE, OID_INT8MULTIRANGE,
     OID_INT8RANGE, OID_NUMMULTIRANGE, OID_NUMRANGE, OID_TSMULTIRANGE, OID_TSRANGE,
+    OID_TSTZRANGE,
 };
 
 /// One endpoint of a range.
@@ -597,6 +598,8 @@ pub enum RangeDatum {
     Date(DateRange),
     /// `tsrange`.
     Timestamp(TimestampRange),
+    /// `tstzrange`.
+    TimestampTz(TimestampTzRange),
 }
 
 impl RangeDatum {
@@ -608,6 +611,7 @@ impl RangeDatum {
             Self::Numeric(_) => OID_NUMRANGE,
             Self::Date(_) => OID_DATERANGE,
             Self::Timestamp(_) => OID_TSRANGE,
+            Self::TimestampTz(_) => OID_TSTZRANGE,
         }
     }
 
@@ -619,6 +623,7 @@ impl RangeDatum {
             Self::Numeric(_) => "numrange",
             Self::Date(_) => "daterange",
             Self::Timestamp(_) => "tsrange",
+            Self::TimestampTz(_) => "tstzrange",
         }
     }
 }
@@ -631,6 +636,7 @@ impl fmt::Display for RangeDatum {
             Self::Numeric(value) => write!(f, "{value}"),
             Self::Date(value) => write!(f, "{value}"),
             Self::Timestamp(value) => write!(f, "{value}"),
+            Self::TimestampTz(value) => write!(f, "{value}"),
         }
     }
 }
@@ -696,6 +702,8 @@ pub type NumericRange = Range<Numeric>;
 pub type DateRange = Range<Date>;
 /// `tsrange`.
 pub type TimestampRange = Range<Timestamp>;
+/// `tstzrange`.
+pub type TimestampTzRange = Range<TimestampTz>;
 /// `int4multirange`.
 pub type Int4Multirange = Multirange<i32>;
 /// `int8multirange`.

@@ -200,6 +200,7 @@ pub(crate) fn resolve_type_name(name: &str) -> Option<u32> {
         "varbit" | "bit varying" => rusty_types::oid::OID_VARBIT,
         "varchar" | "character varying" => OID_VARCHAR,
         "bpchar" | "character" => OID_BPCHAR,
+        "pg_lsn" => rusty_types::oid::OID_PG_LSN,
         "regclass" => OID_REGCLASS,
         "regtype" => OID_REGTYPE,
         "regproc" => OID_REGPROC,
@@ -216,6 +217,7 @@ pub(crate) fn resolve_type_name(name: &str) -> Option<u32> {
         "numrange" => OID_NUMRANGE,
         "daterange" => OID_DATERANGE,
         "tsrange" => OID_TSRANGE,
+        "tstzrange" => rusty_types::oid::OID_TSTZRANGE,
         "int4multirange" => OID_INT4MULTIRANGE,
         "int8multirange" => OID_INT8MULTIRANGE,
         "nummultirange" => OID_NUMMULTIRANGE,
@@ -424,6 +426,21 @@ fn resolve_object_name(name: &str, table: &[(&str, u32)]) -> Option<u32> {
 /// Resolves a relation name from the built-in catalog table or a numeric OID.
 pub(crate) fn resolve_relation_name(name: &str) -> Option<u32> {
     resolve_object_name(name, RELATION_NAMES)
+}
+
+/// Resolves a namespace name from the well-known table or a numeric OID.
+pub(crate) fn resolve_namespace_name(name: &str) -> Option<u32> {
+    resolve_object_name(name, NAMESPACE_NAMES)
+}
+
+/// Resolves a role name from the well-known table or a numeric OID.
+pub(crate) fn resolve_role_name(name: &str) -> Option<u32> {
+    resolve_object_name(name, ROLE_NAMES)
+}
+
+/// Resolves a collation name from the well-known table or a numeric OID.
+pub(crate) fn resolve_collation_name(name: &str) -> Option<u32> {
+    resolve_object_name(name, COLLATION_NAMES)
 }
 
 /// Wraps an optional OID as a `Datum`.

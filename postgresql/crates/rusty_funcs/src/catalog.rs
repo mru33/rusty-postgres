@@ -92,6 +92,36 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         Implementation::Scalar(pg_current_xact_id),
     )?;
+    for (name, args, ret, function) in [
+        (
+            "pg_lsn_mi",
+            &[OID_PG_LSN, OID_PG_LSN][..],
+            OID_NUMERIC,
+            lsn_sub_lsn as crate::function::ScalarFn,
+        ),
+        (
+            "pg_lsn_pli",
+            &[OID_PG_LSN, OID_NUMERIC],
+            OID_PG_LSN,
+            lsn_add,
+        ),
+        (
+            "pg_lsn_mii",
+            &[OID_PG_LSN, OID_NUMERIC],
+            OID_PG_LSN,
+            lsn_sub_numeric,
+        ),
+    ] {
+        registry.register_builtin(
+            name,
+            args,
+            ret,
+            FunctionKind::Scalar,
+            Volatility::Immutable,
+            true,
+            Implementation::Scalar(function),
+        )?;
+    }
     Ok(())
 }
 
@@ -129,38 +159,44 @@ fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
     }
 }
 
-/// Converts a numeric offset to a byte count.
-fn lsn_offset(value: &Numeric) -> Result<u64, FuncError> {
+/// Converts a numeric offset to a signed byte count.
+fn lsn_offset(value: &Numeric) -> Result<i128, FuncError> {
     let text = value.to_string();
-    text.parse::<u64>()
+    text.parse::<i128>()
         .map_err(|_| FuncError::InvalidArgument(format!("pg_lsn out of range: {text}")))
+}
+
+/// Adds a signed byte offset to an LSN, checking the result range.
+fn shift_lsn(lsn: PgLsn, offset: i128) -> Result<Datum, FuncError> {
+    let target = i128::from(lsn.0)
+        .checked_add(offset)
+        .ok_or(FuncError::Overflow)?;
+    if !(0..=i128::from(u64::MAX)).contains(&target) {
+        return Err(FuncError::Overflow);
+    }
+    Ok(Datum::PgLsn(PgLsn(target as u64)))
 }
 
 /// `pg_lsn + numeric`.
 fn lsn_add(args: &[Datum]) -> Result<Datum, FuncError> {
     let lsn = lsn_arg(args, 0)?;
     let offset = lsn_offset(&numeric_arg(args, 1)?)?;
-    lsn.checked_add(offset)
-        .map(Datum::PgLsn)
-        .ok_or(FuncError::Overflow)
+    shift_lsn(lsn, offset)
 }
 
 /// `numeric + pg_lsn`.
 fn lsn_add_reverse(args: &[Datum]) -> Result<Datum, FuncError> {
     let offset = lsn_offset(&numeric_arg(args, 0)?)?;
     let lsn = lsn_arg(args, 1)?;
-    lsn.checked_add(offset)
-        .map(Datum::PgLsn)
-        .ok_or(FuncError::Overflow)
+    shift_lsn(lsn, offset)
 }
 
 /// `pg_lsn - numeric`.
 fn lsn_sub_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
     let lsn = lsn_arg(args, 0)?;
     let offset = lsn_offset(&numeric_arg(args, 1)?)?;
-    lsn.checked_sub(offset)
-        .map(Datum::PgLsn)
-        .ok_or(FuncError::Overflow)
+    let offset = offset.checked_neg().ok_or(FuncError::Overflow)?;
+    shift_lsn(lsn, offset)
 }
 
 /// `pg_lsn - pg_lsn`.

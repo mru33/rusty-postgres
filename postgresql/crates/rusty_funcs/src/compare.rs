@@ -622,6 +622,7 @@ fn compare_range_datums(left: &RangeDatum, right: &RangeDatum) -> Result<Orderin
         (RangeDatum::Numeric(a), RangeDatum::Numeric(b)) => Ok(compare_ranges(a, b)),
         (RangeDatum::Date(a), RangeDatum::Date(b)) => Ok(compare_ranges(a, b)),
         (RangeDatum::Timestamp(a), RangeDatum::Timestamp(b)) => Ok(compare_ranges(a, b)),
+        (RangeDatum::TimestampTz(a), RangeDatum::TimestampTz(b)) => Ok(compare_ranges(a, b)),
         _ => Err(FuncError::InvalidArgument(format!(
             "cannot compare type {} with type {}",
             left.type_name(),
