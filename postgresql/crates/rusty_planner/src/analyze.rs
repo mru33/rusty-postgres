@@ -2220,6 +2220,16 @@ struct Ctx<'a> {
     ctes: Vec<crate::query::CteQuery>,
     allow_windows: bool,
     clause: Clause,
+    /// Set while analyzing a DML `RETURNING` list, where `OLD` and `NEW`
+    /// pseudo-relations are available.
+    returning: Option<ReturningContext>,
+}
+
+/// How unqualified column references resolve in a `RETURNING` list.
+#[derive(Debug, Clone, Copy)]
+struct ReturningContext {
+    /// Whether an unqualified reference denotes the new row (`NEW`).
+    default_new: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -2239,6 +2249,7 @@ impl<'a> Ctx<'a> {
             ctes: Vec::new(),
             allow_windows: true,
             clause: Clause::Target,
+            returning: None,
         }
     }
 
@@ -2251,6 +2262,7 @@ impl<'a> Ctx<'a> {
             ctes: Vec::new(),
             allow_windows: true,
             clause: Clause::Target,
+            returning: None,
         }
     }
 
@@ -2263,6 +2275,7 @@ impl<'a> Ctx<'a> {
             ctes: self.ctes.clone(),
             allow_windows: false,
             clause: self.clause,
+            returning: self.returning,
         }
     }
 
@@ -2275,6 +2288,7 @@ impl<'a> Ctx<'a> {
             ctes: self.ctes.clone(),
             allow_windows: self.allow_windows,
             clause,
+            returning: self.returning,
         }
     }
 
@@ -2320,6 +2334,59 @@ impl<'a> Ctx<'a> {
             },
         }
     }
+}
+
+/// Resolves a column reference inside a DML `RETURNING` list.
+///
+/// `OLD.col` and `NEW.col` address the old and new table rows, which the
+/// executor lays out as two consecutive copies of the target relation.
+/// Unqualified references resolve to the same row as `NEW` for
+/// `INSERT`/`UPDATE` and `OLD` for `DELETE` (range-table index 1); the other
+/// row uses index 2. Returns `None` for ordinary references so normal
+/// resolution applies.
+fn resolve_returning_column(
+    ctx: &Ctx<'_>,
+    column_ref: &ColumnRef,
+) -> Result<Option<Var>, PlannerError> {
+    let Some(returning) = ctx.returning else {
+        return Ok(None);
+    };
+    let parts = &column_ref.parts;
+    if parts.len() == 2 && !parts[0].quoted {
+        let qualifier = parts[0].value.as_str();
+        let is_old = qualifier.eq_ignore_ascii_case("old");
+        let is_new = qualifier.eq_ignore_ascii_case("new");
+        if is_old || is_new {
+            let rte = ctx
+                .rtable()
+                .iter()
+                .find(|rte| rte.rte_index == 1)
+                .or_else(|| ctx.rtable().first())
+                .ok_or_else(|| PlannerError::UndefinedTable {
+                    name: qualifier.to_owned(),
+                    position: position(parts[0].span),
+                })?;
+            let name = &parts[1].value;
+            let column = rte.column(name).ok_or_else(|| PlannerError::UndefinedColumn {
+                name: name.clone(),
+                position: position(parts[1].span),
+            })?;
+            let varno = if is_new == returning.default_new { 1 } else { 2 };
+            return Ok(Some(Var {
+                varno,
+                relation: if is_new {
+                    "new".to_owned()
+                } else {
+                    "old".to_owned()
+                },
+                varattno: column.attnum,
+                name: column.name.clone(),
+                var_type: column.type_oid,
+                varlevelsup: 0,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 fn resolve_column_ref(ctx: &Ctx<'_>, column_ref: &ColumnRef) -> Result<Var, PlannerError> {
@@ -2514,7 +2581,10 @@ fn analyze_expr(
                     });
                 }
             }
-            let var = resolve_column_ref(ctx, column_ref)?;
+            let var = match resolve_returning_column(ctx, column_ref)? {
+                Some(var) => var,
+                None => resolve_column_ref(ctx, column_ref)?,
+            };
             // `tableoid` of a plain relation is a constant; a relation with
             // inheritance children exposes it as a real subquery column.
             if var.varattno == TABLEOID_ATTNUM {
@@ -5348,6 +5418,13 @@ fn analyze_target_list(
     for item in items {
         match &item.kind {
             SelectItemKind::Wildcard { qualifier } => {
+                if let Some(returning) = ctx.returning {
+                    if let Some(is_new) = returning_star_side(qualifier) {
+                        let varno = if is_new == returning.default_new { 1 } else { 2 };
+                        expand_returning_star(ctx, varno, is_new, &mut entries)?;
+                        continue;
+                    }
+                }
                 expand_star(qualifier, ctx.rtable(), jointree, &mut entries)?;
             }
             SelectItemKind::Expr(expr) => {
@@ -5420,6 +5497,66 @@ fn star_columns<'a>(tree: &JoinTree, rtable: &'a [RangeTblEntry]) -> Vec<StarCol
             merged
         }
     }
+}
+
+/// Returns whether an `OLD.*`/`NEW.*` qualifier names the new row.
+fn returning_star_side(qualifier: &Option<ObjectName>) -> Option<bool> {
+    let name = qualifier.as_ref()?;
+    if name.parts.len() != 1 {
+        return None;
+    }
+    let part = &name.parts[0];
+    if part.quoted {
+        return None;
+    }
+    if part.value.eq_ignore_ascii_case("old") {
+        Some(false)
+    } else if part.value.eq_ignore_ascii_case("new") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Expands `OLD.*` or `NEW.*` into one target entry per target-relation
+/// column.
+fn expand_returning_star(
+    ctx: &Ctx<'_>,
+    varno: usize,
+    is_new: bool,
+    entries: &mut Vec<TargetEntry>,
+) -> Result<(), PlannerError> {
+    let rte = ctx
+        .rtable()
+        .iter()
+        .find(|rte| rte.rte_index == 1)
+        .or_else(|| ctx.rtable().first())
+        .ok_or_else(|| PlannerError::Syntax {
+            message: "RETURNING OLD/NEW requires a target relation".to_owned(),
+            position: None,
+        })?;
+    for column in &rte.columns {
+        if column.hidden_from_star && column.name == "tableoid" {
+            continue;
+        }
+        entries.push(TargetEntry {
+            resno: 0,
+            name: column.name.clone(),
+            expr: Expr::Var(Var {
+                varno,
+                relation: if is_new {
+                    "new".to_owned()
+                } else {
+                    "old".to_owned()
+                },
+                varattno: column.attnum,
+                name: column.name.clone(),
+                var_type: column.type_oid,
+                varlevelsup: 0,
+            }),
+        });
+    }
+    Ok(())
 }
 
 fn expand_star(
@@ -6974,6 +7111,7 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
     returning_ctx.ctes = local_ctes.clone();
     returning_ctx.clause = Clause::Returning;
     returning_ctx.allow_windows = false;
+    returning_ctx.returning = Some(ReturningContext { default_new: true });
     let returning = analyze_target_list(&stmt.returning, &returning_ctx, None, false)?;
 
     let mut query = InsertQuery {
@@ -7140,7 +7278,8 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
         None => None,
     };
 
-    let returning_ctx = ctx.in_clause(Clause::Returning).without_windows();
+    let mut returning_ctx = ctx.in_clause(Clause::Returning).without_windows();
+    returning_ctx.returning = Some(ReturningContext { default_new: true });
     let returning = analyze_target_list(&stmt.returning, &returning_ctx, None, false)?;
 
     let mut query = UpdateQuery {
@@ -7201,7 +7340,8 @@ fn analyze_delete(catalog: &Catalog, stmt: &sql::DeleteStmt) -> Result<DeleteQue
         None => None,
     };
 
-    let returning_ctx = ctx.in_clause(Clause::Returning).without_windows();
+    let mut returning_ctx = ctx.in_clause(Clause::Returning).without_windows();
+    returning_ctx.returning = Some(ReturningContext { default_new: false });
     let returning = analyze_target_list(&stmt.returning, &returning_ctx, None, false)?;
 
     let mut query = DeleteQuery {

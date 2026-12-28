@@ -1756,10 +1756,23 @@ fn explain_options_format_and_flags() {
     assert!(plan.contains("Seq Scan on exo"), "plan was: {plan}");
     assert!(!plan.contains("actual time="), "plan was: {plan}");
 
+    // FORMAT JSON is supported.
+    let res = run(&mut client, "EXPLAIN (FORMAT JSON) SELECT * FROM exo");
+    assert_eq!(res[0].columns[0].name, "QUERY PLAN");
+    let plan = res[0]
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| text(&res[0], i, 0).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("\"Plan\""), "plan was: {plan}");
+    assert!(plan.contains("\"Seq Scan\""), "plan was: {plan}");
+
     // Unsupported format is rejected cleanly.
     let err = client
-        .simple_query("EXPLAIN (FORMAT JSON) SELECT * FROM exo")
-        .expect_err("json format unsupported");
+        .simple_query("EXPLAIN (FORMAT XML) SELECT * FROM exo")
+        .expect_err("xml format unsupported");
     assert_eq!(err.sqlstate(), Some("0A000"));
 }
 

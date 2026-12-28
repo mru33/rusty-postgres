@@ -3144,7 +3144,7 @@ fn explain_options(stmt: &rusty_sql::ast::ExplainStmt) -> Result<ExplainRuntimeO
             }
             "FORMAT" => {
                 let format = value.unwrap_or_else(|| "TEXT".to_owned());
-                if format != "TEXT" {
+                if format != "TEXT" && format != "JSON" {
                     return Err(DbError::feature_not_supported(&format!(
                         "EXPLAIN FORMAT {format}"
                     )));
@@ -3158,8 +3158,8 @@ fn explain_options(stmt: &rusty_sql::ast::ExplainStmt) -> Result<ExplainRuntimeO
             }
         }
     }
-    // FORMAT TEXT is the default / only supported.
-    if options.format != "TEXT" {
+    // FORMAT TEXT and FORMAT JSON are supported.
+    if options.format != "TEXT" && options.format != "JSON" {
         return Err(DbError::feature_not_supported(&format!(
             "EXPLAIN FORMAT {}",
             options.format
@@ -17345,6 +17345,24 @@ impl EngineInner {
             execution_ms = Some(exec_start.elapsed().as_secs_f64() * 1000.0);
         }
 
+        if options.format == "JSON" {
+            let actuals = options.analyze.then(|| rusty_planner::explain::ExplainActuals {
+                actual_rows: actual_rows.unwrap_or(0),
+                execution_ms: execution_ms.unwrap_or(0.0),
+                planning_ms,
+            });
+            let json = rusty_planner::explain::explain_json_with_options(
+                &plan,
+                options.verbose,
+                actuals,
+            );
+            return Ok(QueryResult::new(
+                vec![field_description("QUERY PLAN", oid::OID_TEXT)],
+                vec![vec![Datum::Text(json)]],
+                "EXPLAIN".to_owned(),
+            ));
+        }
+
         let mut text = explain(&plan);
         if options.analyze {
             let rows = actual_rows.unwrap_or(0);
@@ -19210,6 +19228,9 @@ fn collect_relation_oids(plan: &Plan, out: &mut BTreeSet<u32>) {
         }
         Plan::BitmapHeapScan(scan) => {
             out.insert(scan.relation_oid.value());
+        }
+        Plan::Insert(node) => {
+            out.insert(node.relation_oid.value());
         }
         _ => {}
     }
