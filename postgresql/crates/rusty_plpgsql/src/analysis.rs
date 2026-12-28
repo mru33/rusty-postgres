@@ -847,6 +847,10 @@ impl<'a> Analyzer<'a> {
                 let _ = self.analyze_expr(inner);
                 Ty::Known(OID_BOOL)
             }
+            ExprKind::IsJson { expr: inner, .. } => {
+                let _ = self.analyze_expr(inner);
+                Ty::Known(OID_BOOL)
+            }
             ExprKind::IsDistinctFrom { left, right, .. } => {
                 let _ = self.analyze_expr(left);
                 let _ = self.analyze_expr(right);

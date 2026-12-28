@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 
 use rusty_types::datum::Datum;
-use rusty_types::json::{JsonError, JsonValue};
+use rusty_types::json::{JsonError, JsonItemType, JsonValue, is_valid_json};
 use rusty_types::jsonb::{Jsonb, parse_path, to_jsonb as datum_to_jsonb};
 use rusty_types::oid::{OID_BOOL, OID_INT4, OID_JSON, OID_JSON_ARRAY, OID_JSONB, OID_TEXT};
 
@@ -538,6 +538,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         row_to_json,
     )?;
     scalar(registry, "to_json", &[OID_ANY], OID_JSON, false, to_json)?;
+    scalar(
+        registry,
+        "pg_is_json",
+        &[OID_ANY, OID_TEXT, OID_BOOL],
+        OID_BOOL,
+        true,
+        is_json_predicate,
+    )?;
     scalar(
         registry,
         "json_typeof",
@@ -1673,6 +1681,61 @@ fn array_to_json(args: &[Datum]) -> Result<Datum, FuncError> {
         }
         other => Err(wrong_type("anyarray", other)),
     }
+}
+
+/// `pg_is_json(value, item_type, unique_keys)`: the `IS JSON` predicate.
+fn is_json_predicate(args: &[Datum]) -> Result<Datum, FuncError> {
+    let item_type = match args.get(1) {
+        Some(Datum::Text(text)) => match text.as_str() {
+            "value" => JsonItemType::Value,
+            "array" => JsonItemType::Array,
+            "object" => JsonItemType::Object,
+            "scalar" => JsonItemType::Scalar,
+            other => {
+                return Err(FuncError::InvalidArgument(format!(
+                    "unrecognized IS JSON item type \"{other}\""
+                )));
+            }
+        },
+        _ => {
+            return Err(FuncError::InvalidArgument(
+                "IS JSON item type must be text".into(),
+            ));
+        }
+    };
+    let unique_keys = match args.get(2) {
+        Some(Datum::Bool(flag)) => *flag,
+        _ => {
+            return Err(FuncError::InvalidArgument(
+                "IS JSON unique-keys flag must be boolean".into(),
+            ));
+        }
+    };
+    let result = match args.first() {
+        Some(Datum::Text(text) | Datum::Json(text) | Datum::Jsonb(text)) => {
+            is_valid_json(text, item_type, unique_keys)
+        }
+        Some(Datum::Bytea(bytes)) => match std::str::from_utf8(bytes) {
+            Ok(text) => is_valid_json(text, item_type, unique_keys),
+            Err(_) => {
+                return Err(FuncError::InvalidArgument(
+                    "invalid byte sequence for encoding \"UTF8\"".into(),
+                ));
+            }
+        },
+        Some(other) => {
+            return Err(FuncError::InvalidArgument(format!(
+                "cannot use type {} in IS JSON predicate",
+                other.type_name()
+            )));
+        }
+        None => {
+            return Err(FuncError::InvalidArgument(
+                "IS JSON requires an input value".into(),
+            ));
+        }
+    };
+    Ok(Datum::Bool(result))
 }
 
 /// `json_typeof(json)`.

@@ -1792,6 +1792,38 @@ impl<'a> Parser<'a> {
                         },
                         span: self.span_from(start),
                     };
+                } else if self.eat_word("json") {
+                    let item_type = if self.eat_word("value") {
+                        Some(crate::ast::JsonItemType::Value)
+                    } else if self.eat_word("array") {
+                        Some(crate::ast::JsonItemType::Array)
+                    } else if self.eat_word("object") {
+                        Some(crate::ast::JsonItemType::Object)
+                    } else if self.eat_word("scalar") {
+                        Some(crate::ast::JsonItemType::Scalar)
+                    } else {
+                        None
+                    };
+                    let unique_keys = if self.eat_word("with") {
+                        self.expect_word("unique")?;
+                        let _ = self.eat_word("keys");
+                        true
+                    } else if self.eat_word("without") {
+                        self.expect_word("unique")?;
+                        let _ = self.eat_word("keys");
+                        false
+                    } else {
+                        false
+                    };
+                    expr = Expr {
+                        kind: ExprKind::IsJson {
+                            expr: Box::new(expr),
+                            negated,
+                            item_type,
+                            unique_keys,
+                        },
+                        span: self.span_from(start),
+                    };
                 } else if let Some(form) = self.parse_normalization_form() {
                     let mut args = vec![expr];
                     if let Some(form) = form {

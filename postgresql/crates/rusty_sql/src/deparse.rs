@@ -537,6 +537,39 @@ impl Deparser {
                 self.space();
                 self.expr(right);
             }
+            ExprKind::IsJson {
+                expr,
+                negated,
+                item_type,
+                unique_keys,
+            } => {
+                self.expr(expr);
+                self.space();
+                self.kw("IS");
+                self.space();
+                if *negated {
+                    self.kw("NOT");
+                    self.space();
+                }
+                self.kw("JSON");
+                if let Some(item_type) = item_type {
+                    self.space();
+                    match item_type {
+                        JsonItemType::Value => self.kw("VALUE"),
+                        JsonItemType::Array => self.kw("ARRAY"),
+                        JsonItemType::Object => self.kw("OBJECT"),
+                        JsonItemType::Scalar => self.kw("SCALAR"),
+                    }
+                }
+                if *unique_keys {
+                    self.space();
+                    self.kw("WITH");
+                    self.space();
+                    self.kw("UNIQUE");
+                    self.space();
+                    self.kw("KEYS");
+                }
+            }
             ExprKind::Between {
                 expr,
                 low,

@@ -128,6 +128,36 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
             let matches = actual == *value;
             Ok(Datum::Bool(if *negated { !matches } else { matches }))
         }
+        ExprKind::IsJson {
+            expr,
+            negated,
+            item_type,
+            unique_keys,
+        } => {
+            let value = eval(expr, context)?;
+            let item_type = match item_type {
+                None | Some(rusty_sql::ast::JsonItemType::Value) => "value",
+                Some(rusty_sql::ast::JsonItemType::Array) => "array",
+                Some(rusty_sql::ast::JsonItemType::Object) => "object",
+                Some(rusty_sql::ast::JsonItemType::Scalar) => "scalar",
+            };
+            let datum = context
+                .registry()
+                .call(
+                    "pg_is_json",
+                    &[
+                        value,
+                        Datum::Text(item_type.to_owned()),
+                        Datum::Bool(*unique_keys),
+                    ],
+                )
+                .map_err(func_error)?;
+            Ok(match datum {
+                Datum::Null => Datum::Null,
+                Datum::Bool(flag) => Datum::Bool(flag != *negated),
+                other => other,
+            })
+        }
         ExprKind::IsDistinctFrom {
             left,
             right,

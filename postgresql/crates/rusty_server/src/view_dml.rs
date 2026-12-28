@@ -1101,6 +1101,7 @@ fn rewrite_expr_columns(
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::IsNull { expr: inner, .. }
         | ExprKind::IsBool { expr: inner, .. }
+        | ExprKind::IsJson { expr: inner, .. }
         | ExprKind::Cast { expr: inner, .. }
         | ExprKind::Collate { expr: inner, .. }
         | ExprKind::Nested(inner)
@@ -1613,6 +1614,7 @@ fn expr_contains_aggregate_or_window(expr: &Expr) -> bool {
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::IsNull { expr: inner, .. }
         | ExprKind::IsBool { expr: inner, .. }
+        | ExprKind::IsJson { expr: inner, .. }
         | ExprKind::Cast { expr: inner, .. }
         | ExprKind::Collate { expr: inner, .. }
         | ExprKind::Nested(inner)
