@@ -1,10 +1,18 @@
 //! Privilege inquiry functions: `has_*_privilege`.
 //!
 //! The function registry has no catalog or session role context. The
-//! bootstrap superuser (`postgres`) holds every privilege on existing objects
-//! and other roles hold none. References that are zero OIDs or empty names
-//! denote unknown objects. Privilege lists are validated as PostgreSQL's
-//! comma-separated, case-insensitive privilege keywords.
+//! embedding server installs a thread-local [`PrivilegeProvider`] through
+//! [`set_privilege_provider`] while it evaluates a statement; the provider
+//! resolves roles and objects against the live catalog and evaluates their
+//! ACLs. Without a provider (or when a provider reports an unknown object
+//! kind) the legacy behavior applies: the bootstrap superuser (`postgres`)
+//! holds every privilege on existing objects and other roles hold none.
+//! References that are zero OIDs or empty names denote unknown objects.
+//! Privilege lists are validated as PostgreSQL's comma-separated,
+//! case-insensitive privilege keywords.
+
+use std::cell::RefCell;
+use std::sync::Arc;
 
 use rusty_types::datum::Datum;
 use rusty_types::oid::{OID_BOOL, OID_INT4, OID_INT8, OID_OID, OID_TEXT};
@@ -16,10 +24,88 @@ use crate::registry::{Registry, scalar};
 /// Name of the bootstrap superuser role.
 const BOOTSTRAP_SUPERUSER_NAME: &str = "postgres";
 
+/// How a privilege inquiry names the user whose privileges are checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrivilegeUser {
+    /// A role name as given by the caller.
+    Name(String),
+    /// A role OID.
+    Oid(u32),
+}
+
+/// How a privilege inquiry names the object whose ACL is checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrivilegeObject {
+    /// An object name as given by the caller.
+    Name(String),
+    /// An object OID.
+    Oid(u32),
+}
+
+/// One object-specific ACL inquiry made by a `has_*_privilege` function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivilegeRequest {
+    /// User to check; `None` selects the session's effective user.
+    pub user: Option<PrivilegeUser>,
+    /// Object kind such as `"table"`, `"schema"`, `"database"`, `"function"`,
+    /// `"column"`, `"any_column"` or `"sequence"`.
+    pub object_kind: &'static str,
+    /// Object name or OID.
+    pub object: PrivilegeObject,
+    /// Comma-separated privilege keywords as given by the caller.
+    pub privilege: String,
+    /// Column name for `has_column_privilege`.
+    pub column: Option<String>,
+}
+
+/// Error reported by a privilege provider, carrying an explicit SQLSTATE.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivilegeProviderError {
+    /// PostgreSQL SQLSTATE code.
+    pub sqlstate: &'static str,
+    /// User-facing error message.
+    pub message: String,
+}
+
+impl PrivilegeProviderError {
+    /// Creates a provider error from a SQLSTATE and message.
+    pub fn new(sqlstate: &'static str, message: String) -> Self {
+        Self { sqlstate, message }
+    }
+}
+
+/// Callback evaluating one `has_*_privilege` inquiry against live catalog
+/// state.
+///
+/// `Ok(Some(allowed))` is the evaluated answer, `Ok(None)` asks the function
+/// to fall back to the legacy bootstrap-superuser check, and `Err` reports a
+/// SQLSTATE-coded error such as an unknown role or object.
+pub type PrivilegeProvider =
+    Arc<dyn Fn(&PrivilegeRequest) -> Result<Option<bool>, PrivilegeProviderError> + Send + Sync>;
+
+thread_local! {
+    /// Per-thread privilege provider used by `has_*_privilege` functions.
+    static PRIVILEGE_PROVIDER: RefCell<Option<PrivilegeProvider>> = const { RefCell::new(None) };
+}
+
+/// Installs the privilege provider for the current thread.
+///
+/// Passing `None` clears the provider and restores the legacy superuser-only
+/// evaluation.
+pub fn set_privilege_provider(provider: Option<PrivilegeProvider>) {
+    PRIVILEGE_PROVIDER.with(|slot| *slot.borrow_mut() = provider);
+}
+
+/// Returns the privilege provider installed on the current thread.
+fn privilege_provider() -> Option<PrivilegeProvider> {
+    PRIVILEGE_PROVIDER.with(|slot| slot.borrow().clone())
+}
+
 /// OID of the bootstrap superuser role (`BOOTSTRAP_SUPERUSERID`).
 const BOOTSTRAP_SUPERUSER_OID: u32 = 10;
 
 /// A role or object reference that may be given by name or by OID.
+#[derive(Clone)]
 enum NameOrOid {
     /// A textual name.
     Name(String),
@@ -80,7 +166,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        table_privilege,
     )?;
     scalar(
         registry,
@@ -88,7 +174,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        table_privilege,
     )?;
     scalar(
         registry,
@@ -96,7 +182,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        table_privilege,
     )?;
     scalar(
         registry,
@@ -104,7 +190,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        table_privilege,
     )?;
     scalar(
         registry,
@@ -112,7 +198,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        table_privilege,
     )?;
     scalar(
         registry,
@@ -120,7 +206,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        table_privilege,
     )?;
 
     scalar(
@@ -129,7 +215,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        schema_privilege,
     )?;
     scalar(
         registry,
@@ -137,7 +223,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        schema_privilege,
     )?;
     scalar(
         registry,
@@ -145,7 +231,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        schema_privilege,
     )?;
     scalar(
         registry,
@@ -153,7 +239,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        schema_privilege,
     )?;
     scalar(
         registry,
@@ -161,7 +247,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        schema_privilege,
     )?;
     scalar(
         registry,
@@ -169,7 +255,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        schema_privilege,
     )?;
 
     scalar(
@@ -178,7 +264,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        database_privilege,
     )?;
     scalar(
         registry,
@@ -186,7 +272,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        database_privilege,
     )?;
     scalar(
         registry,
@@ -194,7 +280,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        database_privilege,
     )?;
     scalar(
         registry,
@@ -202,7 +288,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        database_privilege,
     )?;
     scalar(
         registry,
@@ -210,7 +296,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        database_privilege,
     )?;
     scalar(
         registry,
@@ -218,7 +304,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        database_privilege,
     )?;
 
     scalar(
@@ -227,7 +313,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        function_privilege,
     )?;
     scalar(
         registry,
@@ -235,7 +321,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        function_privilege,
     )?;
     scalar(
         registry,
@@ -243,7 +329,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        function_privilege,
     )?;
     scalar(
         registry,
@@ -251,7 +337,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        function_privilege,
     )?;
     scalar(
         registry,
@@ -259,7 +345,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        function_privilege,
     )?;
     scalar(
         registry,
@@ -267,7 +353,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        function_privilege,
     )?;
 
     scalar(
@@ -276,7 +362,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        sequence_privilege,
     )?;
     scalar(
         registry,
@@ -284,7 +370,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        sequence_privilege,
     )?;
     scalar(
         registry,
@@ -292,7 +378,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        sequence_privilege,
     )?;
     scalar(
         registry,
@@ -300,7 +386,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        sequence_privilege,
     )?;
     scalar(
         registry,
@@ -308,7 +394,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        sequence_privilege,
     )?;
     scalar(
         registry,
@@ -316,7 +402,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        sequence_privilege,
     )?;
 
     scalar(
@@ -325,7 +411,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        type_privilege,
     )?;
     scalar(
         registry,
@@ -333,7 +419,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        type_privilege,
     )?;
     scalar(
         registry,
@@ -341,7 +427,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        type_privilege,
     )?;
     scalar(
         registry,
@@ -349,7 +435,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        type_privilege,
     )?;
     scalar(
         registry,
@@ -357,7 +443,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        type_privilege,
     )?;
     scalar(
         registry,
@@ -365,7 +451,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        type_privilege,
     )?;
 
     scalar(
@@ -374,7 +460,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        language_privilege,
     )?;
     scalar(
         registry,
@@ -382,7 +468,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        language_privilege,
     )?;
     scalar(
         registry,
@@ -390,7 +476,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        language_privilege,
     )?;
     scalar(
         registry,
@@ -398,7 +484,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        language_privilege,
     )?;
     scalar(
         registry,
@@ -406,7 +492,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        language_privilege,
     )?;
     scalar(
         registry,
@@ -414,7 +500,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        language_privilege,
     )?;
 
     scalar(
@@ -423,7 +509,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        any_column_privilege,
     )?;
     scalar(
         registry,
@@ -431,7 +517,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        any_column_privilege,
     )?;
     scalar(
         registry,
@@ -439,7 +525,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        any_column_privilege,
     )?;
     scalar(
         registry,
@@ -447,7 +533,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_TEXT, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        any_column_privilege,
     )?;
     scalar(
         registry,
@@ -455,7 +541,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        any_column_privilege,
     )?;
     scalar(
         registry,
@@ -463,7 +549,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_OID, OID_TEXT],
         OID_BOOL,
         true,
-        generic_privilege,
+        any_column_privilege,
     )?;
 
     scalar(
@@ -523,15 +609,30 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         &[OID_OID, OID_TEXT, OID_TEXT],
         &[OID_OID, OID_OID, OID_TEXT],
     ];
-    for name in [
-        "has_foreign_data_wrapper_privilege",
-        "has_largeobject_privilege",
-        "has_parameter_privilege",
-        "has_server_privilege",
-        "has_tablespace_privilege",
+    for (name, function) in [
+        (
+            "has_foreign_data_wrapper_privilege",
+            foreign_data_wrapper_privilege as fn(&[Datum]) -> Result<Datum, FuncError>,
+        ),
+        (
+            "has_largeobject_privilege",
+            largeobject_privilege as fn(&[Datum]) -> Result<Datum, FuncError>,
+        ),
+        (
+            "has_parameter_privilege",
+            parameter_privilege as fn(&[Datum]) -> Result<Datum, FuncError>,
+        ),
+        (
+            "has_server_privilege",
+            server_privilege as fn(&[Datum]) -> Result<Datum, FuncError>,
+        ),
+        (
+            "has_tablespace_privilege",
+            tablespace_privilege as fn(&[Datum]) -> Result<Datum, FuncError>,
+        ),
     ] {
         for args in GENERIC_PRIVILEGE_SIGNATURES {
-            scalar(registry, name, args, OID_BOOL, true, generic_privilege)?;
+            scalar(registry, name, args, OID_BOOL, true, function)?;
         }
     }
 
@@ -1053,7 +1154,7 @@ fn validate_privileges(privileges: &str) -> Result<(), FuncError> {
     Ok(())
 }
 
-/// Evaluates a privilege check against the registry's role/object model.
+/// Evaluates a privilege check against the legacy role/object model.
 fn evaluate(
     user: &NameOrOid,
     object: &NameOrOid,
@@ -1066,27 +1167,100 @@ fn evaluate(
     Ok(Datum::Bool(allowed))
 }
 
+/// Converts a reference to its provider form.
+fn privilege_user(user: &NameOrOid) -> PrivilegeUser {
+    match user {
+        NameOrOid::Name(name) => PrivilegeUser::Name(name.clone()),
+        NameOrOid::Oid(oid) => PrivilegeUser::Oid(*oid),
+    }
+}
+
+/// Converts an object reference to its provider form.
+fn privilege_object(object: &NameOrOid) -> PrivilegeObject {
+    match object {
+        NameOrOid::Name(name) => PrivilegeObject::Name(name.clone()),
+        NameOrOid::Oid(oid) => PrivilegeObject::Oid(*oid),
+    }
+}
+
+/// Evaluates a privilege inquiry against the installed provider, falling back
+/// to the legacy role/object model when no provider can answer it.
+fn evaluate_for_kind(
+    kind: &'static str,
+    user: Option<&NameOrOid>,
+    object: &NameOrOid,
+    privileges: &str,
+    column: Option<&str>,
+) -> Result<Datum, FuncError> {
+    validate_privileges(privileges)?;
+    if let Some(provider) = privilege_provider() {
+        let request = PrivilegeRequest {
+            user: user.map(privilege_user),
+            object_kind: kind,
+            object: privilege_object(object),
+            privilege: privileges.to_owned(),
+            column: column.map(str::to_owned),
+        };
+        match provider(&request) {
+            Ok(Some(allowed)) => return Ok(Datum::Bool(allowed)),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(FuncError::Runtime {
+                    sqlstate: error.sqlstate,
+                    message: error.message,
+                });
+            }
+        }
+    }
+    let fallback_user = user
+        .cloned()
+        .unwrap_or_else(|| NameOrOid::Name(BOOTSTRAP_SUPERUSER_NAME.to_owned()));
+    evaluate(&fallback_user, object, privileges, column)
+}
+
 /// Common implementation of the two- and three-argument `has_*_privilege`
-/// overloads: `(object, privilege)` and `(user, object, privilege)`.
-fn generic_privilege(args: &[Datum]) -> Result<Datum, FuncError> {
+/// overloads for one object kind: `(object, privilege)` and
+/// `(user, object, privilege)`.
+fn generic_privilege_for(kind: &'static str, args: &[Datum]) -> Result<Datum, FuncError> {
     match args.len() {
         2 => {
             let object = NameOrOid::from_datum(args.first())?;
             let privileges = text_arg(args, 1)?;
-            let user = NameOrOid::Name(BOOTSTRAP_SUPERUSER_NAME.to_owned());
-            evaluate(&user, &object, privileges, None)
+            evaluate_for_kind(kind, None, &object, privileges, None)
         }
         3 => {
             let user = NameOrOid::from_datum(args.first())?;
             let object = NameOrOid::from_datum(args.get(1))?;
             let privileges = text_arg(args, 2)?;
-            evaluate(&user, &object, privileges, None)
+            evaluate_for_kind(kind, Some(&user), &object, privileges, None)
         }
         _ => Err(FuncError::InvalidArgument(
             "expected object and privilege arguments".to_owned(),
         )),
     }
 }
+
+macro_rules! generic_privilege_function {
+    ($name:ident, $kind:literal) => {
+        fn $name(args: &[Datum]) -> Result<Datum, FuncError> {
+            generic_privilege_for($kind, args)
+        }
+    };
+}
+
+generic_privilege_function!(table_privilege, "table");
+generic_privilege_function!(schema_privilege, "schema");
+generic_privilege_function!(database_privilege, "database");
+generic_privilege_function!(function_privilege, "function");
+generic_privilege_function!(sequence_privilege, "sequence");
+generic_privilege_function!(type_privilege, "type");
+generic_privilege_function!(language_privilege, "language");
+generic_privilege_function!(any_column_privilege, "any_column");
+generic_privilege_function!(foreign_data_wrapper_privilege, "foreign_data_wrapper");
+generic_privilege_function!(largeobject_privilege, "largeobject");
+generic_privilege_function!(parameter_privilege, "parameter");
+generic_privilege_function!(server_privilege, "server");
+generic_privilege_function!(tablespace_privilege, "tablespace");
 
 /// Implementation of `has_column_privilege`:
 /// `(table, column, privilege)` and `(user, table, column, privilege)`.
@@ -1096,15 +1270,14 @@ fn column_privilege(args: &[Datum]) -> Result<Datum, FuncError> {
             let object = NameOrOid::from_datum(args.first())?;
             let column = text_arg(args, 1)?;
             let privileges = text_arg(args, 2)?;
-            let user = NameOrOid::Name(BOOTSTRAP_SUPERUSER_NAME.to_owned());
-            evaluate(&user, &object, privileges, Some(column))
+            evaluate_for_kind("column", None, &object, privileges, Some(column))
         }
         4 => {
             let user = NameOrOid::from_datum(args.first())?;
             let object = NameOrOid::from_datum(args.get(1))?;
             let column = text_arg(args, 2)?;
             let privileges = text_arg(args, 3)?;
-            evaluate(&user, &object, privileges, Some(column))
+            evaluate_for_kind("column", Some(&user), &object, privileges, Some(column))
         }
         _ => Err(FuncError::InvalidArgument(
             "expected table, column and privilege arguments".to_owned(),

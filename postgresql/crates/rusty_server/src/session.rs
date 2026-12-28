@@ -3404,6 +3404,27 @@ fn needs_engine(statement: &Statement) -> bool {
     }
 }
 
+/// Whether a constant SELECT needs the engine because it calls a
+/// `has_*_privilege` inquiry that must evaluate against the live catalog.
+fn select_uses_privilege_inquiry(select: &rusty_sql::ast::SelectStmt) -> bool {
+    use rusty_sql::ast::{ExprKind, Statement};
+
+    let mut probe = Statement::Select(select.clone());
+    let mut found = false;
+    let _ = crate::user_functions::walk_statement_mut(&mut probe, &mut |expr| {
+        if let ExprKind::Function(call) = &expr.kind
+            && let Some(part) = call.name.parts.last()
+        {
+            let name = part.value.to_ascii_lowercase();
+            if name.starts_with("has_") && name.ends_with("_privilege") {
+                found = true;
+            }
+        }
+        Ok(())
+    });
+    found
+}
+
 /// Whether a constant SELECT needs the engine because it contains a
 /// `regclass` cast or `to_regclass` call that must resolve live relations.
 fn select_uses_regclass(select: &rusty_sql::ast::SelectStmt) -> bool {
@@ -3453,6 +3474,9 @@ fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
     use rusty_sql::ast::{SelectBody, SelectItemKind};
 
     if crate::engine::select_uses_sequence_function(select) {
+        return true;
+    }
+    if select_uses_privilege_inquiry(select) {
         return true;
     }
     if !select.order_by.is_empty() || select.limit.is_some() || select.offset.is_some() {

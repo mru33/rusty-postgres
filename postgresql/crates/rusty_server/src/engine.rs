@@ -60,7 +60,8 @@ use rusty_exec::{
     TableSink, Tid as ExecTid, TidBitmap,
 };
 use rusty_funcs::{
-    CatalogIntrospectData, Registry, SessionContext, cast, set_catalog_introspect_provider,
+    CatalogIntrospectData, PrivilegeObject, PrivilegeProviderError, PrivilegeRequest,
+    PrivilegeUser, Registry, SessionContext, cast, set_catalog_introspect_provider,
 };
 use rusty_heap::{HEAP_RMID, HeapPageImageRedo, HeapRedo, HeapTable, Tid};
 use rusty_index::{BTreeIndex, OrdComparator};
@@ -1655,6 +1656,7 @@ impl Drop for SessionContextGuard {
         rusty_funcs::set_cancel_flag(None);
         rusty_funcs::set_data_directory(None);
         rusty_funcs::set_relation_oid_resolver(None);
+        rusty_funcs::set_privilege_provider(None);
     }
 }
 
@@ -1852,6 +1854,17 @@ fn engine_loop(requests: Receiver<Request>) {
                         ));
                         rusty_funcs::set_cancel_flag(cancel.clone());
                         rusty_funcs::set_session_context(Some(session.clone()));
+                        let privilege_catalog = inner.catalog.clone();
+                        let privilege_user = session.user.clone();
+                        rusty_funcs::set_privilege_provider(Some(Arc::new(
+                            move |request: &PrivilegeRequest| {
+                                evaluate_privilege_request(
+                                    &privilege_catalog,
+                                    &privilege_user,
+                                    request,
+                                )
+                            },
+                        )));
                         let _guard = SessionContextGuard;
                         let mut context = context;
                         context.user = session.user;
@@ -30248,6 +30261,478 @@ pub(crate) fn check_table_privileges_for_user(
     }
     let lookup = CatalogRelationLookup { catalog };
     check_relation_privileges(catalog, &lookup, statement, role_oid)
+}
+
+/// Resolves a role named by a privilege inquiry, defaulting to the session's
+/// effective user.
+fn resolve_inquiry_role<'a>(
+    catalog: &'a Catalog,
+    session_user: &str,
+    request: &PrivilegeRequest,
+) -> Result<&'a RoleEntry, PrivilegeProviderError> {
+    let resolve_name = |name: &str| -> Result<&'a RoleEntry, PrivilegeProviderError> {
+        if let Ok(role) = catalog.role(name) {
+            return Ok(role);
+        }
+        // Runtime values from catalog queries can carry OIDs as text; fall
+        // back to an OID lookup when no role has the numeric name.
+        if let Ok(oid) = name.trim().parse::<u32>()
+            && oid != 0
+            && let Ok(role) = catalog.role_by_oid(Oid::new(oid))
+        {
+            return Ok(role);
+        }
+        Err(PrivilegeProviderError::new(
+            "42704",
+            format!("role \"{name}\" does not exist"),
+        ))
+    };
+    match &request.user {
+        Some(PrivilegeUser::Name(name)) => resolve_name(name),
+        Some(PrivilegeUser::Oid(oid)) => catalog.role_by_oid(Oid::new(*oid)).map_err(|_| {
+            PrivilegeProviderError::new("42704", format!("role with OID {oid} does not exist"))
+        }),
+        None => resolve_name(session_user),
+    }
+}
+
+/// Resolves a relation named by a privilege inquiry through the catalog's
+/// current search path.
+fn resolve_inquiry_relation<'a>(
+    catalog: &'a Catalog,
+    object: &PrivilegeObject,
+) -> Result<&'a Relation, PrivilegeProviderError> {
+    match object {
+        PrivilegeObject::Oid(oid) => {
+            catalog.relation_by_oid(Oid::new(*oid)).map_err(|_| {
+                PrivilegeProviderError::new(
+                    "42P01",
+                    format!("relation with OID {oid} does not exist"),
+                )
+            })
+        }
+        PrivilegeObject::Name(name) => {
+            let parsed = parse_sequence_name(name);
+            match parsed.parts.as_slice() {
+                [relation] => {
+                    let relation_name = rusty_catalog::quote_ident(&relation.value);
+                    if let Ok(entry) = catalog.relation(&relation_name) {
+                        return Ok(entry);
+                    }
+                    // Runtime values from catalog queries can carry OIDs as
+                    // text; fall back to an OID lookup when no relation has
+                    // the numeric name.
+                    if let Ok(oid) = relation.value.trim().parse::<u32>()
+                        && oid != 0
+                        && let Ok(entry) = catalog.relation_by_oid(Oid::new(oid))
+                    {
+                        return Ok(entry);
+                    }
+                    Err(PrivilegeProviderError::new(
+                        "42P01",
+                        format!("relation \"{name}\" does not exist"),
+                    ))
+                }
+                [namespace, relation] => {
+                    let namespace_name = rusty_catalog::quote_ident(&namespace.value);
+                    let namespace = catalog.namespace(&namespace_name).map_err(|_| {
+                        PrivilegeProviderError::new(
+                            "3F000",
+                            format!("schema \"{}\" does not exist", namespace.value),
+                        )
+                    })?;
+                    let relation_name = rusty_catalog::quote_ident(&relation.value);
+                    catalog
+                        .relation_in(namespace.oid, &relation_name)
+                        .map_err(|_| {
+                            PrivilegeProviderError::new(
+                                "42P01",
+                                format!("relation \"{name}\" does not exist"),
+                            )
+                        })
+                }
+                _ => Err(PrivilegeProviderError::new(
+                    "42P01",
+                    format!("relation \"{name}\" does not exist"),
+                )),
+            }
+        }
+    }
+}
+
+/// Resolves a namespace named by a privilege inquiry.
+fn resolve_inquiry_namespace<'a>(
+    catalog: &'a Catalog,
+    object: &PrivilegeObject,
+) -> Result<&'a Namespace, PrivilegeProviderError> {
+    match object {
+        PrivilegeObject::Oid(oid) => {
+            catalog.namespace_by_oid(Oid::new(*oid)).map_err(|_| {
+                PrivilegeProviderError::new(
+                    "3F000",
+                    format!("schema with OID {oid} does not exist"),
+                )
+            })
+        }
+        PrivilegeObject::Name(name) => {
+            let parsed = parse_sequence_name(name);
+            let schema_part = parsed
+                .parts
+                .last()
+                .map(|part| part.value.clone())
+                .unwrap_or_else(|| name.clone());
+            let schema_name = rusty_catalog::quote_ident(&schema_part);
+            if let Ok(entry) = catalog.namespace(&schema_name) {
+                return Ok(entry);
+            }
+            if let Ok(oid) = schema_part.trim().parse::<u32>()
+                && oid != 0
+                && let Ok(entry) = catalog.namespace_by_oid(Oid::new(oid))
+            {
+                return Ok(entry);
+            }
+            Err(PrivilegeProviderError::new(
+                "3F000",
+                format!("schema \"{name}\" does not exist"),
+            ))
+        }
+    }
+}
+
+/// Resolves a database named by a privilege inquiry.
+fn resolve_inquiry_database<'a>(
+    catalog: &'a Catalog,
+    object: &PrivilegeObject,
+) -> Result<&'a DatabaseEntry, PrivilegeProviderError> {
+    match object {
+        PrivilegeObject::Oid(oid) => {
+            catalog.database_by_oid(Oid::new(*oid)).map_err(|_| {
+                PrivilegeProviderError::new(
+                    "3F000",
+                    format!("database with OID {oid} does not exist"),
+                )
+            })
+        }
+        PrivilegeObject::Name(name) => {
+            if let Ok(entry) = catalog.database(name) {
+                return Ok(entry);
+            }
+            if let Ok(oid) = name.trim().parse::<u32>()
+                && oid != 0
+                && let Ok(entry) = catalog.database_by_oid(Oid::new(oid))
+            {
+                return Ok(entry);
+            }
+            Err(PrivilegeProviderError::new(
+                "3F000",
+                format!("database \"{name}\" does not exist"),
+            ))
+        }
+    }
+}
+
+/// A function named by a privilege inquiry: either a catalog entry (possibly
+/// several overloads) or a built-in function.
+enum InquiryFunction<'a> {
+    Catalog(Vec<&'a FunctionEntry>),
+    Builtin,
+}
+
+/// Resolves a function named by a privilege inquiry.
+fn resolve_inquiry_function<'a>(
+    catalog: &'a Catalog,
+    object: &PrivilegeObject,
+) -> Result<InquiryFunction<'a>, PrivilegeProviderError> {
+    static BUILTINS: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+    let builtins = BUILTINS.get_or_init(Registry::bootstrap);
+    match object {
+        PrivilegeObject::Oid(oid) => {
+            if let Ok(entry) = catalog.function_by_oid(Oid::new(*oid)) {
+                return Ok(InquiryFunction::Catalog(vec![entry]));
+            }
+            if builtins.get_by_oid(*oid).is_some() {
+                return Ok(InquiryFunction::Builtin);
+            }
+            Err(PrivilegeProviderError::new(
+                "42883",
+                format!("function with OID {oid} does not exist"),
+            ))
+        }
+        PrivilegeObject::Name(raw) => {
+            let base = raw.split('(').next().unwrap_or(raw);
+            let parsed = parse_sequence_name(base);
+            let Some(name_part) = parsed.parts.last() else {
+                return Err(PrivilegeProviderError::new(
+                    "42883",
+                    format!("function {raw} does not exist"),
+                ));
+            };
+            let function_name = name_part.value.clone();
+            let namespace_oid = if parsed.parts.len() >= 2 {
+                let schema_part = &parsed.parts[parsed.parts.len() - 2];
+                let schema_name = rusty_catalog::quote_ident(&schema_part.value);
+                Some(catalog.namespace(&schema_name).map_err(|_| {
+                    PrivilegeProviderError::new(
+                        "3F000",
+                        format!("schema \"{}\" does not exist", schema_part.value),
+                    )
+                })?.oid)
+            } else {
+                None
+            };
+            let matches: Vec<&FunctionEntry> = catalog
+                .functions()
+                .filter(|entry| {
+                    entry.name == function_name
+                        && namespace_oid.is_none_or(|namespace| entry.namespace == namespace)
+                })
+                .collect();
+            if !matches.is_empty() {
+                return Ok(InquiryFunction::Catalog(matches));
+            }
+            if builtins.iter().any(|definition| definition.name == function_name) {
+                return Ok(InquiryFunction::Builtin);
+            }
+            // Runtime values from catalog queries can carry OIDs as text;
+            // fall back to an OID lookup when no function has that name.
+            if let Ok(oid) = function_name.trim().parse::<u32>()
+                && oid != 0
+            {
+                if let Ok(entry) = catalog.function_by_oid(Oid::new(oid)) {
+                    return Ok(InquiryFunction::Catalog(vec![entry]));
+                }
+                if builtins.get_by_oid(oid).is_some() {
+                    return Ok(InquiryFunction::Builtin);
+                }
+            }
+            Err(PrivilegeProviderError::new(
+                "42883",
+                format!("function {raw} does not exist"),
+            ))
+        }
+    }
+}
+
+/// Returns whether `role_oid` holds `privilege` on the addressed catalog
+/// object.
+fn catalog_has_privilege(
+    catalog: &Catalog,
+    role_oid: Oid,
+    class: Oid,
+    object_oid: Oid,
+    sub_id: u32,
+    privilege: CatalogPrivilege,
+) -> bool {
+    catalog
+        .has_privilege(
+            role_oid,
+            ObjectAddress::with_sub_id(class, object_oid, sub_id),
+            privilege,
+        )
+        .unwrap_or(false)
+}
+
+/// Maps a privilege inquiry's comma-separated keywords to catalog privileges
+/// for `object_kind`.
+fn inquiry_privileges(
+    object_kind: &str,
+    privileges: &str,
+) -> Result<Vec<CatalogPrivilege>, PrivilegeProviderError> {
+    let mut result = Vec::new();
+    if privileges.trim().is_empty() {
+        return Ok(result);
+    }
+    for raw in privileges.split(',') {
+        let token = raw.trim();
+        let normalized = token
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_uppercase();
+        let privilege = match (object_kind, normalized.as_str()) {
+            ("table" | "column" | "any_column", "SELECT") => CatalogPrivilege::Select,
+            ("table" | "column" | "any_column", "INSERT") => CatalogPrivilege::Insert,
+            ("table" | "column" | "any_column", "UPDATE") => CatalogPrivilege::Update,
+            ("table" | "column" | "any_column", "DELETE") => CatalogPrivilege::Delete,
+            ("table" | "column" | "any_column", "TRUNCATE") => CatalogPrivilege::Truncate,
+            ("table" | "column" | "any_column", "REFERENCES") => CatalogPrivilege::References,
+            ("table" | "column" | "any_column", "TRIGGER") => CatalogPrivilege::Trigger,
+            ("table" | "column" | "any_column", "MAINTAIN") => CatalogPrivilege::Maintain,
+            ("sequence", "USAGE") => CatalogPrivilege::Usage,
+            ("sequence", "SELECT") => CatalogPrivilege::Select,
+            ("sequence", "UPDATE") => CatalogPrivilege::Update,
+            ("schema", "USAGE") => CatalogPrivilege::Usage,
+            ("schema", "CREATE") => CatalogPrivilege::Create,
+            ("database", "CONNECT") => CatalogPrivilege::Connect,
+            ("database", "CREATE") => CatalogPrivilege::Create,
+            ("database", "TEMP" | "TEMPORARY") => CatalogPrivilege::Temporary,
+            ("function", "EXECUTE") => CatalogPrivilege::Execute,
+            ("type" | "language" | "foreign_data_wrapper" | "server", "USAGE") => {
+                CatalogPrivilege::Usage
+            }
+            ("parameter", "SET" | "ALTER SYSTEM") => CatalogPrivilege::Usage,
+            ("largeobject", "SELECT") => CatalogPrivilege::Select,
+            ("largeobject", "UPDATE") => CatalogPrivilege::Update,
+            ("tablespace", "CREATE") => CatalogPrivilege::Create,
+            _ => {
+                return Err(PrivilegeProviderError::new(
+                    "22023",
+                    format!("unrecognized privilege type \"{token}\""),
+                ));
+            }
+        };
+        result.push(privilege);
+    }
+    Ok(result)
+}
+
+/// Evaluates one `has_*_privilege` inquiry against `catalog`.
+fn evaluate_privilege_request(
+    catalog: &Catalog,
+    session_user: &str,
+    request: &PrivilegeRequest,
+) -> Result<Option<bool>, PrivilegeProviderError> {
+    let role = resolve_inquiry_role(catalog, session_user, request)?;
+    let privileges = inquiry_privileges(request.object_kind, &request.privilege)?;
+    match request.object_kind {
+        "table" | "sequence" => {
+            let relation = resolve_inquiry_relation(catalog, &request.object)?;
+            let allowed = privileges.iter().all(|privilege| {
+                catalog_has_privilege(
+                    catalog,
+                    role.oid,
+                    PG_CLASS_RELATION,
+                    relation.oid,
+                    0,
+                    *privilege,
+                )
+            });
+            Ok(Some(allowed))
+        }
+        "column" => {
+            let relation = resolve_inquiry_relation(catalog, &request.object)?;
+            let column = request.column.as_deref().unwrap_or("");
+            let attribute = relation.attribute(column).map_err(|_| {
+                PrivilegeProviderError::new(
+                    "42703",
+                    format!(
+                        "column \"{column}\" of relation \"{}\" does not exist",
+                        relation.name
+                    ),
+                )
+            })?;
+            let attnum = u32::try_from(attribute.attnum).unwrap_or(0);
+            let allowed = privileges.iter().all(|privilege| {
+                catalog_has_privilege(
+                    catalog,
+                    role.oid,
+                    PG_CLASS_RELATION,
+                    relation.oid,
+                    0,
+                    *privilege,
+                ) || catalog_has_privilege(
+                    catalog,
+                    role.oid,
+                    PG_ATTRIBUTE_RELATION,
+                    relation.oid,
+                    attnum,
+                    *privilege,
+                )
+            });
+            Ok(Some(allowed))
+        }
+        "any_column" => {
+            let relation = resolve_inquiry_relation(catalog, &request.object)?;
+            if privileges.is_empty() {
+                return Ok(Some(true));
+            }
+            let table_allowed = privileges.iter().all(|privilege| {
+                catalog_has_privilege(
+                    catalog,
+                    role.oid,
+                    PG_CLASS_RELATION,
+                    relation.oid,
+                    0,
+                    *privilege,
+                )
+            });
+            if table_allowed {
+                return Ok(Some(true));
+            }
+            let any_allowed = relation.visible_attributes().any(|attribute| {
+                let Ok(attnum) = u32::try_from(attribute.attnum) else {
+                    return false;
+                };
+                privileges.iter().all(|privilege| {
+                    catalog_has_privilege(
+                        catalog,
+                        role.oid,
+                        PG_CLASS_RELATION,
+                        relation.oid,
+                        0,
+                        *privilege,
+                    ) || catalog_has_privilege(
+                        catalog,
+                        role.oid,
+                        PG_ATTRIBUTE_RELATION,
+                        relation.oid,
+                        attnum,
+                        *privilege,
+                    )
+                })
+            });
+            Ok(Some(any_allowed))
+        }
+        "schema" => {
+            let namespace = resolve_inquiry_namespace(catalog, &request.object)?;
+            let allowed = privileges.iter().all(|privilege| {
+                catalog_has_privilege(
+                    catalog,
+                    role.oid,
+                    PG_NAMESPACE_RELATION,
+                    namespace.oid,
+                    0,
+                    *privilege,
+                )
+            });
+            Ok(Some(allowed))
+        }
+        "database" => {
+            let database = resolve_inquiry_database(catalog, &request.object)?;
+            let allowed = privileges.iter().all(|privilege| {
+                catalog_has_privilege(
+                    catalog,
+                    role.oid,
+                    PG_DATABASE_RELATION,
+                    database.oid,
+                    0,
+                    *privilege,
+                )
+            });
+            Ok(Some(allowed))
+        }
+        "function" => match resolve_inquiry_function(catalog, &request.object)? {
+            InquiryFunction::Builtin => Ok(Some(true)),
+            InquiryFunction::Catalog(entries) => {
+                let allowed = privileges.iter().all(|privilege| {
+                    entries.iter().all(|entry| {
+                        catalog_has_privilege(
+                            catalog,
+                            role.oid,
+                            PG_PROC_RELATION,
+                            entry.oid,
+                            0,
+                            *privilege,
+                        )
+                    })
+                });
+                Ok(Some(allowed))
+            }
+        },
+        "type" | "language" | "foreign_data_wrapper" | "server" | "parameter"
+        | "largeobject" | "tablespace" => Ok(Some(catalog.is_superuser(role.oid))),
+        _ => Ok(None),
+    }
 }
 
 /// Checks the table privileges `statement` needs for `role_oid`.

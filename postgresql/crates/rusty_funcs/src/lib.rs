@@ -173,6 +173,10 @@ pub use json_query::{
     resolve_json_outcome,
 };
 pub use oid_names::{OID_JSONB_ARRAY, OID_TEXT_ARRAY, type_name};
+pub use privilege::{
+    PrivilegeObject, PrivilegeProvider, PrivilegeProviderError, PrivilegeRequest, PrivilegeUser,
+    set_privilege_provider,
+};
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};
 pub use sequence::{SequenceProvider, set_sequence_provider};
 pub use session_context::{
