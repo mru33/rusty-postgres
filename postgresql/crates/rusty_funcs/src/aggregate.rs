@@ -7,7 +7,7 @@ use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BOOL, OID_FLOAT4, OID_FLOAT8, OID_FLOAT8_ARRAY, OID_INT2, OID_INT4, OID_INT8, OID_JSON,
-    OID_NUMERIC, OID_TEXT, OID_XML,
+    OID_JSONB, OID_NUMERIC, OID_TEXT, OID_XML,
 };
 
 use crate::compare::compare_values;
@@ -273,6 +273,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     aggregate(
         registry,
+        "stddev_samp",
+        &[OID_NUMERIC],
+        OID_NUMERIC,
+        true,
+        AggregateKind::Stddev,
+    )?;
+    aggregate(
+        registry,
+        "stddev_samp",
+        &[OID_FLOAT8],
+        OID_FLOAT8,
+        true,
+        AggregateKind::Stddev,
+    )?;
+    aggregate(
+        registry,
         "stddev_pop",
         &[OID_NUMERIC],
         OID_NUMERIC,
@@ -298,6 +314,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     aggregate(
         registry,
         "variance",
+        &[OID_FLOAT8],
+        OID_FLOAT8,
+        true,
+        AggregateKind::Variance,
+    )?;
+    aggregate(
+        registry,
+        "var_samp",
+        &[OID_NUMERIC],
+        OID_NUMERIC,
+        true,
+        AggregateKind::Variance,
+    )?;
+    aggregate(
+        registry,
+        "var_samp",
         &[OID_FLOAT8],
         OID_FLOAT8,
         true,
@@ -419,6 +451,30 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         "json_objectagg",
         &[OID_ANY, OID_ANY],
         OID_JSON,
+        false,
+        AggregateKind::JsonObjectAgg,
+    )?;
+    aggregate(
+        registry,
+        "jsonb_objectagg",
+        &[OID_ANY, OID_ANY],
+        OID_JSONB,
+        false,
+        AggregateKind::JsonObjectAgg,
+    )?;
+    aggregate(
+        registry,
+        "json_object_agg",
+        &[OID_TEXT, OID_ANY],
+        OID_JSON,
+        false,
+        AggregateKind::JsonObjectAgg,
+    )?;
+    aggregate(
+        registry,
+        "jsonb_object_agg",
+        &[OID_TEXT, OID_ANY],
+        OID_JSONB,
         false,
         AggregateKind::JsonObjectAgg,
     )?;
