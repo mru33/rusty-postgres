@@ -2388,6 +2388,18 @@ impl EngineInner {
             Statement::CreateOperator(create) => self.create_operator(create),
             Statement::CreateConversion(_) => Ok(QueryResult::command("CREATE CONVERSION")),
             Statement::CreateAccessMethod(_) => Ok(QueryResult::command("CREATE ACCESS METHOD")),
+            Statement::CreateForeignDataWrapper(_) => Ok(QueryResult::command("CREATE FOREIGN DATA WRAPPER")),
+            Statement::CreateServer(_) => Ok(QueryResult::command("CREATE SERVER")),
+            Statement::AlterServer(_) => Ok(QueryResult::command("ALTER SERVER")),
+            Statement::CreateUserMapping(_) => Ok(QueryResult::command("CREATE USER MAPPING")),
+            Statement::AlterUserMapping(_) => Ok(QueryResult::command("ALTER USER MAPPING")),
+            Statement::CreateForeignDataWrapper(_) => {
+                Ok(QueryResult::command("CREATE FOREIGN DATA WRAPPER"))
+            }
+            Statement::CreateServer(_) => Ok(QueryResult::command("CREATE SERVER")),
+            Statement::AlterServer(_) => Ok(QueryResult::command("ALTER SERVER")),
+            Statement::CreateUserMapping(_) => Ok(QueryResult::command("CREATE USER MAPPING")),
+            Statement::AlterUserMapping(_) => Ok(QueryResult::command("ALTER USER MAPPING")),
             Statement::CreateDatabase(create) => {
                 self.create_database(create, xid, command_id, &user)
             }
@@ -7734,6 +7746,7 @@ impl EngineInner {
                 DropObjectType::Extension => "DROP EXTENSION",
                 DropObjectType::Server => "DROP SERVER",
                 DropObjectType::UserMapping => "DROP USER MAPPING",
+                DropObjectType::ForeignDataWrapper => "DROP FOREIGN DATA WRAPPER",
                 DropObjectType::AccessMethod => "DROP ACCESS METHOD",
                 DropObjectType::Collation => "DROP COLLATION",
                 DropObjectType::Conversion => "DROP CONVERSION",
@@ -13937,6 +13950,21 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateOperator(_)
         | Statement::CreateConversion(_)
         | Statement::CreateAccessMethod(_)
+        | Statement::CreateForeignDataWrapper(_)
+        | Statement::CreateServer(_)
+        | Statement::AlterServer(_)
+        | Statement::CreateUserMapping(_)
+        | Statement::AlterUserMapping(_)
+        | Statement::CreateForeignDataWrapper(_)
+        | Statement::CreateServer(_)
+        | Statement::AlterServer(_)
+        | Statement::CreateUserMapping(_)
+        | Statement::AlterUserMapping(_)
+        | Statement::CreateForeignDataWrapper(_)
+        | Statement::CreateServer(_)
+        | Statement::AlterServer(_)
+        | Statement::CreateUserMapping(_)
+        | Statement::AlterUserMapping(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
@@ -14169,6 +14197,16 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreateOperator(_) => "CREATE OPERATOR",
         Statement::CreateConversion(_) => "CREATE CONVERSION",
         Statement::CreateAccessMethod(_) => "CREATE ACCESS METHOD",
+        Statement::CreateForeignDataWrapper(_) => "CREATE FOREIGN DATA WRAPPER",
+        Statement::CreateServer(_) => "CREATE SERVER",
+        Statement::AlterServer(_) => "ALTER SERVER",
+        Statement::CreateUserMapping(_) => "CREATE USER MAPPING",
+        Statement::AlterUserMapping(_) => "ALTER USER MAPPING",
+        Statement::CreateForeignDataWrapper(_) => "CREATE FOREIGN DATA WRAPPER",
+        Statement::CreateServer(_) => "CREATE SERVER",
+        Statement::AlterServer(_) => "ALTER SERVER",
+        Statement::CreateUserMapping(_) => "CREATE USER MAPPING",
+        Statement::AlterUserMapping(_) => "ALTER USER MAPPING",
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
         Statement::Grant(_) => "GRANT",
@@ -14657,6 +14695,11 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::CreateOperator(_)
         | Statement::CreateConversion(_)
         | Statement::CreateAccessMethod(_)
+        | Statement::CreateForeignDataWrapper(_)
+        | Statement::CreateServer(_)
+        | Statement::AlterServer(_)
+        | Statement::CreateUserMapping(_)
+        | Statement::AlterUserMapping(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::CreateTrigger(_)

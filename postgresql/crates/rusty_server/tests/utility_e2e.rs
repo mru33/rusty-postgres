@@ -1637,7 +1637,6 @@ fn explain_returns_plan_text_for_dml_and_select() {
 }
 
 #[test]
-#[test]
 fn explain_analyze_executes_and_reports_actuals() {
     let cluster = Cluster::new();
     let handle = start_server(&cluster);
@@ -1708,7 +1707,6 @@ fn explain_analyze_executes_and_reports_actuals() {
     assert_eq!(text(&count[0], 0, 0).as_deref(), Some("3"));
 }
 
-#[test]
 #[test]
 fn explain_options_format_and_flags() {
     let cluster = Cluster::new();
@@ -3035,6 +3033,68 @@ fn access_method_commands_return_command_tags() {
     assert_eq!(
         results[0].command_tag.as_deref(),
         Some("DROP ACCESS METHOD")
+    );
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn foreign_server_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(&mut client, "CREATE FOREIGN DATA WRAPPER dummy");
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("CREATE FOREIGN DATA WRAPPER")
+    );
+
+    let results = run(
+        &mut client,
+        "CREATE SERVER s1 FOREIGN DATA WRAPPER dummy",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE SERVER"));
+
+    let results = run(
+        &mut client,
+        "CREATE USER MAPPING FOR myuser SERVER s1",
+    );
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("CREATE USER MAPPING")
+    );
+
+    let results = run(
+        &mut client,
+        "ALTER SERVER s1 OPTIONS (ADD host 'localhost')",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER SERVER"));
+
+    let results = run(
+        &mut client,
+        "ALTER USER MAPPING FOR myuser SERVER s1 OPTIONS (ADD password 'secret')",
+    );
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("ALTER USER MAPPING")
+    );
+
+    let results = run(&mut client, "DROP USER MAPPING FOR myuser SERVER s1");
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("DROP USER MAPPING")
+    );
+
+    let results = run(&mut client, "DROP SERVER s1");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP SERVER"));
+
+    let results = run(&mut client, "DROP FOREIGN DATA WRAPPER dummy");
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("DROP FOREIGN DATA WRAPPER")
     );
 
     client.close().expect("clean termination");
