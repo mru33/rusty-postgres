@@ -22,7 +22,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 8;
+const DDL_VERSION: u32 = 9;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -387,6 +387,24 @@ pub(crate) struct TableForeignKeyMeta {
     pub on_update: ForeignKeyAction,
 }
 
+/// Metadata of an event trigger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EventTriggerMeta {
+    /// Event trigger OID.
+    pub oid: u32,
+    /// Event trigger name.
+    pub name: String,
+    /// Event name (`ddl_command_start`, `ddl_command_end`, `sql_drop` or
+    /// `table_rewrite`).
+    pub event: String,
+    /// `WHEN TAG IN (...)` command tags, empty for all commands.
+    pub when_tags: Vec<String>,
+    /// OID of the function to execute.
+    pub function_oid: u32,
+    /// Whether the event trigger is enabled.
+    pub enabled: bool,
+}
+
 /// All engine-managed DDL metadata.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DdlState {
@@ -418,6 +436,8 @@ pub(crate) struct DdlState {
     pub table_checks: BTreeMap<u32, TableCheckMeta>,
     /// Table `FOREIGN KEY` constraints.
     pub foreign_keys: BTreeMap<u32, TableForeignKeyMeta>,
+    /// Event triggers.
+    pub event_triggers: BTreeMap<u32, EventTriggerMeta>,
     /// Replica identity per relation OID (`DEFAULT`, `FULL`, `NOTHING` or
     /// `USING INDEX <index OID>`).
     pub replica_identity: BTreeMap<u32, String>,
@@ -1070,6 +1090,20 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 let always = reader.bool()?;
                 state.identity_columns.insert((relation, attnum), always);
             }
+            b'e' => {
+                let oid = reader.u32()?;
+                state.event_triggers.insert(
+                    oid,
+                    EventTriggerMeta {
+                        oid,
+                        name: reader.string()?,
+                        event: reader.string()?,
+                        when_tags: reader.str_vec()?,
+                        function_oid: reader.u32()?,
+                        enabled: reader.bool()?,
+                    },
+                );
+            }
             b'K' => {
                 let oid = reader.u32()?;
                 let acl = reader.string()?;
@@ -1523,6 +1557,15 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         }
         put_u8(&mut body, foreign_key.on_delete.code() as u8);
         put_u8(&mut body, foreign_key.on_update.code() as u8);
+    }
+    for entry in state.event_triggers.values() {
+        put_u8(&mut body, b'e');
+        put_u32(&mut body, entry.oid);
+        put_str(&mut body, &entry.name);
+        put_str(&mut body, &entry.event);
+        put_str_vec(&mut body, &entry.when_tags);
+        put_u32(&mut body, entry.function_oid);
+        put_bool(&mut body, entry.enabled);
     }
     for (oid, identity) in &state.replica_identity {
         put_u8(&mut body, b'W');

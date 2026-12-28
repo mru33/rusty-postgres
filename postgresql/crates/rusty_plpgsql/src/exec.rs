@@ -267,6 +267,7 @@ pub struct PlpgsqlFunction {
     name: Option<String>,
     kind: RoutineKind,
     routine_oid: u32,
+    event_trigger: Option<(String, String)>,
 }
 
 impl PlpgsqlFunction {
@@ -312,6 +313,7 @@ impl PlpgsqlFunction {
             name: None,
             kind: RoutineKind::Function,
             routine_oid: 0,
+            event_trigger: None,
         })
     }
 
@@ -356,6 +358,18 @@ impl PlpgsqlFunction {
     #[must_use]
     pub fn with_routine_oid(mut self, oid: u32) -> Self {
         self.routine_oid = oid;
+        self
+    }
+
+    /// Sets the `TG_EVENT` and `TG_TAG` variables visible to an event trigger
+    /// function body.
+    #[must_use]
+    pub fn with_event_trigger_context(
+        mut self,
+        event: impl Into<String>,
+        tag: impl Into<String>,
+    ) -> Self {
+        self.event_trigger = Some((event.into(), tag.into()));
         self
     }
 
@@ -483,6 +497,14 @@ impl PlpgsqlFunction {
         );
         runtime.routine_oid = self.routine_oid;
         runtime.frames.push(Frame::new());
+        if let Some((event, tag)) = &self.event_trigger {
+            let frame = &mut runtime.frames[0];
+            let text = |value: &str| {
+                VarSlot::new(PlValue::Scalar(Datum::Text(value.to_owned())), OID_TEXT)
+            };
+            frame.declare("tg_event".to_owned(), text(event));
+            frame.declare("tg_tag".to_owned(), text(tag));
+        }
         let mut input_index = 0;
         for def in &self.params {
             let (value, type_oid) = if def.mode.is_input() {
