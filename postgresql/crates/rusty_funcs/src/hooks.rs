@@ -1,13 +1,17 @@
-//! Enum and domain helpers with caller-provided catalog hooks.
+//! Enum, domain and relation helpers with caller-provided catalog hooks.
 //!
 //! The function registry stores only function definitions, so catalog lookups
 //! for enum and domain types are installed process-wide by the embedding
 //! server through [`set_enum_type_resolver`] and
-//! [`set_domain_type_resolver`]. Without a resolver, enum helpers report
-//! SQLSTATE `42704` and domains behave as unconstrained domains over the
-//! value's own type.
+//! [`set_domain_type_resolver`]. Relation name resolution (`regclass`) uses
+//! the per-thread hook installed through [`set_relation_oid_resolver`], since
+//! the engine thread and each session thread can hold different catalogs.
+//! Without a resolver, enum helpers report SQLSTATE `42704`, domains behave as
+//! unconstrained domains over the value's own type, and only well-known catalog
+//! relation names resolve.
 
-use std::sync::Mutex;
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 use rusty_types::catalog::{DomainType, EnumType};
 use rusty_types::datum::Datum;
@@ -16,6 +20,9 @@ use rusty_types::oid::OID_TEXT;
 use crate::error::FuncError;
 use crate::oid_names::OID_TEXT_ARRAY;
 use crate::registry::{OID_ANY, Registry, scalar};
+
+/// Resolves a relation name to its OID using the server's live catalog.
+pub type RelationOidResolver = Arc<dyn Fn(&str) -> Option<u32> + Send + Sync>;
 
 /// Resolves a value to the enum type that defines its labels.
 pub type EnumTypeResolver = fn(&Datum) -> Option<EnumType>;
@@ -28,6 +35,28 @@ static ENUM_RESOLVER: Mutex<Option<EnumTypeResolver>> = Mutex::new(None);
 
 /// Installed domain resolver.
 static DOMAIN_RESOLVER: Mutex<Option<DomainTypeResolver>> = Mutex::new(None);
+
+thread_local! {
+    /// Per-thread relation name resolver used by `regclass` casts and helpers.
+    static RELATION_OID_RESOLVER: RefCell<Option<RelationOidResolver>> =
+        const { RefCell::new(None) };
+}
+
+/// Installs the relation name resolver used when converting text to `regclass`.
+///
+/// The resolver is per-thread. Passing `None` restores the built-in mapping of
+/// well-known PostgreSQL catalog relation names.
+pub fn set_relation_oid_resolver(resolver: Option<RelationOidResolver>) {
+    RELATION_OID_RESOLVER.with(|slot| *slot.borrow_mut() = resolver);
+}
+
+/// Looks up a relation name through the installed resolver, if any.
+pub(crate) fn lookup_relation_oid(name: &str) -> Option<u32> {
+    RELATION_OID_RESOLVER.with(|slot| {
+        let borrowed = slot.borrow();
+        borrowed.as_ref().and_then(|resolver| resolver(name))
+    })
+}
 
 /// Installs the enum type resolver used by `enum_first`, `enum_last` and
 /// `enum_range`.

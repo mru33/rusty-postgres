@@ -272,14 +272,24 @@ fn to_oid(value: &Datum) -> Result<Datum, FuncError> {
 
 /// Converts a value to one of the `reg*` object-reference types.
 ///
-/// Text is first matched against the registry's well-known catalog names (for
-/// example `pg_class` for `regclass` and `public` for `regnamespace`) and
-/// then parsed as an OID. Other values go through the `oid` conversion.
+/// Text is first matched against the live catalog (for `regclass`) or the
+/// registry's well-known catalog names (for example `pg_class` for `regclass`
+/// and `public` for `regnamespace`) and then parsed as an OID. Unknown
+/// relation names report SQLSTATE `42P01`, matching PostgreSQL. Other values go
+/// through the `oid` conversion.
 fn to_reg_oid(value: &Datum, target: u32) -> Result<Datum, FuncError> {
     if let Datum::Text(text) = value {
         let trimmed = text.trim();
+        if target == OID_REGCLASS {
+            if let Some(oid) = crate::typeinfo::resolve_relation_name(trimmed) {
+                return Ok(Datum::Oid(oid));
+            }
+            return to_oid(value).map_err(|_| FuncError::Runtime {
+                sqlstate: "42P01",
+                message: format!("relation \"{trimmed}\" does not exist"),
+            });
+        }
         let resolved = match target {
-            OID_REGCLASS => crate::typeinfo::resolve_relation_name(trimmed),
             OID_REGTYPE => crate::typeinfo::resolve_type_name(trimmed),
             OID_REGNAMESPACE => crate::typeinfo::resolve_namespace_name(trimmed),
             OID_REGROLE => crate::typeinfo::resolve_role_name(trimmed),
