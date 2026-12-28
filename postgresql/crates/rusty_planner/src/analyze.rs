@@ -797,7 +797,17 @@ fn contains_subquery(expr: &Expr) -> bool {
         | Expr::Least { args, .. }
         | Expr::Coalesce { args, .. }
         | Expr::Func { args, .. } => args.iter().any(contains_subquery),
-        Expr::Aggregate(aggregate) => aggregate.args.iter().any(contains_subquery),
+        Expr::Aggregate(aggregate) => {
+            aggregate.args.iter().any(contains_subquery)
+                || aggregate
+                    .filter
+                    .as_deref()
+                    .is_some_and(contains_subquery)
+                || aggregate
+                    .order_by
+                    .iter()
+                    .any(|clause| contains_subquery(&clause.expr))
+        }
         Expr::Case {
             operand,
             whens,
@@ -3295,6 +3305,8 @@ fn is_aggregate_name(name: &str) -> bool {
                 | "avg"
                 | "min"
                 | "max"
+                | "array_agg"
+                | "string_agg"
                 | "json_agg"
                 | "jsonb_agg"
                 | "json_object_agg"
@@ -3306,6 +3318,15 @@ fn aggregate_result_type(name: &str, args: &[Expr]) -> u32 {
     let arg_type = args.first().map_or(OID_UNKNOWN, Expr::expr_type);
     match name {
         "count" => OID_INT8,
+        "array_agg" => {
+            let element = match arg_type {
+                OID_UNKNOWN | OID_VARCHAR | OID_BPCHAR => OID_TEXT,
+                other => other,
+            };
+            rusty_types::typeio::array_type_oid(element)
+                .unwrap_or(rusty_types::oid::OID_TEXT_ARRAY)
+        }
+        "string_agg" => OID_TEXT,
         "json_agg" | "json_object_agg" => OID_JSON,
         "jsonb_agg" | "jsonb_object_agg" => OID_JSONB,
         "sum" => match arg_type {
@@ -3490,13 +3511,6 @@ fn analyze_function(
     let name = function_basename(&call.name);
     let position = position(call.span);
 
-    if !call.order_by.is_empty() {
-        return Err(PlannerError::Unsupported {
-            feature: format!("ORDER BY inside function \"{name}\""),
-            position,
-        });
-    }
-
     if !call.within_group.is_empty() && is_ordered_set_aggregate(&name) {
         if call.over.is_some() {
             return Err(PlannerError::Message {
@@ -3590,7 +3604,14 @@ fn analyze_function(
         let order_by = if call.order_by.is_empty() {
             Vec::new()
         } else {
-            analyze_order_by(&call.order_by, ctx, &[], false)?
+            let order_by = analyze_order_by(&call.order_by, &arg_ctx, &[], false)?;
+            if order_by.iter().any(|clause| clause.expr.contains_aggregate()) {
+                return Err(PlannerError::Grouping {
+                    message: "aggregate function calls cannot be nested".to_owned(),
+                    position,
+                });
+            }
+            order_by
         };
         let ordered_set = matches!(
             name.as_str(),
@@ -3623,7 +3644,10 @@ fn analyze_function(
                     position,
                 });
             }
-        } else if matches!(name.as_str(), "json_object_agg" | "jsonb_object_agg") {
+        } else if matches!(
+            name.as_str(),
+            "json_object_agg" | "jsonb_object_agg" | "string_agg"
+        ) {
             if args.len() != 2 {
                 return Err(PlannerError::Syntax {
                     message: format!("{name} must have exactly two arguments"),
@@ -3639,6 +3663,7 @@ fn analyze_function(
             && args[0].expr_type() != OID_UNKNOWN
             && name != "min"
             && name != "max"
+            && name != "array_agg"
             && name != "json_agg"
             && name != "jsonb_agg"
         {
