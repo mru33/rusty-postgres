@@ -33,6 +33,7 @@ use crate::size;
 use crate::stat_funcs;
 use crate::text;
 use crate::textsearch;
+use crate::type_casts;
 use crate::typeinfo;
 use crate::typeio_binary;
 use crate::typeio_funcs;
@@ -62,6 +63,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     money::register(registry)?;
     xml::register(registry)?;
     typeinfo::register(registry)?;
+    type_casts::register(registry)?;
     typeio_binary::register(registry)?;
     typeio_funcs::register(registry)?;
     geometry::register(registry)?;

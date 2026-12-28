@@ -11,7 +11,7 @@ use rusty_types::network::{Cidr, Inet};
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BOOL, OID_CHAR, OID_CID, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_JSONB,
-    OID_NUMERIC, OID_OID, OID_OIDVECTOR, OID_PG_LSN, OID_TEXT, OID_TID, OID_XID, OID_XID8,
+    OID_OID, OID_OIDVECTOR, OID_PG_LSN, OID_TEXT, OID_TID, OID_XID, OID_XID8,
 };
 use rusty_types::range::RangeDatum;
 use rusty_types::tsquery::TsQuery;
@@ -357,6 +357,26 @@ fn register_concrete_comparisons(registry: &mut Registry) -> Result<(), FuncErro
         None,
         Some("enum_larger"),
         Some("enum_smaller"),
+    )?;
+    scalar(
+        registry,
+        "enum_cmp",
+        &[OID_ANY, OID_ANY],
+        OID_INT4,
+        true,
+        enum_cmp,
+    )?;
+    register_predicates(
+        registry,
+        &[OID_ANY, OID_ANY],
+        &[
+            ("enum_eq", enum_eq),
+            ("enum_ne", enum_ne),
+            ("enum_lt", enum_lt),
+            ("enum_le", enum_le),
+            ("enum_gt", enum_gt),
+            ("enum_ge", enum_ge),
+        ],
     )?;
     Ok(())
 }
@@ -1003,11 +1023,97 @@ pub(crate) fn ge(args: &[Datum]) -> Result<Datum, FuncError> {
 /// The three-way comparison result as PostgreSQL's `int4` (`-1`, `0`, `1`).
 pub(crate) fn cmp(args: &[Datum]) -> Result<Datum, FuncError> {
     let ordering = compare_values(arg(args, 0), arg(args, 1))?;
-    Ok(Datum::Int4(match ordering {
+    Ok(Datum::Int4(ordering_to_int4(ordering)))
+}
+
+/// Encodes an ordering as PostgreSQL's `int4` comparison result.
+const fn ordering_to_int4(ordering: Ordering) -> i32 {
+    match ordering {
         Ordering::Less => -1,
         Ordering::Equal => 0,
         Ordering::Greater => 1,
-    }))
+    }
+}
+
+/// Extracts an enum label from a text-like or enum datum.
+fn enum_label(value: &Datum) -> Option<&str> {
+    match value {
+        Datum::Text(text) => Some(text.as_str()),
+        Datum::Enum { label, .. } => Some(label.as_str()),
+        _ => None,
+    }
+}
+
+/// Compares two enum values by their type's label order, falling back to
+/// ordinary value comparison when no enum definition is available.
+fn compare_enum_values(left: &Datum, right: &Datum) -> Result<Ordering, FuncError> {
+    if let (Some(left_label), Some(right_label)) = (enum_label(left), enum_label(right)) {
+        let definition = crate::hooks::resolve_enum(left)
+            .or_else(|_| crate::hooks::resolve_enum(right))
+            .or_else(|_| match left {
+                Datum::Enum { oid, .. } => crate::hooks::resolve_enum(&Datum::Oid(*oid)),
+                _ => Err(FuncError::UndefinedType("type \"enum\" does not exist".into())),
+            })
+            .ok();
+        if let Some(definition) = definition
+            && let (Some(left_order), Some(right_order)) = (
+                definition.sort_order(left_label),
+                definition.sort_order(right_label),
+            )
+        {
+            return Ok(left_order.cmp(&right_order));
+        }
+        return Ok(left_label.cmp(right_label));
+    }
+    compare_values(left, right)
+}
+
+/// `enum_cmp(anyenum, anyenum)`.
+fn enum_cmp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let ordering = compare_enum_values(arg(args, 0), arg(args, 1))?;
+    Ok(Datum::Int4(ordering_to_int4(ordering)))
+}
+
+/// `enum_eq(anyenum, anyenum)`.
+fn enum_eq(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(
+        compare_enum_values(arg(args, 0), arg(args, 1))? == Ordering::Equal,
+    ))
+}
+
+/// `enum_ne(anyenum, anyenum)`.
+fn enum_ne(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(
+        compare_enum_values(arg(args, 0), arg(args, 1))? != Ordering::Equal,
+    ))
+}
+
+/// `enum_lt(anyenum, anyenum)`.
+fn enum_lt(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(
+        compare_enum_values(arg(args, 0), arg(args, 1))? == Ordering::Less,
+    ))
+}
+
+/// `enum_le(anyenum, anyenum)`.
+fn enum_le(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(
+        compare_enum_values(arg(args, 0), arg(args, 1))? != Ordering::Greater,
+    ))
+}
+
+/// `enum_gt(anyenum, anyenum)`.
+fn enum_gt(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(
+        compare_enum_values(arg(args, 0), arg(args, 1))? == Ordering::Greater,
+    ))
+}
+
+/// `enum_ge(anyenum, anyenum)`.
+fn enum_ge(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(
+        compare_enum_values(arg(args, 0), arg(args, 1))? != Ordering::Less,
+    ))
 }
 
 /// Returns the larger of two arguments.

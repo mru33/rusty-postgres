@@ -105,6 +105,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     for name in ["texticregexne", "!~*"] {
         scalar(registry, name, text_text, OID_BOOL, true, texticregexne)?;
     }
+    for (name, function) in [
+        ("bpcharregexeq", bpcharregexeq as crate::function::ScalarFn),
+        ("bpcharregexne", bpcharregexne),
+        ("bpcharicregexeq", bpcharicregexeq),
+        ("bpcharicregexne", bpcharicregexne),
+    ] {
+        scalar(registry, name, bpchar_text, OID_BOOL, true, function)?;
+    }
+    for (name, function) in [
+        ("nameregexeq", nameregexeq as crate::function::ScalarFn),
+        ("nameregexne", nameregexne),
+        ("nameicregexeq", nameicregexeq),
+        ("nameicregexne", nameicregexne),
+    ] {
+        scalar(registry, name, name_text, OID_BOOL, true, function)?;
+    }
 
     let replace_args = &[OID_TEXT, OID_TEXT, OID_TEXT];
     let replace_flags = &[OID_TEXT, OID_TEXT, OID_TEXT, OID_TEXT];
@@ -599,8 +615,75 @@ fn compile(pattern: &str, ignore_case: bool) -> Result<Regex, FuncError> {
 fn regex_is_match(args: &[Datum], ignore_case: bool, negate: bool) -> Result<Datum, FuncError> {
     let text = text_arg(args, 0)?;
     let pattern = text_arg(args, 1)?;
+    regex_matches(text, pattern, ignore_case, negate)
+}
+
+/// Matches one string against a PostgreSQL regular expression.
+fn regex_matches(
+    text: &str,
+    pattern: &str,
+    ignore_case: bool,
+    negate: bool,
+) -> Result<Datum, FuncError> {
     let matched = compile(pattern, ignore_case)?.is_match(text);
     Ok(Datum::Bool(matched != negate))
+}
+
+/// Matches a non-text string type (`bpchar` or `name`) against a text pattern.
+fn typed_regex_impl(
+    args: &[Datum],
+    ignore_case: bool,
+    negate: bool,
+    truncate_at_nul: bool,
+) -> Result<Datum, FuncError> {
+    let value = text_arg(args, 0)?;
+    let value = if truncate_at_nul {
+        value.split('\0').next().unwrap_or("")
+    } else {
+        value
+    };
+    let pattern = text_arg(args, 1)?;
+    regex_matches(value, pattern, ignore_case, negate)
+}
+
+/// `bpcharregexeq(bpchar, text)`.
+fn bpcharregexeq(args: &[Datum]) -> Result<Datum, FuncError> {
+    typed_regex_impl(args, false, false, false)
+}
+
+/// `bpcharregexne(bpchar, text)`.
+fn bpcharregexne(args: &[Datum]) -> Result<Datum, FuncError> {
+    typed_regex_impl(args, false, true, false)
+}
+
+/// `bpcharicregexeq(bpchar, text)`.
+fn bpcharicregexeq(args: &[Datum]) -> Result<Datum, FuncError> {
+    typed_regex_impl(args, true, false, false)
+}
+
+/// `bpcharicregexne(bpchar, text)`.
+fn bpcharicregexne(args: &[Datum]) -> Result<Datum, FuncError> {
+    typed_regex_impl(args, true, true, false)
+}
+
+/// `nameregexeq(name, text)`.
+fn nameregexeq(args: &[Datum]) -> Result<Datum, FuncError> {
+    typed_regex_impl(args, false, false, true)
+}
+
+/// `nameregexne(name, text)`.
+fn nameregexne(args: &[Datum]) -> Result<Datum, FuncError> {
+    typed_regex_impl(args, false, true, true)
+}
+
+/// `nameicregexeq(name, text)`.
+fn nameicregexeq(args: &[Datum]) -> Result<Datum, FuncError> {
+    typed_regex_impl(args, true, false, true)
+}
+
+/// `nameicregexne(name, text)`.
+fn nameicregexne(args: &[Datum]) -> Result<Datum, FuncError> {
+    typed_regex_impl(args, true, true, true)
 }
 
 /// `textregexeq(text, pattern)` / `~`.
