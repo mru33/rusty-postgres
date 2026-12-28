@@ -32,6 +32,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -726,6 +727,9 @@ pub(crate) struct EngineInner {
     autovacuum_marks: BTreeMap<u32, AutoVacuumMarks>,
     /// Bounded cache of plans for repeated read statements.
     plan_cache: RefCell<PlanCache>,
+    /// Cancellation flag of the request currently executing, threaded into
+    /// the executor so running operators stop promptly.
+    current_cancel: Option<Arc<AtomicBool>>,
     _wal: Option<WalWriter>,
     _buffers: BufferPool,
 }
@@ -1098,6 +1102,7 @@ impl Engine {
             pending_view_checks: Vec::new(),
             autovacuum_marks: BTreeMap::new(),
             plan_cache: RefCell::new(PlanCache::new()),
+            current_cancel: None,
             _wal: wal,
             _buffers: buffers,
         };
@@ -1426,6 +1431,7 @@ struct SessionContextGuard;
 impl Drop for SessionContextGuard {
     fn drop(&mut self) {
         rusty_funcs::set_session_context(None);
+        rusty_funcs::set_cancel_flag(None);
         rusty_funcs::set_data_directory(None);
         rusty_funcs::set_relation_oid_resolver(None);
     }
@@ -1588,15 +1594,26 @@ fn engine_loop(requests: Receiver<Request>) {
             } => {
                 let outcome = match inner.as_mut() {
                     Some(inner) => {
+                        let cancel = session.cancel.clone();
                         inner.apply_session_catalog(&session);
                         rusty_funcs::set_data_directory(Some(
                             inner.data_dir.to_string_lossy().into_owned(),
                         ));
+                        rusty_funcs::set_cancel_flag(cancel.clone());
                         rusty_funcs::set_session_context(Some(session.clone()));
                         let _guard = SessionContextGuard;
                         let mut context = context;
                         context.user = session.user;
-                        inner.run_context(context, statement, params, batch_size, &access_method)
+                        inner.current_cancel = cancel;
+                        let outcome = inner.run_context(
+                            context,
+                            statement,
+                            params,
+                            batch_size,
+                            &access_method,
+                        );
+                        inner.current_cancel = None;
+                        outcome
                     }
                     None => (context, Err(engine_gone())),
                 };
@@ -3703,6 +3720,17 @@ fn parse_command_rows(tag: &str) -> usize {
 
 
 impl EngineInner {
+    /// Returns the statement-cancelled error when the current request's
+    /// cancellation flag is set.
+    fn check_cancel(&self) -> Result<(), DbError> {
+        match &self.current_cancel {
+            Some(flag) if flag.load(Ordering::Relaxed) => {
+                Err(DbError::new("57014", "canceling statement due to user request"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Runs one statement for a session, opening and closing an implicit
     /// transaction when needed.
     fn run_context(
@@ -3713,6 +3741,9 @@ impl EngineInner {
         batch_size: usize,
         access_method: &str,
     ) -> (TxnContext, Result<QueryResult, DbError>) {
+        if let Err(error) = self.check_cancel() {
+            return (context, Err(error));
+        }
         self.current_xid = context.xid.unwrap_or(TransactionId::INVALID);
         let mut cacheable = plan_cacheable(&statement);
         if !cacheable {
@@ -21517,6 +21548,7 @@ impl EngineInner {
         user: &str,
         capture: Option<Rc<RefCell<CaptureLog>>>,
     ) -> Result<(Vec<Batch>, Counts), DbError> {
+        self.check_cancel()?;
         let store = Rc::new(RefCell::new(self.take_heap_store(
             snapshot,
             xid,
@@ -21554,6 +21586,7 @@ impl EngineInner {
             sink_oid,
             params,
             capture,
+            self.current_cancel.clone(),
         );
         rusty_funcs::set_sequence_provider(None);
         let (sequences, sessions, dirty) = {
@@ -22588,11 +22621,14 @@ fn run_executor(
     sink_oid: Option<Oid>,
     params: &[rusty_types::Datum],
     capture: Option<Rc<RefCell<CaptureLog>>>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<Vec<Batch>, DbError> {
     let snapshot = store.borrow().snapshot.clone();
-    let mut executor = Executor::with_config(
-        ExecConfig::with_batch_size(batch_size.max(1)).with_snapshot(snapshot),
-    );
+    let mut config = ExecConfig::with_batch_size(batch_size.max(1)).with_snapshot(snapshot);
+    if let Some(cancel) = cancel {
+        config = config.with_cancel(cancel);
+    }
+    let mut executor = Executor::with_config(config);
     executor.set_params(params.to_vec());
     let mut oids = BTreeSet::new();
     collect_relation_oids(plan, &mut oids);

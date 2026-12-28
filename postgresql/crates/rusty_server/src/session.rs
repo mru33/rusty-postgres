@@ -865,6 +865,85 @@ impl Drop for CancelRegistryGuard {
     }
 }
 
+/// Clears the thread-local cancellation flag installed while a statement runs.
+struct CancelFlagGuard;
+
+impl Drop for CancelFlagGuard {
+    fn drop(&mut self) {
+        rusty_funcs::set_cancel_flag(None);
+    }
+}
+
+/// Watches one statement's deadline and sets the session cancel flag when it
+/// expires.
+///
+/// The watchdog is a lightweight thread blocked on a condition variable, so
+/// stopping it when the statement finishes returns immediately instead of
+/// waiting for the deadline.
+struct StatementTimer {
+    stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StatementTimer {
+    /// Starts a watchdog that sets `cancel` (and `timed_out`) after `timeout`.
+    fn start(cancel: Arc<AtomicBool>, timed_out: Arc<AtomicBool>, timeout: Duration) -> Self {
+        let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let (lock, condvar) = &*thread_stop;
+            let mut stopped = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let started = Instant::now();
+            loop {
+                if *stopped {
+                    return;
+                }
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    timed_out.store(true, Ordering::SeqCst);
+                    cancel.store(true, Ordering::SeqCst);
+                    return;
+                }
+                let (guard, wait) = condvar
+                    .wait_timeout(stopped, timeout - elapsed)
+                    .unwrap_or_else(PoisonError::into_inner);
+                stopped = guard;
+                if *stopped {
+                    return;
+                }
+                if wait.timed_out() && started.elapsed() >= timeout {
+                    timed_out.store(true, Ordering::SeqCst);
+                    cancel.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    /// Stops the watchdog and joins its thread without waiting for the
+    /// deadline to elapse.
+    fn stop(&mut self) {
+        {
+            let (lock, condvar) = &*self.stop;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            condvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StatementTimer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// A materialized SQL cursor.
 struct CursorState {
     fields: Vec<FieldDescription>,
@@ -981,6 +1060,10 @@ impl Session {
 
     fn cancel_error() -> DbError {
         DbError::new("57014", "canceling statement due to user request")
+    }
+
+    fn statement_timeout_error() -> DbError {
+        DbError::new("57014", "canceling statement due to statement timeout")
     }
 
     /// Handles one frontend message. Returns `true` when the connection should
@@ -2095,7 +2178,21 @@ impl Session {
         params: &[Datum],
     ) -> Result<QueryResult, DbError> {
         let pending_before = self.pending_notification_count();
+        self.statement_started = Instant::now();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timer = self.timeout_guc("statement_timeout").map(|timeout| {
+            StatementTimer::start(Arc::clone(&self.cancel), Arc::clone(&timed_out), timeout)
+        });
+        rusty_funcs::set_cancel_flag(Some(Arc::clone(&self.cancel)));
+        let _cancel_guard = CancelFlagGuard;
         let result = self.execute_statement_inner(statement, params);
+        drop(timer);
+        self.take_cancel();
+        let result = if timed_out.load(Ordering::SeqCst) {
+            Err(Self::statement_timeout_error())
+        } else {
+            result
+        };
         self.finish_notifications(statement, &result, pending_before);
         result
     }
@@ -2166,7 +2263,6 @@ impl Session {
                     .get("default_table_access_method")
                     .unwrap_or("rustycolumnar")
                     .to_owned();
-                self.statement_started = Instant::now();
                 let result = self.execute_with_locks(
                     &engine,
                     statement,
@@ -2521,29 +2617,34 @@ impl Session {
                 .data_dir
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
+            cancel: Some(Arc::clone(&self.cancel)),
         }
     }
 
     /// Blocks until a lock request is satisfied, honoring `lock_timeout`,
     /// `statement_timeout` and cancellation.
-    fn wait_for_lock(&self, wait: &crate::error::LockWait) -> Result<(), DbError> {
-        let timeout = self.lock_wait_timeout();
-        self.transactions
-            .locks
-            .acquire(wait.request, wait.policy, timeout, Some(&self.cancel))
-            .map_err(DbError::from)
-    }
-
-    /// Returns the shorter of `lock_timeout` and the remaining
-    /// `statement_timeout`, or `None` when both are disabled.
-    fn lock_wait_timeout(&self) -> Option<Duration> {
+    fn wait_for_lock(&mut self, wait: &crate::error::LockWait) -> Result<(), DbError> {
         let lock = self.timeout_guc("lock_timeout");
         let statement = self
             .timeout_guc("statement_timeout")
             .map(|limit| limit.saturating_sub(self.statement_started.elapsed()));
-        match (lock, statement) {
-            (Some(lock), Some(statement)) => Some(lock.min(statement)),
-            (lock, statement) => lock.or(statement),
+        let (timeout, statement_expired) = match (lock, statement) {
+            (Some(lock), Some(statement)) if statement <= lock => (Some(statement), true),
+            (Some(lock), _) => (Some(lock), false),
+            (None, Some(statement)) => (Some(statement), true),
+            (None, None) => (None, false),
+        };
+        match self.transactions.locks.acquire(
+            wait.request,
+            wait.policy,
+            timeout,
+            Some(&self.cancel),
+        ) {
+            Ok(()) => Ok(()),
+            Err(rusty_txn::TxnError::LockTimeout) if statement_expired => {
+                Err(Self::statement_timeout_error())
+            }
+            Err(error) => Err(DbError::from(error)),
         }
     }
 

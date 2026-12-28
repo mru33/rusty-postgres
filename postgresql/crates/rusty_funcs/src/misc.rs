@@ -3,7 +3,7 @@
 
 use std::f64::consts::PI;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusty_types::datetime::{Date, Time, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
@@ -1365,11 +1365,35 @@ const UNIX_TO_POSTGRES_SECONDS: i64 = 946_684_800;
 /// Microseconds in one day.
 const MICROS_PER_DAY: i128 = 86_400_000_000;
 
-/// Sleeps for the given number of microseconds.
-fn sleep_micros(micros: u64) {
-    if micros > 0 {
-        std::thread::sleep(Duration::from_micros(micros));
+/// How often sleeping functions poll the cancellation flag.
+const SLEEP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The error returned when a sleeping function is interrupted by cancellation.
+fn cancelled_error() -> FuncError {
+    FuncError::Runtime {
+        sqlstate: "57014",
+        message: "canceling statement due to user request".to_owned(),
     }
+}
+
+/// Sleeps for `duration`, checking the cancellation flag between short slices.
+fn sleep_duration(duration: Duration) -> Result<(), FuncError> {
+    let started = Instant::now();
+    loop {
+        if crate::is_cancelled() {
+            return Err(cancelled_error());
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= duration {
+            return Ok(());
+        }
+        std::thread::sleep((duration - elapsed).min(SLEEP_POLL_INTERVAL));
+    }
+}
+
+/// Sleeps for the given number of microseconds and returns when interrupted.
+fn sleep_micros(micros: u64) -> Result<(), FuncError> {
+    sleep_duration(Duration::from_micros(micros))
 }
 
 /// The current instant in microseconds since the PostgreSQL epoch.
@@ -1405,7 +1429,7 @@ fn pg_sleep(args: &[Datum]) -> Result<Datum, FuncError> {
     }
     let duration = Duration::try_from_secs_f64(seconds)
         .map_err(|_| FuncError::InvalidArgument("sleep duration is out of range".into()))?;
-    std::thread::sleep(duration);
+    sleep_duration(duration)?;
     Ok(Datum::Null)
 }
 
@@ -1432,7 +1456,7 @@ fn pg_sleep_for(args: &[Datum]) -> Result<Datum, FuncError> {
         ));
     }
     let micros = u64::try_from(total_micros).map_err(|_| FuncError::Overflow)?;
-    sleep_micros(micros);
+    sleep_micros(micros)?;
     Ok(Datum::Null)
 }
 
@@ -1456,7 +1480,7 @@ fn pg_sleep_until(args: &[Datum]) -> Result<Datum, FuncError> {
         return Ok(Datum::Null);
     }
     let micros = (target.micros() - now) as u64;
-    sleep_micros(micros);
+    sleep_micros(micros)?;
     Ok(Datum::Null)
 }
 
