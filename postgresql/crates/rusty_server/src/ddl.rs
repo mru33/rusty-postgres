@@ -330,6 +330,23 @@ pub(crate) struct LanguageMeta {
     pub validator: u32,
 }
 
+/// Metadata of an installed extension (`pg_extension` row).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExtensionMeta {
+    /// Extension OID.
+    pub oid: u32,
+    /// Extension name.
+    pub name: String,
+    /// Owning role OID.
+    pub owner: u32,
+    /// Namespace OID the extension belongs to.
+    pub namespace: u32,
+    /// Whether the extension can be relocated.
+    pub relocatable: bool,
+    /// Installed version string.
+    pub version: String,
+}
+
 /// Metadata of a table `CHECK` constraint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TableCheckMeta {
@@ -420,6 +437,11 @@ pub(crate) struct DdlState {
     pub comments: BTreeMap<(u32, u32, i32), String>,
     /// Planner statistics collected by `ANALYZE` per relation OID.
     pub relation_statistics: BTreeMap<u32, RelationStatistics>,
+    /// Installed extensions keyed by OID.
+    pub extensions: BTreeMap<u32, ExtensionMeta>,
+    /// Whether the default extension set has been installed once, so that
+    /// dropping `plpgsql` is preserved across restarts.
+    pub extensions_initialized: bool,
 }
 
 fn corrupt(reason: &str) -> DbError {
@@ -1000,6 +1022,23 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                     },
                 );
             }
+            b'X' => {
+                let oid = reader.u32()?;
+                state.extensions.insert(
+                    oid,
+                    ExtensionMeta {
+                        oid,
+                        name: reader.string()?,
+                        owner: reader.u32()?,
+                        namespace: reader.u32()?,
+                        relocatable: reader.bool()?,
+                        version: reader.string()?,
+                    },
+                );
+            }
+            b'x' => {
+                state.extensions_initialized = true;
+            }
             b'Y' => {
                 let relation = reader.u32()?;
                 let attnum = reader.i16()?;
@@ -1363,6 +1402,18 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_u32(&mut body, entry.handler);
         put_u32(&mut body, entry.inline);
         put_u32(&mut body, entry.validator);
+    }
+    for entry in state.extensions.values() {
+        put_u8(&mut body, b'X');
+        put_u32(&mut body, entry.oid);
+        put_str(&mut body, &entry.name);
+        put_u32(&mut body, entry.owner);
+        put_u32(&mut body, entry.namespace);
+        put_bool(&mut body, entry.relocatable);
+        put_str(&mut body, &entry.version);
+    }
+    if state.extensions_initialized {
+        put_u8(&mut body, b'x');
     }
     for ((relation, attnum), type_oid) in &state.declared_types {
         put_u8(&mut body, b'Y');
