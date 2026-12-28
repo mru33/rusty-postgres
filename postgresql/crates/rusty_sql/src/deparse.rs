@@ -1922,6 +1922,9 @@ impl Deparser {
             Statement::CreateSchema(create) => self.create_schema_stmt(create),
             Statement::CreateRole(create) => self.create_role_stmt(create),
             Statement::Grant(grant) => self.grant_stmt(grant),
+            Statement::AlterDefaultPrivileges(alter) => {
+                self.alter_default_privileges_stmt(alter);
+            }
             Statement::CreateDomain(create) => self.create_domain_stmt(create),
             Statement::AlterDomain(alter) => self.alter_domain_stmt(alter),
             Statement::CreateType(create) => self.create_type_stmt(create),
@@ -2724,6 +2727,78 @@ impl Deparser {
                 self.space();
                 self.raw_role_value(value);
             }
+        }
+    }
+
+    fn alter_default_privileges_stmt(&mut self, alter: &AlterDefaultPrivilegesStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("DEFAULT");
+        self.space();
+        self.kw("PRIVILEGES");
+        if !alter.for_roles.is_empty() {
+            self.space();
+            self.kw("FOR");
+            self.space();
+            self.kw("ROLE");
+            self.space();
+            self.role_specs(&alter.for_roles);
+        }
+        if !alter.schemas.is_empty() {
+            self.space();
+            self.kw("IN");
+            self.space();
+            self.kw("SCHEMA");
+            self.space();
+            self.object_names(&alter.schemas);
+        }
+        self.space();
+        if alter.revoke {
+            self.kw("REVOKE");
+        } else {
+            self.kw("GRANT");
+        }
+        if alter.revoke && alter.grant_option {
+            self.space();
+            self.kw("GRANT");
+            self.space();
+            self.kw("OPTION");
+            self.space();
+            self.kw("FOR");
+        }
+        self.space();
+        for (index, privilege) in alter.privileges.iter().enumerate() {
+            if index > 0 {
+                self.push_char(',');
+                self.space();
+            }
+            self.push(&privilege.name);
+        }
+        self.space();
+        self.kw("ON");
+        self.space();
+        match alter.object_type {
+            DefaultPrivilegeObjectType::Tables => self.kw("TABLES"),
+            DefaultPrivilegeObjectType::Sequences => self.kw("SEQUENCES"),
+            DefaultPrivilegeObjectType::Functions => self.kw("FUNCTIONS"),
+            DefaultPrivilegeObjectType::Types => self.kw("TYPES"),
+            DefaultPrivilegeObjectType::Schemas => self.kw("SCHEMAS"),
+        }
+        self.space();
+        if alter.revoke {
+            self.kw("FROM");
+        } else {
+            self.kw("TO");
+        }
+        self.space();
+        self.role_specs(&alter.grantees);
+        if !alter.revoke && alter.grant_option {
+            self.space();
+            self.kw("WITH");
+            self.space();
+            self.kw("GRANT");
+            self.space();
+            self.kw("OPTION");
         }
     }
 

@@ -563,6 +563,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::CreateOperatorClass(_) => "CREATE OPERATOR CLASS",
         Statement::CreateOperatorFamily(_) => "CREATE OPERATOR FAMILY",
         Statement::Grant(_) => "GRANT",
+        Statement::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::Drop(_) => "DROP",
         Statement::AlterTable(_) => "ALTER TABLE",
