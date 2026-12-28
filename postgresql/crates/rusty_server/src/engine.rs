@@ -2386,6 +2386,8 @@ impl EngineInner {
             Statement::CreateEventTrigger(create) => self.create_event_trigger(create),
             Statement::AlterEventTrigger(alter) => self.alter_event_trigger(alter),
             Statement::CreateOperator(create) => self.create_operator(create),
+            Statement::CreateOperatorClass(_) => Ok(QueryResult::command("CREATE OPERATOR CLASS")),
+            Statement::CreateOperatorFamily(_) => Ok(QueryResult::command("CREATE OPERATOR FAMILY")),
             Statement::CreateConversion(_) => Ok(QueryResult::command("CREATE CONVERSION")),
             Statement::CreateAccessMethod(_) => Ok(QueryResult::command("CREATE ACCESS METHOD")),
             Statement::CreateForeignDataWrapper(_) => Ok(QueryResult::command("CREATE FOREIGN DATA WRAPPER")),
@@ -2402,6 +2404,8 @@ impl EngineInner {
             Statement::AlterUserMapping(_) => Ok(QueryResult::command("ALTER USER MAPPING")),
             Statement::CreateForeignTable(_) => Ok(QueryResult::command("CREATE FOREIGN TABLE")),
             Statement::ImportForeignSchema(_) => Ok(QueryResult::command("IMPORT FOREIGN SCHEMA")),
+            Statement::CreateOperatorClass(_) => Ok(QueryResult::command("CREATE OPERATOR CLASS")),
+            Statement::CreateOperatorFamily(_) => Ok(QueryResult::command("CREATE OPERATOR FAMILY")),
             Statement::CreateDatabase(create) => {
                 self.create_database(create, xid, command_id, &user)
             }
@@ -13951,6 +13955,8 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateEventTrigger(_)
         | Statement::AlterEventTrigger(_)
         | Statement::CreateOperator(_)
+        | Statement::CreateOperatorClass(_)
+        | Statement::CreateOperatorFamily(_)
         | Statement::CreateConversion(_)
         | Statement::CreateAccessMethod(_)
         | Statement::CreateForeignDataWrapper(_)
@@ -13970,6 +13976,10 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::AlterUserMapping(_)
         | Statement::CreateForeignTable(_)
         | Statement::ImportForeignSchema(_)
+        | Statement::CreateOperatorClass(_)
+        | Statement::CreateOperatorFamily(_)
+        | Statement::CreateOperatorClass(_)
+        | Statement::CreateOperatorFamily(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
@@ -14200,6 +14210,8 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreateEventTrigger(_) => "CREATE EVENT TRIGGER",
         Statement::AlterEventTrigger(_) => "ALTER EVENT TRIGGER",
         Statement::CreateOperator(_) => "CREATE OPERATOR",
+        Statement::CreateOperatorClass(_) => "CREATE OPERATOR CLASS",
+        Statement::CreateOperatorFamily(_) => "CREATE OPERATOR FAMILY",
         Statement::CreateConversion(_) => "CREATE CONVERSION",
         Statement::CreateAccessMethod(_) => "CREATE ACCESS METHOD",
         Statement::CreateForeignDataWrapper(_) => "CREATE FOREIGN DATA WRAPPER",
@@ -14214,6 +14226,8 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::AlterUserMapping(_) => "ALTER USER MAPPING",
         Statement::CreateForeignTable(_) => "CREATE FOREIGN TABLE",
         Statement::ImportForeignSchema(_) => "IMPORT FOREIGN SCHEMA",
+        Statement::CreateOperatorClass(_) => "CREATE OPERATOR CLASS",
+        Statement::CreateOperatorFamily(_) => "CREATE OPERATOR FAMILY",
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
         Statement::Grant(_) => "GRANT",
@@ -14700,6 +14714,8 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::CreateEventTrigger(_)
         | Statement::AlterEventTrigger(_)
         | Statement::CreateOperator(_)
+        | Statement::CreateOperatorClass(_)
+        | Statement::CreateOperatorFamily(_)
         | Statement::CreateConversion(_)
         | Statement::CreateAccessMethod(_)
         | Statement::CreateForeignDataWrapper(_)
