@@ -22,7 +22,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 5;
+const DDL_VERSION: u32 = 6;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -412,6 +412,8 @@ pub(crate) struct DdlState {
     pub acls: BTreeMap<u32, String>,
     /// Rendered column ACL per `(relation OID, attnum)`.
     pub column_acls: BTreeMap<(u32, i16), String>,
+    /// Rendered namespace ACL (`aclitem[]` text) per namespace OID.
+    pub namespace_acls: BTreeMap<u32, String>,
     /// Object comments keyed by `(classoid, objoid, objsubid)`.
     pub comments: BTreeMap<(u32, u32, i32), String>,
     /// Planner statistics collected by `ANALYZE` per relation OID.
@@ -1021,6 +1023,11 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 let acl = reader.string()?;
                 state.column_acls.insert((relation, attnum), acl);
             }
+            b'J' => {
+                let oid = reader.u32()?;
+                let acl = reader.string()?;
+                state.namespace_acls.insert(oid, acl);
+            }
             b'C' => {
                 let classoid = reader.u32()?;
                 let objoid = reader.u32()?;
@@ -1377,6 +1384,11 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_u8(&mut body, b'E');
         put_u32(&mut body, *relation);
         put_i16(&mut body, *attnum);
+        put_str(&mut body, acl);
+    }
+    for (oid, acl) in &state.namespace_acls {
+        put_u8(&mut body, b'J');
+        put_u32(&mut body, *oid);
         put_str(&mut body, acl);
     }
     for ((classoid, objoid, objsubid), comment) in &state.comments {
