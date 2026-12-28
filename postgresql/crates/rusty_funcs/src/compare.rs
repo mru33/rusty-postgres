@@ -6,12 +6,19 @@ use std::net::IpAddr;
 
 use rusty_types::datetime::Interval;
 use rusty_types::datum::Datum;
+use rusty_types::json::JsonValue;
 use rusty_types::network::{Cidr, Inet};
 use rusty_types::numeric::Numeric;
-use rusty_types::oid::OID_BOOL;
+use rusty_types::oid::{
+    OID_BOOL, OID_CHAR, OID_CID, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_JSONB,
+    OID_NUMERIC, OID_OID, OID_PG_LSN, OID_TEXT, OID_TID, OID_XID, OID_XID8,
+};
 use rusty_types::range::RangeDatum;
+use rusty_types::tsquery::TsQuery;
+use rusty_types::tsvector::{TsVector, Weight};
 
 use crate::error::FuncError;
+use crate::function::ScalarFn;
 use crate::registry::{OID_ANY, Registry, scalar};
 
 /// Registers `eq`, `ne`, `lt`, `le`, `gt`, `ge` and the boolean operators.
@@ -46,6 +53,386 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         false,
         bool_or,
     )?;
+    register_concrete_comparisons(registry)?;
+    register_constructors(registry)?;
+    Ok(())
+}
+
+/// Registers the concrete comparison functions for numeric, boolean and
+/// identity-like types.
+fn register_concrete_comparisons(registry: &mut Registry) -> Result<(), FuncError> {
+    register_predicates(
+        registry,
+        &[OID_INT2, OID_INT2],
+        &[
+            ("int2eq", eq),
+            ("int2ne", ne),
+            ("int2lt", lt),
+            ("int2le", le),
+            ("int2gt", gt),
+            ("int2ge", ge),
+        ],
+    )?;
+    register_ordering(
+        registry,
+        &[OID_INT2, OID_INT2],
+        OID_INT2,
+        None,
+        Some("int2larger"),
+        Some("int2smaller"),
+    )?;
+    register_predicates(
+        registry,
+        &[OID_INT4, OID_INT4],
+        &[
+            ("int4eq", eq),
+            ("int4ne", ne),
+            ("int4lt", lt),
+            ("int4le", le),
+            ("int4gt", gt),
+            ("int4ge", ge),
+        ],
+    )?;
+    register_ordering(
+        registry,
+        &[OID_INT4, OID_INT4],
+        OID_INT4,
+        None,
+        Some("int4larger"),
+        Some("int4smaller"),
+    )?;
+    register_predicates(
+        registry,
+        &[OID_INT8, OID_INT8],
+        &[
+            ("int8eq", eq),
+            ("int8ne", ne),
+            ("int8lt", lt),
+            ("int8le", le),
+            ("int8gt", gt),
+            ("int8ge", ge),
+        ],
+    )?;
+    register_ordering(
+        registry,
+        &[OID_INT8, OID_INT8],
+        OID_INT8,
+        None,
+        Some("int8larger"),
+        Some("int8smaller"),
+    )?;
+    register_predicates(
+        registry,
+        &[OID_FLOAT4, OID_FLOAT4],
+        &[
+            ("float4eq", eq),
+            ("float4ne", ne),
+            ("float4lt", lt),
+            ("float4le", le),
+            ("float4gt", gt),
+            ("float4ge", ge),
+        ],
+    )?;
+    register_ordering(
+        registry,
+        &[OID_FLOAT4, OID_FLOAT4],
+        OID_FLOAT4,
+        None,
+        Some("float4larger"),
+        Some("float4smaller"),
+    )?;
+    register_predicates(
+        registry,
+        &[OID_FLOAT8, OID_FLOAT8],
+        &[
+            ("float8eq", eq),
+            ("float8ne", ne),
+            ("float8lt", lt),
+            ("float8le", le),
+            ("float8gt", gt),
+            ("float8ge", ge),
+        ],
+    )?;
+    register_ordering(
+        registry,
+        &[OID_FLOAT8, OID_FLOAT8],
+        OID_FLOAT8,
+        None,
+        Some("float8larger"),
+        Some("float8smaller"),
+    )?;
+    register_predicates(
+        registry,
+        &[OID_NUMERIC, OID_NUMERIC],
+        &[
+            ("numeric_eq", eq),
+            ("numeric_ne", ne),
+            ("numeric_lt", lt),
+            ("numeric_le", le),
+            ("numeric_gt", gt),
+            ("numeric_ge", ge),
+        ],
+    )?;
+    register_ordering(
+        registry,
+        &[OID_NUMERIC, OID_NUMERIC],
+        OID_NUMERIC,
+        Some("numeric_cmp"),
+        Some("numeric_larger"),
+        Some("numeric_smaller"),
+    )?;
+
+    for (args, names) in [
+        (
+            &[OID_INT2, OID_INT4][..],
+            [
+                "int24eq", "int24ne", "int24lt", "int24le", "int24gt", "int24ge",
+            ],
+        ),
+        (
+            &[OID_INT4, OID_INT2][..],
+            [
+                "int42eq", "int42ne", "int42lt", "int42le", "int42gt", "int42ge",
+            ],
+        ),
+        (
+            &[OID_INT2, OID_INT8][..],
+            [
+                "int28eq", "int28ne", "int28lt", "int28le", "int28gt", "int28ge",
+            ],
+        ),
+        (
+            &[OID_INT8, OID_INT2][..],
+            [
+                "int82eq", "int82ne", "int82lt", "int82le", "int82gt", "int82ge",
+            ],
+        ),
+        (
+            &[OID_INT4, OID_INT8][..],
+            [
+                "int48eq", "int48ne", "int48lt", "int48le", "int48gt", "int48ge",
+            ],
+        ),
+        (
+            &[OID_INT8, OID_INT4][..],
+            [
+                "int84eq", "int84ne", "int84lt", "int84le", "int84gt", "int84ge",
+            ],
+        ),
+        (
+            &[OID_FLOAT4, OID_FLOAT8][..],
+            [
+                "float48eq",
+                "float48ne",
+                "float48lt",
+                "float48le",
+                "float48gt",
+                "float48ge",
+            ],
+        ),
+        (
+            &[OID_FLOAT8, OID_FLOAT4][..],
+            [
+                "float84eq",
+                "float84ne",
+                "float84lt",
+                "float84le",
+                "float84gt",
+                "float84ge",
+            ],
+        ),
+    ] {
+        register_predicates(
+            registry,
+            args,
+            &[
+                (names[0], eq),
+                (names[1], ne),
+                (names[2], lt),
+                (names[3], le),
+                (names[4], gt),
+                (names[5], ge),
+            ],
+        )?;
+    }
+
+    register_predicates(
+        registry,
+        &[OID_BOOL, OID_BOOL],
+        &[
+            ("booleq", eq),
+            ("boolne", ne),
+            ("boollt", lt),
+            ("boolle", le),
+            ("boolgt", gt),
+            ("boolge", ge),
+        ],
+    )?;
+    register_predicates(
+        registry,
+        &[OID_OID, OID_OID],
+        &[
+            ("oideq", eq),
+            ("oidne", ne),
+            ("oidlt", lt),
+            ("oidle", le),
+            ("oidgt", gt),
+            ("oidge", ge),
+        ],
+    )?;
+    register_ordering(
+        registry,
+        &[OID_OID, OID_OID],
+        OID_OID,
+        None,
+        Some("oidlarger"),
+        Some("oidsmaller"),
+    )?;
+    register_predicates(
+        registry,
+        &[OID_TID, OID_TID],
+        &[
+            ("tideq", eq),
+            ("tidne", ne),
+            ("tidlt", lt),
+            ("tidle", le),
+            ("tidgt", gt),
+            ("tidge", ge),
+        ],
+    )?;
+    register_ordering(
+        registry,
+        &[OID_TID, OID_TID],
+        OID_TID,
+        None,
+        Some("tidlarger"),
+        Some("tidsmaller"),
+    )?;
+    register_predicates(registry, &[OID_CID, OID_CID], &[("cideq", eq)])?;
+    register_predicates(
+        registry,
+        &[OID_XID, OID_XID],
+        &[("xideq", eq), ("xidneq", ne)],
+    )?;
+    register_predicates(
+        registry,
+        &[OID_XID8, OID_XID8],
+        &[
+            ("xid8eq", eq),
+            ("xid8ne", ne),
+            ("xid8lt", lt),
+            ("xid8le", le),
+            ("xid8gt", gt),
+            ("xid8ge", ge),
+        ],
+    )?;
+    register_ordering(
+        registry,
+        &[OID_XID8, OID_XID8],
+        OID_XID8,
+        Some("xid8cmp"),
+        Some("xid8_larger"),
+        Some("xid8_smaller"),
+    )?;
+    register_predicates(
+        registry,
+        &[OID_PG_LSN, OID_PG_LSN],
+        &[
+            ("pg_lsn_eq", eq),
+            ("pg_lsn_ne", ne),
+            ("pg_lsn_lt", lt),
+            ("pg_lsn_le", le),
+            ("pg_lsn_gt", gt),
+            ("pg_lsn_ge", ge),
+        ],
+    )?;
+    register_ordering(
+        registry,
+        &[OID_PG_LSN, OID_PG_LSN],
+        OID_PG_LSN,
+        Some("pg_lsn_cmp"),
+        Some("pg_lsn_larger"),
+        Some("pg_lsn_smaller"),
+    )?;
+    register_ordering(
+        registry,
+        &[OID_ANY, OID_ANY],
+        OID_ANY,
+        None,
+        Some("enum_larger"),
+        Some("enum_smaller"),
+    )?;
+    Ok(())
+}
+
+/// Registers the cast-like `bool` and `char` constructors.
+fn register_constructors(registry: &mut Registry) -> Result<(), FuncError> {
+    scalar(
+        registry,
+        "bool",
+        &[OID_INT4],
+        OID_BOOL,
+        true,
+        bool_from_int4,
+    )?;
+    scalar(
+        registry,
+        "bool",
+        &[OID_JSONB],
+        OID_BOOL,
+        true,
+        bool_from_jsonb,
+    )?;
+    scalar(
+        registry,
+        "char",
+        &[OID_INT4],
+        OID_CHAR,
+        true,
+        char_from_int4,
+    )?;
+    scalar(
+        registry,
+        "char",
+        &[OID_TEXT],
+        OID_CHAR,
+        true,
+        char_from_text,
+    )?;
+    Ok(())
+}
+
+/// Registers a set of boolean predicates sharing one argument signature.
+pub(crate) fn register_predicates(
+    registry: &mut Registry,
+    args: &'static [u32],
+    predicates: &[(&'static str, ScalarFn)],
+) -> Result<(), FuncError> {
+    for (name, function) in predicates {
+        scalar(registry, name, args, OID_BOOL, true, *function)?;
+    }
+    Ok(())
+}
+
+/// Registers optional `*_cmp`, `*_larger` and `*_smaller` functions for one
+/// concrete type pair.
+pub(crate) fn register_ordering(
+    registry: &mut Registry,
+    args: &'static [u32],
+    ret: u32,
+    cmp_name: Option<&'static str>,
+    larger_name: Option<&'static str>,
+    smaller_name: Option<&'static str>,
+) -> Result<(), FuncError> {
+    if let Some(name) = cmp_name {
+        scalar(registry, name, args, OID_INT4, true, cmp)?;
+    }
+    if let Some(name) = larger_name {
+        scalar(registry, name, args, ret, true, larger)?;
+    }
+    if let Some(name) = smaller_name {
+        scalar(registry, name, args, ret, true, smaller)?;
+    }
     Ok(())
 }
 
@@ -98,7 +485,10 @@ pub(crate) fn compare_values(left: &Datum, right: &Datum) -> Result<Ordering, Fu
         (Datum::Xid(a), Datum::Xid(b)) => Ok(a.0.cmp(&b.0)),
         (Datum::Xid8(a), Datum::Xid8(b)) => Ok(a.0.cmp(&b.0)),
         (Datum::Cid(a), Datum::Cid(b)) => Ok(a.0.cmp(&b.0)),
+        (Datum::Tid(a), Datum::Tid(b)) => Ok(a.cmp(b)),
         (Datum::Oid(a), Datum::Oid(b)) => Ok(a.cmp(b)),
+        (Datum::TsVector(a), Datum::TsVector(b)) => Ok(compare_tsvectors(a, b)),
+        (Datum::TsQuery(a), Datum::TsQuery(b)) => Ok(compare_tsqueries(a, b)),
         (Datum::RegClass(a), Datum::RegClass(b)) => Ok(a.0.cmp(&b.0)),
         (Datum::RegType(a), Datum::RegType(b)) => Ok(a.0.cmp(&b.0)),
         (Datum::RegProc(a), Datum::RegProc(b)) => Ok(a.0.cmp(&b.0)),
@@ -354,6 +744,146 @@ fn interval_micros(value: &Interval) -> i128 {
         + i128::from(value.micros)
 }
 
+/// Compares two tsvectors with PostgreSQL's `silly_cmp_tsvector` ordering.
+fn compare_tsvectors(left: &TsVector, right: &TsVector) -> Ordering {
+    tsvector_storage_size(left)
+        .cmp(&tsvector_storage_size(right))
+        .then_with(|| left.lexemes().len().cmp(&right.lexemes().len()))
+        .then_with(|| compare_tsvector_lexemes(left, right))
+}
+
+/// Approximates the in-memory `VARSIZE` of a tsvector.
+fn tsvector_storage_size(vector: &TsVector) -> usize {
+    let mut data = 0usize;
+    for lexeme in vector.lexemes() {
+        data = data.saturating_add(lexeme.word.len());
+        if !lexeme.positions.is_empty() {
+            let aligned = (data + 1) & !1;
+            data = aligned
+                .saturating_add(2)
+                .saturating_add(2 * lexeme.positions.len());
+        }
+    }
+    8 + 4 * vector.lexemes().len() + data
+}
+
+/// Compares the lexemes of two tsvectors in PostgreSQL's order.
+fn compare_tsvector_lexemes(left: &TsVector, right: &TsVector) -> Ordering {
+    for (a, b) in left.lexemes().iter().zip(right.lexemes()) {
+        let a_has_positions = !a.positions.is_empty();
+        let b_has_positions = !b.positions.is_empty();
+        if a_has_positions != b_has_positions {
+            return if a_has_positions {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let word = a.word.cmp(&b.word);
+        if word != Ordering::Equal {
+            return word;
+        }
+        if a_has_positions {
+            if a.positions.len() != b.positions.len() {
+                return b.positions.len().cmp(&a.positions.len());
+            }
+            for ((a_position, a_weight), (b_position, b_weight)) in
+                a.positions.iter().zip(&b.positions)
+            {
+                if a_position != b_position {
+                    return b_position.cmp(a_position);
+                }
+                let a_weight = weight_rank(*a_weight);
+                let b_weight = weight_rank(*b_weight);
+                if a_weight != b_weight {
+                    return b_weight.cmp(&a_weight);
+                }
+            }
+        }
+    }
+    Ordering::Equal
+}
+
+/// The numeric weight of a tsvector position, with `A` highest.
+const fn weight_rank(weight: Weight) -> u8 {
+    match weight {
+        Weight::A => 3,
+        Weight::B => 2,
+        Weight::C => 1,
+        Weight::D => 0,
+    }
+}
+
+/// Compares the top-level nodes of two tsqueries.
+fn compare_tsqueries(left: &TsQuery, right: &TsQuery) -> Ordering {
+    tsquery_item_count(left)
+        .cmp(&tsquery_item_count(right))
+        .then_with(|| compare_tsquery_nodes(left, right))
+}
+
+/// Counts the query items in a tsquery's internal representation.
+fn tsquery_item_count(query: &TsQuery) -> usize {
+    match query {
+        TsQuery::Empty => 0,
+        TsQuery::Lexeme(_) => 1,
+        TsQuery::Not(operand) => 1 + tsquery_item_count(operand),
+        TsQuery::And(left, right)
+        | TsQuery::Or(left, right)
+        | TsQuery::Phrase { left, right, .. } => {
+            1 + tsquery_item_count(left) + tsquery_item_count(right)
+        }
+    }
+}
+
+/// Compares two tsquery trees, ordering operators before values.
+fn compare_tsquery_nodes(left: &TsQuery, right: &TsQuery) -> Ordering {
+    let left_rank = tsquery_node_rank(left);
+    let right_rank = tsquery_node_rank(right);
+    if left_rank != right_rank {
+        return right_rank.cmp(&left_rank);
+    }
+    match (left, right) {
+        (TsQuery::Empty, TsQuery::Empty) => Ordering::Equal,
+        (TsQuery::Lexeme(a), TsQuery::Lexeme(b)) => a
+            .word
+            .cmp(&b.word)
+            .then_with(|| a.weights.cmp(&b.weights))
+            .then_with(|| a.prefix.cmp(&b.prefix)),
+        (TsQuery::Not(a), TsQuery::Not(b)) => compare_tsquery_nodes(a, b),
+        (TsQuery::And(a_left, a_right), TsQuery::And(b_left, b_right))
+        | (TsQuery::Or(a_left, a_right), TsQuery::Or(b_left, b_right)) => {
+            compare_tsquery_nodes(a_left, b_left)
+                .then_with(|| compare_tsquery_nodes(a_right, b_right))
+        }
+        (
+            TsQuery::Phrase {
+                distance: a_distance,
+                left: a_left,
+                right: a_right,
+            },
+            TsQuery::Phrase {
+                distance: b_distance,
+                left: b_left,
+                right: b_right,
+            },
+        ) => compare_tsquery_nodes(a_left, b_left)
+            .then_with(|| compare_tsquery_nodes(a_right, b_right))
+            .then_with(|| b_distance.cmp(a_distance)),
+        _ => Ordering::Equal,
+    }
+}
+
+/// The ordering rank of a tsquery node kind.
+const fn tsquery_node_rank(query: &TsQuery) -> u8 {
+    match query {
+        TsQuery::Lexeme(_) | TsQuery::Empty => 1,
+        TsQuery::And(_, _) => 2,
+        TsQuery::Or(_, _) => 3,
+        TsQuery::Phrase { .. } => 4,
+        TsQuery::Not(_) => 5,
+    }
+}
+
 /// Turns a comparison into a boolean datum.
 fn compare(args: &[Datum], predicate: fn(Ordering) -> bool) -> Result<Datum, FuncError> {
     let ordering = compare_values(arg(args, 0), arg(args, 1))?;
@@ -366,33 +896,129 @@ fn arg(args: &[Datum], index: usize) -> &Datum {
 }
 
 /// `eq(a, b)`.
-fn eq(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn eq(args: &[Datum]) -> Result<Datum, FuncError> {
     compare(args, Ordering::is_eq)
 }
 
 /// `ne(a, b)`.
-fn ne(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn ne(args: &[Datum]) -> Result<Datum, FuncError> {
     compare(args, Ordering::is_ne)
 }
 
 /// `lt(a, b)`.
-fn lt(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn lt(args: &[Datum]) -> Result<Datum, FuncError> {
     compare(args, Ordering::is_lt)
 }
 
 /// `le(a, b)`.
-fn le(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn le(args: &[Datum]) -> Result<Datum, FuncError> {
     compare(args, Ordering::is_le)
 }
 
 /// `gt(a, b)`.
-fn gt(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn gt(args: &[Datum]) -> Result<Datum, FuncError> {
     compare(args, Ordering::is_gt)
 }
 
 /// `ge(a, b)`.
-fn ge(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn ge(args: &[Datum]) -> Result<Datum, FuncError> {
     compare(args, Ordering::is_ge)
+}
+
+/// The three-way comparison result as PostgreSQL's `int4` (`-1`, `0`, `1`).
+pub(crate) fn cmp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let ordering = compare_values(arg(args, 0), arg(args, 1))?;
+    Ok(Datum::Int4(match ordering {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }))
+}
+
+/// Returns the larger of two arguments.
+pub(crate) fn larger(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = arg(args, 0);
+    let right = arg(args, 1);
+    if compare_values(left, right)? == Ordering::Greater {
+        Ok(left.clone())
+    } else {
+        Ok(right.clone())
+    }
+}
+
+/// Returns the smaller of two arguments.
+pub(crate) fn smaller(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = arg(args, 0);
+    let right = arg(args, 1);
+    if compare_values(left, right)? == Ordering::Less {
+        Ok(left.clone())
+    } else {
+        Ok(right.clone())
+    }
+}
+
+/// Builds an error for an argument of an unexpected type.
+fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
+    match actual {
+        Some(value) => {
+            FuncError::InvalidArgument(format!("expected {expected}, got {}", value.type_name()))
+        }
+        None => FuncError::InvalidArgument(format!("missing {expected} argument")),
+    }
+}
+
+/// `bool(int4)`.
+fn bool_from_int4(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Int4(value)) => Ok(Datum::Bool(*value != 0)),
+        other => Err(wrong_type("integer", other)),
+    }
+}
+
+/// `bool(jsonb)`.
+fn bool_from_jsonb(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = match args.first() {
+        Some(Datum::Jsonb(text) | Datum::Json(text)) => text.as_str(),
+        other => return Err(wrong_type("jsonb", other)),
+    };
+    let value =
+        JsonValue::parse(text).map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    match value {
+        JsonValue::Bool(value) => Ok(Datum::Bool(value)),
+        JsonValue::Null => Ok(Datum::Null),
+        _ => Err(FuncError::InvalidArgument(
+            "cannot cast jsonb value to type boolean".into(),
+        )),
+    }
+}
+
+/// `char(int4)`.
+fn char_from_int4(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = match args.first() {
+        Some(Datum::Int4(value)) => *value,
+        other => return Err(wrong_type("integer", other)),
+    };
+    let byte = i8::try_from(value)
+        .map_err(|_| FuncError::OutOfRange("\"char\" out of range".into()))? as u8;
+    let character = char::from(byte);
+    Ok(Datum::Text(if character == '\0' {
+        String::new()
+    } else {
+        character.to_string()
+    }))
+}
+
+/// `char(text)`.
+fn char_from_text(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Text(text)) => Ok(Datum::Text(
+            text.chars()
+                .next()
+                .map(|character| character.to_string())
+                .unwrap_or_default(),
+        )),
+        other => Err(wrong_type("text", other)),
+    }
 }
 
 /// `not(boolean)`.

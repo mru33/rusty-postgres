@@ -16,6 +16,14 @@ use crate::registry::{Registry, scalar};
 /// Registers money arithmetic, comparisons and the `cash_words` stub.
 pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     let money_pair = &[OID_MONEY, OID_MONEY];
+    scalar(
+        registry,
+        "cash_cmp",
+        money_pair,
+        OID_INT4,
+        true,
+        crate::compare::cmp,
+    )?;
     let money_int = &[OID_MONEY, OID_INT4];
     let money_numeric = &[OID_MONEY, OID_NUMERIC];
     let money_float = &[OID_MONEY, OID_FLOAT8];

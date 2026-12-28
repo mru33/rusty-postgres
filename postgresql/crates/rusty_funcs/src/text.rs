@@ -8,8 +8,11 @@ use std::cmp::Ordering;
 
 use rusty_regex::Regex;
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_BOOL, OID_INT4, OID_INT8, OID_TEXT};
+use rusty_types::oid::{
+    OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_CHAR, OID_INT4, OID_INT8, OID_NAME, OID_TEXT,
+};
 
+use crate::compare::{cmp, eq, ge, gt, larger, le, lt, ne, register_predicates, smaller};
 use crate::error::FuncError;
 use crate::oid_names::OID_TEXT_ARRAY;
 use crate::registry::{OID_ANY, Registry, scalar};
@@ -185,7 +188,281 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "to_bin", &[OID_INT8], OID_TEXT, true, to_bin_int8)?;
     scalar(registry, "to_oct", &[OID_INT4], OID_TEXT, true, to_oct_int4)?;
     scalar(registry, "to_oct", &[OID_INT8], OID_TEXT, true, to_oct_int8)?;
+    register_text_comparisons(registry)?;
     Ok(())
+}
+
+/// Registers the comparison, ordering and concatenation functions for the
+/// text, bpchar, name, char and bytea families.
+fn register_text_comparisons(registry: &mut Registry) -> Result<(), FuncError> {
+    let text_pair: &'static [u32] = &[OID_TEXT, OID_TEXT];
+    register_predicates(
+        registry,
+        text_pair,
+        &[
+            ("texteq", eq),
+            ("textne", ne),
+            ("text_lt", lt),
+            ("text_le", le),
+            ("text_gt", gt),
+            ("text_ge", ge),
+        ],
+    )?;
+    scalar(registry, "text_larger", text_pair, OID_TEXT, true, larger)?;
+    scalar(registry, "text_smaller", text_pair, OID_TEXT, true, smaller)?;
+
+    let bpchar_pair: &'static [u32] = &[OID_BPCHAR, OID_BPCHAR];
+    register_predicates(
+        registry,
+        bpchar_pair,
+        &[
+            ("bpchareq", bpchar_eq),
+            ("bpcharne", bpchar_ne),
+            ("bpcharlt", bpchar_lt),
+            ("bpcharle", bpchar_le),
+            ("bpchargt", bpchar_gt),
+            ("bpcharge", bpchar_ge),
+        ],
+    )?;
+    scalar(
+        registry,
+        "bpcharcmp",
+        bpchar_pair,
+        OID_INT4,
+        true,
+        bpchar_cmp,
+    )?;
+    scalar(
+        registry,
+        "bpchar_larger",
+        bpchar_pair,
+        OID_BPCHAR,
+        true,
+        bpchar_larger,
+    )?;
+    scalar(
+        registry,
+        "bpchar_smaller",
+        bpchar_pair,
+        OID_BPCHAR,
+        true,
+        bpchar_smaller,
+    )?;
+
+    let name_pair: &'static [u32] = &[OID_NAME, OID_NAME];
+    register_predicates(
+        registry,
+        name_pair,
+        &[
+            ("nameeq", eq),
+            ("namene", ne),
+            ("namelt", lt),
+            ("namele", le),
+            ("namegt", gt),
+            ("namege", ge),
+        ],
+    )?;
+    register_predicates(
+        registry,
+        &[OID_NAME, OID_TEXT],
+        &[
+            ("nameeqtext", eq),
+            ("namenetext", ne),
+            ("namelttext", lt),
+            ("nameletext", le),
+            ("namegttext", gt),
+            ("namegetext", ge),
+        ],
+    )?;
+    register_predicates(
+        registry,
+        &[OID_TEXT, OID_NAME],
+        &[
+            ("texteqname", eq),
+            ("textnename", ne),
+            ("textltname", lt),
+            ("textlename", le),
+            ("textgtname", gt),
+            ("textgename", ge),
+        ],
+    )?;
+
+    let char_pair: &'static [u32] = &[OID_CHAR, OID_CHAR];
+    register_predicates(
+        registry,
+        char_pair,
+        &[
+            ("chareq", eq),
+            ("charne", ne),
+            ("charlt", lt),
+            ("charle", le),
+            ("chargt", gt),
+            ("charge", ge),
+        ],
+    )?;
+
+    let bytea_pair: &'static [u32] = &[OID_BYTEA, OID_BYTEA];
+    register_predicates(
+        registry,
+        bytea_pair,
+        &[
+            ("byteaeq", eq),
+            ("byteane", ne),
+            ("bytealt", lt),
+            ("byteale", le),
+            ("byteagt", gt),
+            ("byteage", ge),
+        ],
+    )?;
+    scalar(registry, "byteacmp", bytea_pair, OID_INT4, true, cmp)?;
+    scalar(
+        registry,
+        "bytea_larger",
+        bytea_pair,
+        OID_BYTEA,
+        true,
+        larger,
+    )?;
+    scalar(
+        registry,
+        "bytea_smaller",
+        bytea_pair,
+        OID_BYTEA,
+        true,
+        smaller,
+    )?;
+    scalar(registry, "byteacat", bytea_pair, OID_BYTEA, true, bytea_cat)?;
+
+    scalar(
+        registry,
+        "anytextcat",
+        &[OID_ANY, OID_TEXT],
+        OID_TEXT,
+        true,
+        anytextcat,
+    )?;
+    scalar(
+        registry,
+        "anytextcat",
+        &[OID_TEXT, OID_ANY],
+        OID_TEXT,
+        true,
+        textanycat,
+    )?;
+    scalar(
+        registry,
+        "textanycat",
+        &[OID_TEXT, OID_ANY],
+        OID_TEXT,
+        true,
+        textanycat,
+    )?;
+    scalar(
+        registry,
+        "textanycat",
+        &[OID_ANY, OID_TEXT],
+        OID_TEXT,
+        true,
+        anytextcat,
+    )?;
+    Ok(())
+}
+
+/// Extracts a `bpchar` argument, ignoring trailing spaces as PostgreSQL's
+/// `bpchar` comparisons do.
+fn bpchar_text(args: &[Datum], index: usize) -> Result<&str, FuncError> {
+    match args.get(index) {
+        Some(Datum::Text(value)) => Ok(value.trim_end_matches(' ')),
+        other => Err(wrong_type("character", other)),
+    }
+}
+
+/// Macro for the `bpchar` comparison predicates.
+macro_rules! bpchar_compare {
+    ($name:ident, $predicate:expr) => {
+        fn $name(args: &[Datum]) -> Result<Datum, FuncError> {
+            let ordering = bpchar_text(args, 0)?.cmp(bpchar_text(args, 1)?);
+            let predicate: fn(Ordering) -> bool = $predicate;
+            Ok(Datum::Bool(predicate(ordering)))
+        }
+    };
+}
+
+bpchar_compare!(bpchar_eq, Ordering::is_eq);
+bpchar_compare!(bpchar_ne, Ordering::is_ne);
+bpchar_compare!(bpchar_lt, Ordering::is_lt);
+bpchar_compare!(bpchar_le, Ordering::is_le);
+bpchar_compare!(bpchar_gt, Ordering::is_gt);
+bpchar_compare!(bpchar_ge, Ordering::is_ge);
+
+/// `bpcharcmp(bpchar, bpchar)`, ignoring trailing spaces.
+fn bpchar_cmp(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(ordering_to_int(
+        bpchar_text(args, 0)?.cmp(bpchar_text(args, 1)?),
+    ))
+}
+
+/// `bpchar_larger(bpchar, bpchar)`.
+fn bpchar_larger(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = bpchar_text(args, 0)?;
+    let right = bpchar_text(args, 1)?;
+    let index = if left >= right { 0 } else { 1 };
+    Ok(args
+        .get(index)
+        .cloned()
+        .ok_or_else(|| wrong_type("character", None))?)
+}
+
+/// `bpchar_smaller(bpchar, bpchar)`.
+fn bpchar_smaller(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = bpchar_text(args, 0)?;
+    let right = bpchar_text(args, 1)?;
+    let index = if left <= right { 0 } else { 1 };
+    Ok(args
+        .get(index)
+        .cloned()
+        .ok_or_else(|| wrong_type("character", None))?)
+}
+
+/// Converts an ordering into PostgreSQL's `int4` comparison result.
+fn ordering_to_int(ordering: Ordering) -> Datum {
+    Datum::Int4(match ordering {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    })
+}
+
+/// `byteacat(bytea, bytea)`.
+fn bytea_cat(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = match args.first() {
+        Some(Datum::Bytea(value)) => value,
+        other => return Err(wrong_type("bytea", other)),
+    };
+    let right = match args.get(1) {
+        Some(Datum::Bytea(value)) => value,
+        other => return Err(wrong_type("bytea", other)),
+    };
+    let mut result = Vec::with_capacity(left.len() + right.len());
+    result.extend_from_slice(left);
+    result.extend_from_slice(right);
+    Ok(Datum::Bytea(result))
+}
+
+/// `anytextcat(anynonarray, text)`.
+fn anytextcat(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = args
+        .first()
+        .ok_or_else(|| wrong_type("anynonarray", None))?;
+    let right = text_arg(args, 1)?;
+    Ok(Datum::Text(format!("{left}{right}")))
+}
+
+/// `textanycat(text, anynonarray)`.
+fn textanycat(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = text_arg(args, 0)?;
+    let right = args.get(1).ok_or_else(|| wrong_type("anynonarray", None))?;
+    Ok(Datum::Text(format!("{left}{right}")))
 }
 
 /// Extracts a text argument.

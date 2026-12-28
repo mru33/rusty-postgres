@@ -11,6 +11,7 @@ use rusty_types::oid::{
 };
 use rusty_types::timezone::TimeZoneDatabase;
 
+use crate::compare::{eq, ge, gt, le, lt, ne, register_ordering, register_predicates};
 use crate::error::FuncError;
 use crate::function::{FunctionKind, Implementation, Volatility};
 use crate::registry::{Registry, scalar};
@@ -918,6 +919,209 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         false,
         overlaps_timestamptz,
     )?;
+    register_datetime_comparisons(registry)?;
+    Ok(())
+}
+
+/// Registers the comparison, ordering and cross-type comparison functions
+/// for date/time types.
+fn register_datetime_comparisons(registry: &mut Registry) -> Result<(), FuncError> {
+    for (args, names) in [
+        (
+            &[OID_DATE, OID_DATE][..],
+            [
+                "date_cmp",
+                "date_eq",
+                "date_ne",
+                "date_lt",
+                "date_le",
+                "date_gt",
+                "date_ge",
+                "date_larger",
+                "date_smaller",
+            ],
+        ),
+        (
+            &[OID_TIME, OID_TIME][..],
+            [
+                "time_cmp",
+                "time_eq",
+                "time_ne",
+                "time_lt",
+                "time_le",
+                "time_gt",
+                "time_ge",
+                "time_larger",
+                "time_smaller",
+            ],
+        ),
+        (
+            &[OID_TIMETZ, OID_TIMETZ][..],
+            [
+                "timetz_cmp",
+                "timetz_eq",
+                "timetz_ne",
+                "timetz_lt",
+                "timetz_le",
+                "timetz_gt",
+                "timetz_ge",
+                "timetz_larger",
+                "timetz_smaller",
+            ],
+        ),
+        (
+            &[OID_TIMESTAMP, OID_TIMESTAMP][..],
+            [
+                "timestamp_cmp",
+                "timestamp_eq",
+                "timestamp_ne",
+                "timestamp_lt",
+                "timestamp_le",
+                "timestamp_gt",
+                "timestamp_ge",
+                "timestamp_larger",
+                "timestamp_smaller",
+            ],
+        ),
+        (
+            &[OID_TIMESTAMPTZ, OID_TIMESTAMPTZ][..],
+            [
+                "timestamptz_cmp",
+                "timestamptz_eq",
+                "timestamptz_ne",
+                "timestamptz_lt",
+                "timestamptz_le",
+                "timestamptz_gt",
+                "timestamptz_ge",
+                "timestamptz_larger",
+                "timestamptz_smaller",
+            ],
+        ),
+        (
+            &[OID_INTERVAL, OID_INTERVAL][..],
+            [
+                "interval_cmp",
+                "interval_eq",
+                "interval_ne",
+                "interval_lt",
+                "interval_le",
+                "interval_gt",
+                "interval_ge",
+                "interval_larger",
+                "interval_smaller",
+            ],
+        ),
+    ] {
+        register_predicates(
+            registry,
+            args,
+            &[
+                (names[1], eq),
+                (names[2], ne),
+                (names[3], lt),
+                (names[4], le),
+                (names[5], gt),
+                (names[6], ge),
+            ],
+        )?;
+        register_ordering(
+            registry,
+            args,
+            args[0],
+            Some(names[0]),
+            Some(names[7]),
+            Some(names[8]),
+        )?;
+    }
+
+    for (args, names) in [
+        (
+            &[OID_DATE, OID_TIMESTAMP][..],
+            [
+                "date_cmp_timestamp",
+                "date_eq_timestamp",
+                "date_ne_timestamp",
+                "date_lt_timestamp",
+                "date_le_timestamp",
+                "date_gt_timestamp",
+                "date_ge_timestamp",
+            ],
+        ),
+        (
+            &[OID_DATE, OID_TIMESTAMPTZ][..],
+            [
+                "date_cmp_timestamptz",
+                "date_eq_timestamptz",
+                "date_ne_timestamptz",
+                "date_lt_timestamptz",
+                "date_le_timestamptz",
+                "date_gt_timestamptz",
+                "date_ge_timestamptz",
+            ],
+        ),
+        (
+            &[OID_TIMESTAMP, OID_DATE][..],
+            [
+                "timestamp_cmp_date",
+                "timestamp_eq_date",
+                "timestamp_ne_date",
+                "timestamp_lt_date",
+                "timestamp_le_date",
+                "timestamp_gt_date",
+                "timestamp_ge_date",
+            ],
+        ),
+        (
+            &[OID_TIMESTAMPTZ, OID_DATE][..],
+            [
+                "timestamptz_cmp_date",
+                "timestamptz_eq_date",
+                "timestamptz_ne_date",
+                "timestamptz_lt_date",
+                "timestamptz_le_date",
+                "timestamptz_gt_date",
+                "timestamptz_ge_date",
+            ],
+        ),
+        (
+            &[OID_TIMESTAMP, OID_TIMESTAMPTZ][..],
+            [
+                "timestamp_cmp_timestamptz",
+                "timestamp_eq_timestamptz",
+                "timestamp_ne_timestamptz",
+                "timestamp_lt_timestamptz",
+                "timestamp_le_timestamptz",
+                "timestamp_gt_timestamptz",
+                "timestamp_ge_timestamptz",
+            ],
+        ),
+        (
+            &[OID_TIMESTAMPTZ, OID_TIMESTAMP][..],
+            [
+                "timestamptz_cmp_timestamp",
+                "timestamptz_eq_timestamp",
+                "timestamptz_ne_timestamp",
+                "timestamptz_lt_timestamp",
+                "timestamptz_le_timestamp",
+                "timestamptz_gt_timestamp",
+                "timestamptz_ge_timestamp",
+            ],
+        ),
+    ] {
+        register_predicates(
+            registry,
+            args,
+            &[
+                (names[1], eq),
+                (names[2], ne),
+                (names[3], lt),
+                (names[4], le),
+                (names[5], gt),
+                (names[6], ge),
+            ],
+        )?;
+        register_ordering(registry, args, args[0], Some(names[0]), None, None)?;
+    }
     Ok(())
 }
 

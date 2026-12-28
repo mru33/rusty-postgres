@@ -1,5 +1,7 @@
 //! Bit-string (`bit` and `varbit`) functions and operators.
 
+use std::cmp::Ordering;
+
 use rusty_types::bitstring::BitString;
 use rusty_types::datum::Datum;
 use rusty_types::oid::{OID_BIT, OID_BOOL, OID_INT4, OID_INT8, OID_VARBIT};
@@ -108,6 +110,81 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     }
     register_family!(OID_BIT);
     register_family!(OID_VARBIT);
+
+    for (name, function) in [
+        ("biteq", bit_eq as crate::function::ScalarFn),
+        ("bitne", bit_ne),
+        ("bitlt", bit_lt),
+        ("bitle", bit_le),
+        ("bitgt", bit_gt),
+        ("bitge", bit_ge),
+    ] {
+        scalar(
+            registry,
+            name,
+            &[OID_BIT, OID_BIT],
+            OID_BOOL,
+            true,
+            function,
+        )?;
+    }
+    scalar(
+        registry,
+        "bitcmp",
+        &[OID_BIT, OID_BIT],
+        OID_INT4,
+        true,
+        bit_cmp,
+    )?;
+    for (name, function) in [
+        ("varbiteq", bit_eq as crate::function::ScalarFn),
+        ("varbitne", bit_ne),
+        ("varbitlt", bit_lt),
+        ("varbitle", bit_le),
+        ("varbitgt", bit_gt),
+        ("varbitge", bit_ge),
+    ] {
+        scalar(
+            registry,
+            name,
+            &[OID_VARBIT, OID_VARBIT],
+            OID_BOOL,
+            true,
+            function,
+        )?;
+    }
+    scalar(
+        registry,
+        "varbitcmp",
+        &[OID_VARBIT, OID_VARBIT],
+        OID_INT4,
+        true,
+        bit_cmp,
+    )?;
+    scalar(
+        registry,
+        "bit",
+        &[OID_INT4, OID_INT4],
+        OID_BIT,
+        true,
+        bit_from_int4,
+    )?;
+    scalar(
+        registry,
+        "bit",
+        &[OID_INT8, OID_INT4],
+        OID_BIT,
+        true,
+        bit_from_int8,
+    )?;
+    scalar(
+        registry,
+        "bit",
+        &[OID_BIT, OID_INT4, OID_BOOL],
+        OID_BIT,
+        true,
+        bit_resize,
+    )?;
 
     // Public named entry points.
     for (name, function) in [
@@ -396,12 +473,85 @@ macro_rules! bit_compare {
     };
 }
 
-bit_compare!(bit_eq, std::cmp::Ordering::is_eq);
-bit_compare!(bit_ne, std::cmp::Ordering::is_ne);
-bit_compare!(bit_lt, std::cmp::Ordering::is_lt);
-bit_compare!(bit_le, std::cmp::Ordering::is_le);
-bit_compare!(bit_gt, std::cmp::Ordering::is_gt);
-bit_compare!(bit_ge, std::cmp::Ordering::is_ge);
+bit_compare!(bit_eq, Ordering::is_eq);
+bit_compare!(bit_ne, Ordering::is_ne);
+bit_compare!(bit_lt, Ordering::is_lt);
+bit_compare!(bit_le, Ordering::is_le);
+bit_compare!(bit_gt, Ordering::is_gt);
+bit_compare!(bit_ge, Ordering::is_ge);
+
+/// `bitcmp(bit, bit)` and `varbitcmp(varbit, varbit)`.
+fn bit_cmp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = bits_arg(args, 0)?;
+    let right = bits_arg(args, 1)?;
+    Ok(Datum::Int4(match left.cmp(&right) {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }))
+}
+
+/// Builds a fixed-width bit string from a signed integer, sign-filling bits
+/// above the source width.
+fn bit_from_integer(value: i64, width: i32) -> Result<Datum, FuncError> {
+    let width = if width <= 0 { 1 } else { width };
+    let width = usize::try_from(width).map_err(|_| FuncError::Overflow)?;
+    if width > 1_000_000 {
+        return Err(FuncError::OutOfRange(
+            "bit string length exceeds the maximum allowed".into(),
+        ));
+    }
+    let bits = if width <= 64 {
+        BitString::from_i64(value, width as u32).map_err(|_| FuncError::Overflow)?
+    } else {
+        let mut bits = Vec::with_capacity(width);
+        bits.extend(std::iter::repeat(value < 0).take(width - 64));
+        for index in (0..64).rev() {
+            bits.push((value as u64 >> index) & 1 == 1);
+        }
+        BitString::from_bits(&bits)
+    };
+    Ok(Datum::Bit(bits))
+}
+
+/// `bit(int4, int4)`.
+fn bit_from_int4(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = match args.first() {
+        Some(Datum::Int4(value)) => i64::from(*value),
+        other => return Err(wrong_type("integer", other)),
+    };
+    bit_from_integer(value, int_arg(args, 1)?)
+}
+
+/// `bit(int8, int4)`.
+fn bit_from_int8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = match args.first() {
+        Some(Datum::Int8(value)) => *value,
+        other => return Err(wrong_type("bigint", other)),
+    };
+    bit_from_integer(value, int_arg(args, 1)?)
+}
+
+/// `bit(bit, int4, bool)`: resize a bit string.
+fn bit_resize(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bits = bits_arg(args, 0)?;
+    let length = int_arg(args, 1)?;
+    let explicit = match args.get(2) {
+        Some(Datum::Bool(value)) => *value,
+        other => return Err(wrong_type("boolean", other)),
+    };
+    if length <= 0 || usize::try_from(length).ok() == Some(bits.length()) {
+        return Ok(Datum::Bit(bits));
+    }
+    if !explicit {
+        return Err(FuncError::InvalidArgument(format!(
+            "bit string length {} does not match type bit({length})",
+            bits.length()
+        )));
+    }
+    let length = usize::try_from(length).map_err(|_| FuncError::Overflow)?;
+    Ok(Datum::Bit(bits.resize(length)))
+}
 
 /// `int4(bit)`.
 fn int4(args: &[Datum]) -> Result<Datum, FuncError> {

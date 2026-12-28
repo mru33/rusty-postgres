@@ -336,6 +336,8 @@ pub(crate) fn cast_cost(source: u32, target: u32) -> Option<i32> {
         (OID_TEXT, OID_MACADDR) => 6,
         (OID_TEXT, OID_MONEY) => 6,
         (OID_TEXT, OID_NAME) => 5,
+        (OID_TEXT, rusty_types::oid::OID_BPCHAR) => 5,
+        (OID_TEXT, rusty_types::oid::OID_CHAR) => 5,
         (OID_TEXT, OID_TSVECTOR) => 6,
         (OID_TEXT, OID_TSQUERY) => 6,
         (OID_TEXT, OID_XML) => 6,
