@@ -22,7 +22,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 11;
+const DDL_VERSION: u32 = 12;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -883,7 +883,7 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 } else {
                     Vec::new()
                 };
-                let security_definer = if version >= 11 {
+                let security_definer = if version >= 12 {
                     reader.bool()?
                 } else {
                     false
