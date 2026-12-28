@@ -5786,11 +5786,17 @@ impl Deparser {
                     self.space();
                     self.table_constraint(constraint);
                 }
-                AlterTableAction::ValidateConstraint { name } => {
+                AlterTableAction::ValidateConstraint { if_exists, name } => {
                     self.kw("VALIDATE");
                     self.space();
                     self.kw("CONSTRAINT");
                     self.space();
+                    if *if_exists {
+                        self.kw("IF");
+                        self.space();
+                        self.kw("EXISTS");
+                        self.space();
+                    }
                     self.ident(name);
                 }
                 AlterTableAction::OwnerTo(role) => {

@@ -48,9 +48,9 @@ use rusty_catalog::{
     PG_PROC_RELATION, PG_PUBLICATION_NAMESPACE_RELATION, PG_PUBLICATION_REL_RELATION,
     PG_PUBLICATION_RELATION, PG_REWRITE_RELATION, PG_STATISTIC_RELATION,
     PG_SUBSCRIPTION_REL_RELATION, PG_SUBSCRIPTION_RELATION, PG_TABLESPACE_RELATION,
-    PG_TRIGGER_RELATION, PG_TYPE_RELATION, Privilege as CatalogPrivilege, Privileges as CatalogPrivileges,
-    RelKind, Relation, RelationOptions, RelationStatistics, RoleEntry, TypeCategory, TypeEntry,
-    Volatility, PUBLIC as ACL_PUBLIC,
+    PG_TRIGGER_RELATION, PG_TYPE_RELATION, Persistence, Privilege as CatalogPrivilege,
+    Privileges as CatalogPrivileges, RelKind, Relation, RelationOptions, RelationStatistics,
+    RoleEntry, TypeCategory, TypeEntry, Volatility, PUBLIC as ACL_PUBLIC,
 };
 use rusty_columnar::{
     ColumnarTable, MvccScan, RowId, ScanRequest, TableAm, TableOptions as ColumnarOptions,
@@ -88,8 +88,8 @@ use rusty_sql::ast::{
     ExprKind, FromItem, FromRelation, FunctionParamMode, GrantObjects, GrantPrivilege, GrantStmt, GrantTarget, Ident, IndexColumn,
     InsertSource, Literal, ObjectName, PolicyCommand, RoleSpec,
     PublicationTarget, RawOption, RoleOption, SelectBody, SelectItem, SelectItemKind, SelectStmt,
-    SequenceOptionKind, SetValue, SimpleSelect, Statement, TruncateStmt, LockStmt, TypeName,
-    VacuumStmt, WithClause,
+    SequenceOptionKind, SetValue, SimpleSelect, Statement, StorageParameter, TruncateStmt,
+    LockStmt, TypeName, VacuumStmt, WithClause,
 };
 use rusty_storage::BufferPool;
 use rusty_txn::{
@@ -133,9 +133,10 @@ const RELATIONS_MAGIC: &[u8; 8] = b"RUSTYREL";
 /// Version of the relation metadata layout.
 ///
 /// Version 2 adds inheritance and partition records; version 3 adds the
-/// row-security flags; version 4 adds `relpages` and `reltuples`; older files
+/// row-security flags; version 4 adds `relpages` and `reltuples`; version 5
+/// adds the relation `fillfactor` and the index `clustered` flag; older files
 /// are still read for compatibility.
-const RELATIONS_VERSION: u32 = 4;
+const RELATIONS_VERSION: u32 = 5;
 
 /// Maximum number of live rows read per relation when `ANALYZE` builds
 /// statistics. Larger relations are sampled from the first rows up to this cap.
@@ -1155,8 +1156,15 @@ impl Engine {
 
         let mut indexes = BTreeMap::new();
         for entry in stored_indexes {
-            if catalog.index_by_oid(entry.oid).is_err() {
-                catalog.add_index(entry.clone()).map_err(catalog_error)?;
+            match catalog.index_by_oid(entry.oid).cloned() {
+                Err(_) => catalog.add_index(entry.clone()).map_err(catalog_error)?,
+                Ok(existing) if existing.clustered != entry.clustered => {
+                    let mut updated = existing;
+                    updated.clustered = entry.clustered;
+                    catalog.drop_index(entry.oid).map_err(catalog_error)?;
+                    catalog.add_index(updated).map_err(catalog_error)?;
+                }
+                Ok(_) => {}
             }
             let path = index_path(&data_dir, entry.oid.value());
             let btree = if path.exists() {
@@ -7936,6 +7944,98 @@ impl EngineInner {
         base.to_owned()
     }
 
+    /// Inserts the `pg_constraint` row of one constraint.
+    fn insert_constraint_row(
+        &mut self,
+        entry: &ConstraintEntry,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let conkey = if entry.columns.is_empty() {
+            Datum::Null
+        } else {
+            Datum::Text(
+                entry
+                    .columns
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        };
+        let confkey = if entry.referenced_columns.is_empty() {
+            Datum::Null
+        } else {
+            Datum::Text(
+                entry
+                    .referenced_columns
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        };
+        self.insert_system_row(
+            rusty_catalog::PG_CONSTRAINT_RELATION,
+            &[
+                ("oid", Datum::Oid(entry.oid.value())),
+                ("conname", Datum::Text(entry.name.clone())),
+                ("connamespace", Datum::Oid(entry.namespace.value())),
+                ("conrelid", Datum::Oid(entry.relation.value())),
+                ("contype", Datum::Text(entry.kind.code().to_string())),
+                ("conkey", conkey),
+                (
+                    "consrc",
+                    entry
+                        .expression
+                        .clone()
+                        .map_or(Datum::Null, Datum::Text),
+                ),
+                ("conindid", Datum::Oid(entry.index_oid.value())),
+                (
+                    "confrelid",
+                    Datum::Oid(entry.referenced_relation.value()),
+                ),
+                ("confkey", confkey),
+                (
+                    "confdeltype",
+                    Datum::Text(entry.on_delete.code().to_string()),
+                ),
+                (
+                    "confupdtype",
+                    Datum::Text(entry.on_update.code().to_string()),
+                ),
+            ],
+            xid,
+            command_id,
+        )?;
+        Ok(())
+    }
+
+    /// Replaces the catalog entry and system rows of one index.
+    fn rewrite_index_rows(
+        &mut self,
+        index_oid: Oid,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let Some(entry) = self
+            .indexes
+            .get(&index_oid.value())
+            .map(|index| index.entry.clone())
+        else {
+            return Ok(());
+        };
+        let _ = self.catalog.drop_index(entry.oid);
+        self.catalog
+            .add_index(entry.clone())
+            .map_err(catalog_error)?;
+        self.remove_index_rows(index_oid, snapshot, xid, command_id)?;
+        self.write_index_rows(index_oid, entry.relation, xid, command_id)?;
+        Ok(())
+    }
+
     /// Marks the `pg_constraint` row of a dropped constraint deleted.
     fn remove_constraint_rows(
         &mut self,
@@ -8844,7 +8944,17 @@ impl EngineInner {
         xid: TransactionId,
         command_id: CommandId,
     ) -> Result<(), DbError> {
-        let (name, namespace, access_method, unique, columns, expressions, predicate) = {
+        let (
+            name,
+            namespace,
+            access_method,
+            unique,
+            primary,
+            clustered,
+            columns,
+            expressions,
+            predicate,
+        ) = {
             let index = self.indexes.get(&index_oid.value()).ok_or_else(|| {
                 DbError::new(sqlstate::INTERNAL_ERROR, "index metadata is missing")
             })?;
@@ -8853,6 +8963,8 @@ impl EngineInner {
                 index.entry.namespace,
                 index.entry.access_method,
                 index.entry.unique,
+                index.entry.primary,
+                index.entry.clustered,
                 index.entry.columns.clone(),
                 index.entry.expressions.clone(),
                 index.entry.predicate.clone(),
@@ -8886,7 +8998,10 @@ impl EngineInner {
                 ("relowner", Datum::Oid(table.owner.value())),
                 ("relam", Datum::Oid(access_method.value())),
                 ("relfilenode", Datum::Oid(index_oid.value())),
-                ("relpersistence", Datum::Text("p".to_owned())),
+                (
+                    "relpersistence",
+                    Datum::Text(table.persistence.code().to_string()),
+                ),
                 ("relnatts", Datum::Int2(relnatts)),
             ],
             xid,
@@ -8906,7 +9021,7 @@ impl EngineInner {
                 ("indrelid", Datum::Oid(table_oid.value())),
                 ("indam", Datum::Oid(access_method.value())),
                 ("indisunique", Datum::Bool(unique)),
-                ("indisprimary", Datum::Bool(false)),
+                ("indisprimary", Datum::Bool(primary)),
                 (
                     "indkey",
                     Datum::Text(
@@ -8919,7 +9034,7 @@ impl EngineInner {
                 ),
                 ("indexprs", indexprs),
                 ("indpred", predicate.map_or(Datum::Null, Datum::Text)),
-                ("indisclustered", Datum::Bool(false)),
+                ("indisclustered", Datum::Bool(clustered)),
                 ("indisvalid", Datum::Bool(true)),
             ],
             xid,
@@ -12234,6 +12349,806 @@ impl EngineInner {
                         }
                     }
                 }
+                AlterTableAction::ValidateConstraint { if_exists, name } => {
+                    let exists = self
+                        .catalog
+                        .constraints_on(oid)
+                        .any(|constraint| constraint.name == name.value)
+                        || self.ddl.table_checks.values().any(|check| {
+                            check.relation == oid.value() && check.name == name.value
+                        })
+                        || self.ddl.foreign_keys.values().any(|foreign_key| {
+                            foreign_key.relation == oid.value()
+                                && foreign_key.name == name.value
+                        });
+                    if !exists && !*if_exists {
+                        return Err(constraint_missing(&name.value, &relation.name));
+                    }
+                }
+                AlterTableAction::RenameConstraint { old, new } => {
+                    let Some(mut constraint) = self
+                        .catalog
+                        .constraints_on(oid)
+                        .find(|constraint| constraint.name == old.value)
+                        .cloned()
+                    else {
+                        return Err(constraint_missing(&old.value, &relation.name));
+                    };
+                    if old.value != new.value {
+                        let conflict = self
+                            .catalog
+                            .constraints_on(oid)
+                            .any(|existing| {
+                                existing.oid != constraint.oid && existing.name == new.value
+                            })
+                            || self
+                                .catalog
+                                .indexes_on(oid)
+                                .any(|index| index.name == new.value)
+                            || self
+                                .catalog
+                                .indexes()
+                                .any(|index| {
+                                    index.namespace == relation.namespace
+                                        && index.name == new.value
+                                });
+                        if conflict {
+                            return Err(constraint_exists(&new.value, &relation.name));
+                        }
+                        constraint.name = new.value.clone();
+                        self.catalog
+                            .drop_constraint(constraint.oid)
+                            .map_err(catalog_error)?;
+                        self.catalog
+                            .add_constraint(constraint.clone())
+                            .map_err(catalog_error)?;
+                        self.remove_constraint_rows(
+                            constraint.oid,
+                            snapshot,
+                            xid,
+                            command_id,
+                        )?;
+                        self.insert_constraint_row(&constraint, xid, command_id)?;
+                        if let Some(check) =
+                            self.ddl.table_checks.get_mut(&constraint.oid.value())
+                        {
+                            check.name = new.value.clone();
+                        }
+                        if let Some(foreign_key) =
+                            self.ddl.foreign_keys.get_mut(&constraint.oid.value())
+                        {
+                            foreign_key.name = new.value.clone();
+                        }
+                        if constraint.kind.has_index() {
+                            let index_oid = if constraint.index_oid.is_valid()
+                                && self.indexes.contains_key(&constraint.index_oid.value())
+                            {
+                                Some(constraint.index_oid)
+                            } else {
+                                self.indexes
+                                    .values()
+                                    .find(|index| {
+                                        index.entry.relation == oid
+                                            && index.entry.name == old.value
+                                    })
+                                    .map(|index| index.entry.oid)
+                            };
+                            if let Some(index_oid) = index_oid {
+                                if let Some(index) = self.indexes.get_mut(&index_oid.value()) {
+                                    index.entry.name = new.value.clone();
+                                }
+                                self.rewrite_index_rows(
+                                    index_oid,
+                                    snapshot,
+                                    xid,
+                                    command_id,
+                                )?;
+                                self.stats.unregister_relation(index_oid.value());
+                                let schema = self
+                                    .catalog
+                                    .namespace_by_oid(constraint.namespace)
+                                    .map_or_else(
+                                        |_| "public".to_owned(),
+                                        |entry| entry.name.clone(),
+                                    );
+                                self.stats.register_relation(
+                                    index_oid.value(),
+                                    &new.value,
+                                    &schema,
+                                    true,
+                                    false,
+                                    Some(oid.value()),
+                                );
+                            }
+                        }
+                    }
+                }
+                AlterTableAction::SetStorageParameters(parameters) => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW SET storage parameters",
+                        ));
+                    }
+                    let mut updated = relation.clone();
+                    for parameter in parameters {
+                        if parameter.name.value.eq_ignore_ascii_case("fillfactor") {
+                            let value = storage_parameter_i64(parameter)?;
+                            if !(10..=100).contains(&value) {
+                                return Err(DbError::new(
+                                    "22023",
+                                    format!(
+                                        "value {value} out of bounds for option \"fillfactor\""
+                                    ),
+                                ));
+                            }
+                            updated.options.fillfactor = Some(value as u8);
+                        }
+                    }
+                    if let Some(fillfactor) = updated.options.fillfactor
+                        && let Some(TableStorage::Heap(table)) =
+                            self.relations.get(&oid.value())
+                    {
+                        let _ = table.set_fillfactor(fillfactor);
+                    }
+                    self.catalog
+                        .replace_relation(updated)
+                        .map_err(catalog_error)?;
+                    self.update_class_row(oid, snapshot, xid, command_id)?;
+                }
+                AlterTableAction::ResetStorageParameters(parameters) => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW RESET storage parameters",
+                        ));
+                    }
+                    let mut updated = relation.clone();
+                    let mut reset_fillfactor = false;
+                    for parameter in parameters {
+                        if parameter.name.value.eq_ignore_ascii_case("fillfactor") {
+                            updated.options.fillfactor = None;
+                            reset_fillfactor = true;
+                        }
+                    }
+                    if reset_fillfactor
+                        && let Some(TableStorage::Heap(table)) =
+                            self.relations.get(&oid.value())
+                    {
+                        let _ = table.set_fillfactor(100);
+                    }
+                    self.catalog
+                        .replace_relation(updated)
+                        .map_err(catalog_error)?;
+                    self.update_class_row(oid, snapshot, xid, command_id)?;
+                }
+                AlterTableAction::SetAccessMethod(method) => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW SET ACCESS METHOD",
+                        ));
+                    }
+                    let requested = method
+                        .as_ref()
+                        .map(|method| method.value.to_ascii_lowercase());
+                    let canonical = match requested.as_deref() {
+                        None | Some("heap") => "heap",
+                        Some("rustycolumnar") | Some("columnar") => "columnar",
+                        Some(other) => {
+                            return Err(DbError::new(
+                                "42704",
+                                format!("access method \"{other}\" does not exist"),
+                            ));
+                        }
+                    };
+                    let mut updated = relation.clone();
+                    updated.options.access_method = canonical.to_owned();
+                    if relation.options.access_method != canonical {
+                        self.switch_relation_access_method(
+                            oid,
+                            &updated,
+                            snapshot,
+                            xid,
+                            command_id,
+                        )?;
+                    } else {
+                        self.catalog
+                            .replace_relation(updated)
+                            .map_err(catalog_error)?;
+                        self.update_class_row(oid, snapshot, xid, command_id)?;
+                    }
+                }
+                AlterTableAction::SetLogged(logged) => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported("ALTER VIEW SET LOGGED"));
+                    }
+                    if relation.persistence == Persistence::Temporary {
+                        return Err(DbError::new(
+                            "42809",
+                            format!(
+                                "cannot change the persistence of temporary table \"{}\"",
+                                relation.name
+                            ),
+                        ));
+                    }
+                    let mut updated = relation.clone();
+                    updated.persistence = if *logged {
+                        Persistence::Permanent
+                    } else {
+                        Persistence::Unlogged
+                    };
+                    self.catalog
+                        .replace_relation(updated)
+                        .map_err(catalog_error)?;
+                    self.update_class_row(oid, snapshot, xid, command_id)?;
+                }
+                AlterTableAction::ClusterOn(index) => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported("ALTER VIEW CLUSTER ON"));
+                    }
+                    let target_oid = self
+                        .indexes
+                        .values()
+                        .find(|candidate| {
+                            candidate.entry.relation == oid
+                                && candidate.entry.name == index.value
+                        })
+                        .map(|candidate| candidate.entry.oid);
+                    let Some(target_oid) = target_oid else {
+                        return Err(DbError::new(
+                            "42704",
+                            format!("index \"{}\" does not exist", index.value),
+                        ));
+                    };
+                    let others: Vec<Oid> = self
+                        .indexes
+                        .values()
+                        .filter(|index| {
+                            index.entry.relation == oid
+                                && index.entry.oid != target_oid
+                                && index.entry.clustered
+                        })
+                        .map(|index| index.entry.oid)
+                        .collect();
+                    for other in others {
+                        if let Some(index) = self.indexes.get_mut(&other.value()) {
+                            index.entry.clustered = false;
+                        }
+                        self.rewrite_index_rows(other, snapshot, xid, command_id)?;
+                    }
+                    let needs_update = self
+                        .indexes
+                        .get(&target_oid.value())
+                        .is_some_and(|index| !index.entry.clustered);
+                    if needs_update {
+                        if let Some(index) = self.indexes.get_mut(&target_oid.value()) {
+                            index.entry.clustered = true;
+                        }
+                        self.rewrite_index_rows(target_oid, snapshot, xid, command_id)?;
+                    }
+                }
+                AlterTableAction::SetWithoutCluster => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW SET WITHOUT CLUSTER",
+                        ));
+                    }
+                    let clustered: Vec<Oid> = self
+                        .indexes
+                        .values()
+                        .filter(|index| index.entry.relation == oid && index.entry.clustered)
+                        .map(|index| index.entry.oid)
+                        .collect();
+                    for index_oid in clustered {
+                        if let Some(index) = self.indexes.get_mut(&index_oid.value()) {
+                            index.entry.clustered = false;
+                        }
+                        self.rewrite_index_rows(index_oid, snapshot, xid, command_id)?;
+                    }
+                }
+                AlterTableAction::ReplicaIdentity { kind, index } => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW REPLICA IDENTITY",
+                        ));
+                    }
+                    let normalized = kind.to_ascii_uppercase();
+                    let stored = match normalized.as_str() {
+                        "DEFAULT" | "FULL" | "NOTHING" => normalized,
+                        "USING INDEX" => {
+                            let name = index
+                                .as_ref()
+                                .and_then(|index| index.parts.last())
+                                .map(|part| part.value.clone())
+                                .unwrap_or_default();
+                            let found = self
+                                .indexes
+                                .values()
+                                .find(|index| {
+                                    index.entry.relation == oid && index.entry.name == name
+                                })
+                                .map(|index| index.entry.oid);
+                            let Some(found) = found else {
+                                return Err(DbError::new(
+                                    "42704",
+                                    format!("index \"{name}\" does not exist"),
+                                ));
+                            };
+                            format!("USING INDEX {}", found.value())
+                        }
+                        other => {
+                            return Err(DbError::new(
+                                "42601",
+                                format!("invalid replica identity kind \"{other}\""),
+                            ));
+                        }
+                    };
+                    self.ddl.replica_identity.insert(oid.value(), stored);
+                }
+                AlterTableAction::Inherit(parent_name) => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported("ALTER VIEW INHERIT"));
+                    }
+                    let parent = self.resolve_relation(parent_name)?.clone();
+                    if !matches!(
+                        parent.relkind,
+                        RelKind::Table | RelKind::PartitionedTable
+                    ) {
+                        return Err(DbError::new(
+                            "42809",
+                            format!("\"{}\" is not a table", parent.name),
+                        ));
+                    }
+                    if parent.oid == oid
+                        || self.catalog.descendants(oid).contains(&parent.oid)
+                    {
+                        return Err(DbError::new(
+                            "42P07",
+                            "circular inheritance not allowed",
+                        ));
+                    }
+                    if relation.parents.contains(&parent.oid) {
+                        return Err(DbError::new(
+                            "42P07",
+                            format!(
+                                "relation \"{}\" would be inherited from more than once",
+                                parent.name
+                            ),
+                        ));
+                    }
+                    for parent_attribute in parent.visible_attributes() {
+                        match relation.attribute(&parent_attribute.name) {
+                            Ok(child_attribute) => {
+                                if child_attribute.type_oid != parent_attribute.type_oid {
+                                    return Err(DbError::new(
+                                        "42804",
+                                        format!(
+                                            "column \"{}\" in child table has a type conflict",
+                                            child_attribute.name
+                                        ),
+                                    ));
+                                }
+                            }
+                            Err(_) => {
+                                return Err(DbError::new(
+                                    "42804",
+                                    format!(
+                                        "child table is missing column \"{}\"",
+                                        parent_attribute.name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    let mut updated = relation.clone();
+                    updated.parents.push(parent.oid);
+                    self.catalog
+                        .replace_relation(updated.clone())
+                        .map_err(catalog_error)?;
+                    let sequence = i32::try_from(updated.parents.len()).unwrap_or(i32::MAX);
+                    self.insert_system_row(
+                        PG_INHERITS_RELATION,
+                        &[
+                            ("inhrelid", Datum::Oid(oid.value())),
+                            ("inhparent", Datum::Oid(parent.oid.value())),
+                            ("inhseqno", Datum::Int4(sequence)),
+                        ],
+                        xid,
+                        command_id,
+                    )?;
+                    self.update_class_row(oid, snapshot, xid, command_id)?;
+                }
+                AlterTableAction::NoInherit(parent_name) => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported("ALTER VIEW NO INHERIT"));
+                    }
+                    let parent = self.resolve_relation(parent_name)?.clone();
+                    if !relation.parents.contains(&parent.oid) {
+                        return Err(DbError::new(
+                            "42P01",
+                            format!(
+                                "relation \"{}\" is not an ancestor of \"{}\"",
+                                parent.name, relation.name
+                            ),
+                        ));
+                    }
+                    let mut updated = relation.clone();
+                    updated.parents.retain(|parent_oid| *parent_oid != parent.oid);
+                    self.catalog
+                        .replace_relation(updated)
+                        .map_err(catalog_error)?;
+                    let inhrelid = self.system_column(PG_INHERITS_RELATION, "inhrelid")?;
+                    let inhparent = self.system_column(PG_INHERITS_RELATION, "inhparent")?;
+                    let child_raw = oid.value();
+                    let parent_raw = parent.oid.value();
+                    self.delete_system_rows(
+                        PG_INHERITS_RELATION,
+                        |row| {
+                            row.get(inhrelid) == Some(&Datum::Oid(child_raw))
+                                && row.get(inhparent) == Some(&Datum::Oid(parent_raw))
+                        },
+                        snapshot,
+                        xid,
+                        command_id,
+                    )?;
+                    self.update_class_row(oid, snapshot, xid, command_id)?;
+                }
+                AlterTableAction::SetStatistics { column, value } => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW SET STATISTICS",
+                        ));
+                    }
+                    relation
+                        .attribute(&column.value)
+                        .map_err(|_| DbError::undefined_column(&column.value))?;
+                    let target = eval_i64_expr(value).map_err(|_| {
+                        DbError::new(
+                            "22023",
+                            format!(
+                                "invalid statistics target \"{}\"",
+                                rusty_sql::deparse_expr(value)
+                            ),
+                        )
+                    })?;
+                    if !(-1..=10000).contains(&target) {
+                        return Err(DbError::new(
+                            "22023",
+                            format!("statistics target {target} is out of range"),
+                        ));
+                    }
+                }
+                AlterTableAction::SetStorage {
+                    column,
+                    value,
+                } => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW SET STORAGE",
+                        ));
+                    }
+                    relation
+                        .attribute(&column.value)
+                        .map_err(|_| DbError::undefined_column(&column.value))?;
+                    if !matches!(
+                        value.as_str(),
+                        "PLAIN" | "EXTERNAL" | "EXTENDED" | "MAIN" | "DEFAULT"
+                    ) {
+                        return Err(DbError::new(
+                            "22023",
+                            format!(
+                                "invalid storage type \"{}\"",
+                                value.to_ascii_lowercase()
+                            ),
+                        ));
+                    }
+                }
+                AlterTableAction::SetCompression { column, value } => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW SET COMPRESSION",
+                        ));
+                    }
+                    relation
+                        .attribute(&column.value)
+                        .map_err(|_| DbError::undefined_column(&column.value))?;
+                    if !matches!(value.as_str(), "PGLZ" | "LZ4" | "DEFAULT") {
+                        return Err(DbError::new(
+                            "22023",
+                            format!(
+                                "invalid compression method \"{}\"",
+                                value.to_ascii_lowercase()
+                            ),
+                        ));
+                    }
+                }
+                AlterTableAction::ResetColumnStorageParameters {
+                    column,
+                    parameters: _,
+                } => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW RESET column storage parameters",
+                        ));
+                    }
+                    relation
+                        .attribute(&column.value)
+                        .map_err(|_| DbError::undefined_column(&column.value))?;
+                }
+                AlterTableAction::AddIdentity { column, always } => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW ADD IDENTITY",
+                        ));
+                    }
+                    let attribute = relation
+                        .attribute(&column.value)
+                        .map_err(|_| DbError::undefined_column(&column.value))?
+                        .clone();
+                    let key = (oid.value(), attribute.attnum);
+                    if self.ddl.identity_columns.contains_key(&key) {
+                        return Err(DbError::new(
+                            "42809",
+                            format!(
+                                "column \"{}\" of relation \"{}\" is already an identity column",
+                                attribute.name, relation.name
+                            ),
+                        ));
+                    }
+                    if self.ddl.generated_columns.contains_key(&key) {
+                        return Err(DbError::new(
+                            "42809",
+                            format!(
+                                "column \"{}\" of relation \"{}\" is a generated column",
+                                attribute.name, relation.name
+                            ),
+                        ));
+                    }
+                    if attribute.default_expr.is_some() {
+                        return Err(DbError::new(
+                            "42P16",
+                            format!(
+                                "column \"{}\" of relation \"{}\" already has a default value",
+                                attribute.name, relation.name
+                            ),
+                        ));
+                    }
+                    let position = relation
+                        .visible_attributes()
+                        .position(|candidate| candidate.attnum == attribute.attnum)
+                        .unwrap_or(0);
+                    let rows = self.relation_rows_for_index(oid, snapshot, xid)?;
+                    for (values, _, _) in &rows {
+                        if values.get(position).is_none_or(Datum::is_null) {
+                            return Err(DbError::new(
+                                "23502",
+                                format!(
+                                    "column \"{}\" of relation \"{}\" contains null values",
+                                    attribute.name, relation.name
+                                ),
+                            ));
+                        }
+                    }
+                    let default = self.create_owned_column_sequence(
+                        relation.namespace,
+                        &relation.name,
+                        &attribute.name,
+                        relation.owner,
+                        oid,
+                        attribute.attnum,
+                        attribute.type_oid.value(),
+                        xid,
+                        command_id,
+                    )?;
+                    let mut updated = relation.clone();
+                    if let Some(stored) = updated
+                        .columns
+                        .iter_mut()
+                        .find(|stored| stored.attnum == attribute.attnum)
+                    {
+                        stored.default_expr = Some(default.clone());
+                        stored.not_null = true;
+                    }
+                    self.catalog
+                        .replace_relation(updated)
+                        .map_err(catalog_error)?;
+                    self.ddl.defaults.insert(key, default.clone());
+                    self.ddl.identity_columns.insert(key, *always);
+                    let updated_attribute = self
+                        .catalog
+                        .attribute_by_number(oid, attribute.attnum)
+                        .map_err(catalog_error)?
+                        .clone();
+                    self.update_attribute_row(
+                        oid,
+                        &updated_attribute,
+                        snapshot,
+                        xid,
+                        command_id,
+                    )?;
+                    self.delete_attrdef_row(oid, attribute.attnum, snapshot, xid, command_id)?;
+                    self.insert_attrdef_row(
+                        oid,
+                        attribute.attnum,
+                        &default,
+                        xid,
+                        command_id,
+                    )?;
+                }
+                AlterTableAction::DropIdentity { column, if_exists } => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW DROP IDENTITY",
+                        ));
+                    }
+                    let attribute = relation
+                        .attribute(&column.value)
+                        .map_err(|_| DbError::undefined_column(&column.value))?
+                        .clone();
+                    let key = (oid.value(), attribute.attnum);
+                    if !self.ddl.identity_columns.contains_key(&key) {
+                        if *if_exists {
+                            continue;
+                        }
+                        return Err(DbError::new(
+                            "42809",
+                            format!(
+                                "column \"{}\" of relation \"{}\" is not an identity column",
+                                attribute.name, relation.name
+                            ),
+                        ));
+                    }
+                    self.ddl.identity_columns.remove(&key);
+                    self.ddl.defaults.remove(&key);
+                    let owned: Vec<u32> = self
+                        .ddl
+                        .sequences
+                        .values()
+                        .filter(|sequence| sequence.owned_by == Some(key))
+                        .map(|sequence| sequence.oid)
+                        .collect();
+                    self.catalog
+                        .set_attribute_default(oid, attribute.attnum, None)
+                        .map_err(catalog_error)?;
+                    let updated_attribute = self
+                        .catalog
+                        .attribute_by_number(oid, attribute.attnum)
+                        .map_err(catalog_error)?
+                        .clone();
+                    self.update_attribute_row(
+                        oid,
+                        &updated_attribute,
+                        snapshot,
+                        xid,
+                        command_id,
+                    )?;
+                    self.delete_attrdef_row(oid, attribute.attnum, snapshot, xid, command_id)?;
+                    for sequence_oid in owned {
+                        if self.catalog.relation_by_oid(Oid::new(sequence_oid)).is_ok() {
+                            self.drop_relation_oid(
+                                Oid::new(sequence_oid),
+                                snapshot,
+                                xid,
+                                command_id,
+                            )?;
+                        }
+                    }
+                }
+                AlterTableAction::SetGenerated { column, always } => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW SET GENERATED",
+                        ));
+                    }
+                    let attribute = relation
+                        .attribute(&column.value)
+                        .map_err(|_| DbError::undefined_column(&column.value))?
+                        .clone();
+                    let key = (oid.value(), attribute.attnum);
+                    if !self.ddl.identity_columns.contains_key(&key) {
+                        return Err(DbError::new(
+                            "42809",
+                            format!(
+                                "column \"{}\" of relation \"{}\" is not an identity column",
+                                attribute.name, relation.name
+                            ),
+                        ));
+                    }
+                    self.ddl.identity_columns.insert(key, *always);
+                }
+                AlterTableAction::SetExpression { column, expr } => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW SET EXPRESSION",
+                        ));
+                    }
+                    let attribute = relation
+                        .attribute(&column.value)
+                        .map_err(|_| DbError::undefined_column(&column.value))?
+                        .clone();
+                    let key = (oid.value(), attribute.attnum);
+                    if !self.ddl.generated_columns.contains_key(&key) {
+                        return Err(DbError::new(
+                            "42809",
+                            format!(
+                                "column \"{}\" of relation \"{}\" is not a generated column",
+                                attribute.name, relation.name
+                            ),
+                        ));
+                    }
+                    let columns: Vec<(String, i16)> = relation
+                        .visible_attributes()
+                        .map(|attribute| (attribute.name.clone(), attribute.attnum))
+                        .collect();
+                    let generated_attnums: BTreeSet<i16> = self
+                        .ddl
+                        .generated_columns
+                        .iter()
+                        .filter(|((relation_oid, _), _)| *relation_oid == oid.value())
+                        .map(|((_, generated_attnum), _)| *generated_attnum)
+                        .collect();
+                    validate_generated_expression(
+                        expr,
+                        attribute.attnum,
+                        &attribute.name,
+                        &columns,
+                        &generated_attnums,
+                    )?;
+                    self.ddl.generated_columns.insert(
+                        key,
+                        rusty_sql::deparse_expr(expr),
+                    );
+                    self.rewrite_relation_storage(
+                        oid,
+                        &relation,
+                        &relation,
+                        &BTreeMap::new(),
+                        snapshot,
+                        xid,
+                        command_id,
+                    )?;
+                }
+                AlterTableAction::DropExpression {
+                    column,
+                    if_exists,
+                } => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW DROP EXPRESSION",
+                        ));
+                    }
+                    let attribute = relation
+                        .attribute(&column.value)
+                        .map_err(|_| DbError::undefined_column(&column.value))?
+                        .clone();
+                    let key = (oid.value(), attribute.attnum);
+                    if !self.ddl.generated_columns.contains_key(&key) {
+                        if *if_exists {
+                            continue;
+                        }
+                        return Err(DbError::new(
+                            "42809",
+                            format!(
+                                "column \"{}\" of relation \"{}\" is not a generated column",
+                                attribute.name, relation.name
+                            ),
+                        ));
+                    }
+                    self.ddl.generated_columns.remove(&key);
+                }
+                AlterTableAction::AlterConstraint {
+                    name,
+                    attributes,
+                } => {
+                    let exists = self
+                        .catalog
+                        .constraints_on(oid)
+                        .any(|constraint| constraint.name == name.value);
+                    if !exists {
+                        return Err(constraint_missing(&name.value, &relation.name));
+                    }
+                    return Err(DbError::feature_not_supported(&format!(
+                        "ALTER TABLE ALTER CONSTRAINT {attributes}"
+                    )));
+                }
                 other => {
                     return Err(DbError::feature_not_supported(&format!(
                         "ALTER {kind} action {other:?}"
@@ -12542,6 +13457,71 @@ impl EngineInner {
         result.map(|value| value.datum)
     }
 
+    /// Moves a relation's visible rows to storage matching its updated access
+    /// method and rebuilds its indexes.
+    fn switch_relation_access_method(
+        &mut self,
+        oid: Oid,
+        updated_relation: &Relation,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let existing_rows: Vec<Vec<Datum>> = self
+            .relation_rows_for_index(oid, snapshot, xid)?
+            .into_iter()
+            .map(|(values, _, _)| values)
+            .collect();
+        self.catalog
+            .replace_relation(updated_relation.clone())
+            .map_err(catalog_error)?;
+        if let Some(storage) = self.relations.remove(&oid.value()) {
+            match storage {
+                TableStorage::Heap(_) => {
+                    let path = relation_path(&self.data_dir, oid.value());
+                    let _ = fs::remove_file(&path);
+                    for suffix in [".fsm", ".vm", ".toast"] {
+                        let _ = fs::remove_file(format!("{}{suffix}", path.display()));
+                    }
+                }
+                TableStorage::Columnar(_) => {
+                    let _ = fs::remove_dir_all(columnar_path(&self.data_dir, oid.value()));
+                }
+            }
+        }
+        let method = AccessMethod::from_name(&updated_relation.options.access_method);
+        let storage = match method {
+            AccessMethod::Heap => {
+                let path = relation_path(&self.data_dir, oid.value());
+                let table = create_heap_storage(&self.data_dir, oid.value(), &path)?;
+                for row in &existing_rows {
+                    table
+                        .insert(HeapTupleHeader::new(xid, command_id), row)
+                        .map_err(heap_error)?;
+                }
+                TableStorage::Heap(Box::new(table))
+            }
+            AccessMethod::Columnar => {
+                let path = columnar_path(&self.data_dir, oid.value());
+                let column_count = updated_relation.visible_attributes().count();
+                let mut table =
+                    ColumnarTable::create(&path, column_count, ColumnarOptions::default())
+                        .map_err(columnar_error)?;
+                for row in &existing_rows {
+                    table
+                        .insert_mvcc(xid, command_id, std::slice::from_ref(row))
+                        .map_err(columnar_error)?;
+                }
+                table.flush().map_err(columnar_error)?;
+                TableStorage::Columnar(Box::new(table))
+            }
+        };
+        self.relations.insert(oid.value(), storage);
+        self.rebuild_indexes_for_relation(oid, snapshot, xid)?;
+        self.update_class_row(oid, snapshot, xid, command_id)?;
+        Ok(())
+    }
+
     /// Rewrites a relation's storage according to `new_relation`, optional
     /// per-column casts, and rebuilds its indexes.
     #[allow(clippy::too_many_arguments)]
@@ -12773,6 +13753,7 @@ impl EngineInner {
         self.ddl.foreign_keys.retain(|_, foreign_key| {
             foreign_key.relation != oid.value() && foreign_key.referenced_relation != oid.value()
         });
+        self.ddl.replica_identity.remove(&oid.value());
         self.ddl.relation_statistics.remove(&oid.value());
         if let Some(storage) = self.relations.remove(&oid.value()) {
             if let TableStorage::Heap(table) = &storage {
@@ -23451,6 +24432,7 @@ impl EngineInner {
                 u32::from_ne_bytes(relation.relpages.to_ne_bytes()),
             );
             put_u32(&mut payload, relation.reltuples.to_bits());
+            payload.push(relation.options.fillfactor.unwrap_or(0));
             for attribute in &relation.columns {
                 payload.push(b'A');
                 put_u32(&mut payload, relation.oid.value());
@@ -23517,6 +24499,7 @@ impl EngineInner {
                 None => payload.push(0),
             }
             put_str(&mut payload, &entry.name);
+            payload.push(u8::from(entry.clustered));
         }
         let mut bytes = Vec::new();
         bytes.extend_from_slice(RELATIONS_MAGIC);
@@ -26177,6 +27160,23 @@ fn eval_constant_expr(text: &str) -> Result<Datum, DbError> {
         0,
     );
     crate::exec::eval_expr(&state, expr).map(|value| value.datum)
+}
+
+/// Evaluates the integer value of one storage parameter, reporting invalid
+/// values with `invalid_parameter_value`.
+fn storage_parameter_i64(parameter: &StorageParameter) -> Result<i64, DbError> {
+    if matches!(parameter.value.kind, ExprKind::Default) {
+        return Err(DbError::new(
+            "22023",
+            format!("invalid value for option \"{}\"", parameter.name.value),
+        ));
+    }
+    eval_i64_expr(&parameter.value).map_err(|_| {
+        DbError::new(
+            "22023",
+            format!("invalid value for option \"{}\"", parameter.name.value),
+        )
+    })
 }
 
 /// Evaluates a constant expression to an `i64`, used by sequence options.
@@ -30070,6 +31070,12 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
                     relation.relpages = i32::from_ne_bytes(reader.u32()?.to_ne_bytes());
                     relation.reltuples = f32::from_bits(reader.u32()?);
                 }
+                if version >= 5 {
+                    let fillfactor = reader.u8()?;
+                    if fillfactor != 0 {
+                        relation.options.fillfactor = Some(fillfactor);
+                    }
+                }
                 relations.insert(oid, relation);
             }
             b'A' => {
@@ -30113,10 +31119,16 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
                     None
                 };
                 let name = reader.string()?;
+                let clustered = if version >= 5 {
+                    reader.u8()? != 0
+                } else {
+                    false
+                };
                 let mut entry = IndexEntry::new(oid, &name, namespace, relation, access_method)
                     .map_err(catalog_error)?
                     .with_unique(unique)
                     .with_primary(primary)
+                    .with_clustered(clustered)
                     .with_columns(columns);
                 for expression in expressions {
                     entry = entry.with_expression(expression);

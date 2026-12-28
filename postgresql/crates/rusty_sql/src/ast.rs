@@ -1555,8 +1555,10 @@ pub enum AlterTableAction {
     },
     /// `ADD table_constraint`
     AddConstraint(TableConstraint),
-    /// `VALIDATE CONSTRAINT name`
+    /// `VALIDATE CONSTRAINT [IF EXISTS] name`
     ValidateConstraint {
+        /// Whether `IF EXISTS` was written.
+        if_exists: bool,
         /// Constraint name.
         name: Ident,
     },

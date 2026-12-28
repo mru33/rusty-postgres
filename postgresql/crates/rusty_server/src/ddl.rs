@@ -22,7 +22,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 7;
+const DDL_VERSION: u32 = 8;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -418,6 +418,9 @@ pub(crate) struct DdlState {
     pub table_checks: BTreeMap<u32, TableCheckMeta>,
     /// Table `FOREIGN KEY` constraints.
     pub foreign_keys: BTreeMap<u32, TableForeignKeyMeta>,
+    /// Replica identity per relation OID (`DEFAULT`, `FULL`, `NOTHING` or
+    /// `USING INDEX <index OID>`).
+    pub replica_identity: BTreeMap<u32, String>,
     /// Declared user type per `(relation OID, attnum)`.
     pub declared_types: BTreeMap<(u32, i16), u32>,
     /// Column default text per `(relation OID, attnum)`.
@@ -1162,6 +1165,11 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                     },
                 );
             }
+            b'W' => {
+                let oid = reader.u32()?;
+                let identity = reader.string()?;
+                state.replica_identity.insert(oid, identity);
+            }
             b'M' => {
                 let oid = reader.u32()?;
                 let row_count = reader.u64()?;
@@ -1515,6 +1523,11 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         }
         put_u8(&mut body, foreign_key.on_delete.code() as u8);
         put_u8(&mut body, foreign_key.on_update.code() as u8);
+    }
+    for (oid, identity) in &state.replica_identity {
+        put_u8(&mut body, b'W');
+        put_u32(&mut body, *oid);
+        put_str(&mut body, identity);
     }
     for (oid, statistics) in &state.relation_statistics {
         put_u8(&mut body, b'M');
