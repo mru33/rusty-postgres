@@ -33,6 +33,7 @@ const PG_CAST_OID: u32 = 13_409;
 const PG_POLICIES_OID: u32 = 13_410;
 const PG_STATS_OID: u32 = 13_411;
 const PG_PREPARED_XACTS_OID: u32 = 13_412;
+const PG_AVAILABLE_EXTENSIONS_OID: u32 = 13_413;
 
 /// One column of a virtual catalog view.
 struct ViewColumn {
@@ -212,6 +213,13 @@ const PG_PREPARED_XACTS_COLUMNS: &[ViewColumn] = &[
     column("database", oid::OID_NAME),
 ];
 
+const PG_AVAILABLE_EXTENSIONS_COLUMNS: &[ViewColumn] = &[
+    column("name", oid::OID_NAME),
+    column("default_version", oid::OID_TEXT),
+    column("installed_version", oid::OID_TEXT),
+    column("comment", oid::OID_TEXT),
+];
+
 /// PostgreSQL 18's complete set of operator names, used to pick operator
 /// function definitions out of the built-in registry.
 const PG18_OPERATOR_NAMES: &[&str] = &[
@@ -287,6 +295,11 @@ const VIEW_RELATIONS: &[ViewRelation] = &[
         oid: PG_PREPARED_XACTS_OID,
         name: "pg_prepared_xacts",
         columns: PG_PREPARED_XACTS_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_AVAILABLE_EXTENSIONS_OID,
+        name: "pg_available_extensions",
+        columns: PG_AVAILABLE_EXTENSIONS_COLUMNS,
     },
 ];
 
@@ -719,6 +732,27 @@ fn pg_prepared_xacts_rows(
         .collect()
 }
 
+/// Builds the rows of `pg_available_extensions` from the built-in extension
+/// definitions and the installed extension metadata.
+fn pg_available_extensions_rows(ddl: &DdlState) -> Vec<Vec<Datum>> {
+    crate::extension::BUILTIN_EXTENSIONS
+        .iter()
+        .map(|extension| {
+            let installed = ddl
+                .extensions
+                .values()
+                .find(|meta| meta.name == extension.name)
+                .map_or(Datum::Null, |meta| Datum::Text(meta.version.clone()));
+            vec![
+                Datum::Text(extension.name.to_owned()),
+                Datum::Text(extension.default_version.to_owned()),
+                installed,
+                Datum::Text(extension.comment.to_owned()),
+            ]
+        })
+        .collect()
+}
+
 /// Generates the rows of every virtual `pg_catalog` view.
 pub(crate) fn rows(
     catalog: &Catalog,
@@ -955,5 +989,9 @@ pub(crate) fn rows(
     out.insert(PG_STATISTIC_RELATION.value(), pg_statistic_rows(ddl));
     out.insert(PG_STATS_OID, pg_stats_rows(catalog, ddl));
     out.insert(PG_PREPARED_XACTS_OID, pg_prepared_xacts_rows(catalog, prepared));
+    out.insert(
+        PG_AVAILABLE_EXTENSIONS_OID,
+        pg_available_extensions_rows(ddl),
+    );
     out
 }

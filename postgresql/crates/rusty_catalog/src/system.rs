@@ -52,6 +52,8 @@ const INT4: Oid = Oid::new(rusty_types::oid::OID_INT4);
 const NAME: Oid = Oid::new(rusty_types::oid::OID_NAME);
 const TEXT: Oid = Oid::new(rusty_types::oid::OID_TEXT);
 const OID: Oid = Oid::new(rusty_types::oid::OID_OID);
+const OID_ARRAY: Oid = Oid::new(rusty_types::oid::OID_OID_ARRAY);
+const TEXT_ARRAY: Oid = Oid::new(rusty_types::oid::OID_TEXT_ARRAY);
 const FLOAT4: Oid = Oid::new(rusty_types::oid::OID_FLOAT4);
 
 /// One attribute of a system relation.
@@ -401,6 +403,8 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("extnamespace", OID, true),
             col("extrelocatable", BOOL, true),
             col("extversion", TEXT, true),
+            col("extconfig", OID_ARRAY, false),
+            col("extcondition", TEXT_ARRAY, false),
         ],
     },
     SystemRelation {
@@ -1526,6 +1530,13 @@ impl CatalogRow {
                 // pg_class rows written before relpages/reltuples were added
                 // have 15 columns; pad them so the trailing fields default.
                 if relation == PG_CLASS_RELATION && values.len() >= 15 {
+                    let mut row = values.to_vec();
+                    row.resize(width, Datum::Null);
+                    padded = row;
+                    padded.as_slice()
+                } else if relation == PG_EXTENSION_RELATION && values.len() >= 6 {
+                    // pg_extension rows written before extconfig/extcondition
+                    // were added have 6 columns; pad them with NULL.
                     let mut row = values.to_vec();
                     row.resize(width, Datum::Null);
                     padded = row;

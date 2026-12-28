@@ -128,6 +128,7 @@ mod ddl;
 pub mod dispatch;
 mod engine;
 pub mod error;
+mod extension;
 mod notifications;
 pub mod exec;
 pub mod guc;

@@ -41,7 +41,8 @@ use rusty_catalog::{
     ConstraintKind, DatabaseEntry, ENCODING_UTF8, ForeignKeyAction, FunctionEntry, FunctionKind,
     IndexEntry, Namespace, ObjectAddress, Oid, PG_ATTRDEF_RELATION,
     PG_ATTRIBUTE_RELATION, PG_AUTHID_RELATION, PG_CLASS_RELATION, PG_DATABASE_RELATION,
-    PG_DESCRIPTION_RELATION, PG_ENUM_RELATION, PG_INDEX_RELATION, PG_INHERITS_RELATION,
+    PG_DESCRIPTION_RELATION, PG_ENUM_RELATION, PG_EXTENSION_RELATION, PG_INDEX_RELATION,
+    PG_INHERITS_RELATION,
     PG_LANGUAGE_RELATION, PG_NAMESPACE_RELATION, PG_PARTITIONED_TABLE_RELATION, PG_POLICY_RELATION,
     PG_PROC_RELATION, PG_PUBLICATION_NAMESPACE_RELATION, PG_PUBLICATION_REL_RELATION,
     PG_PUBLICATION_RELATION, PG_REWRITE_RELATION, PG_STATISTIC_RELATION,
@@ -73,12 +74,12 @@ use rusty_plpgsql::{
 };
 use rusty_sql::ast::{
     AlterDatabaseAction, AlterDatabaseStmt, AlterDomainAction, AlterDomainStmt,
-    AlterPolicyStmt, AlterPublicationAction,
+    AlterExtensionAction, AlterExtensionStmt, AlterPolicyStmt, AlterPublicationAction,
     AlterPublicationStmt, AlterRoleAction, AlterRoleStmt, AlterSchemaAction, AlterSchemaStmt,
     AlterSequenceStmt, AlterSubscriptionAction, AlterSubscriptionStmt, AlterTableAction,
     Alias, AlterTableStmt, AlterTypeAction, AlterTypeStmt, AnalyzeStmt, ColumnConstraintKind,
     ColumnDef, ColumnRef, CommentStmt, CommonTableExpr, CopyStmt, CreateAggregateStmt, CreateCastStmt,
-    CreateDatabaseStmt, CreateDomainStmt, CreateFunctionStmt, SecurityLabelStmt,
+    CreateDatabaseStmt, CreateDomainStmt, CreateExtensionStmt, CreateFunctionStmt, SecurityLabelStmt,
     CreateIndexStmt, CreateLanguageStmt, CreateMaterializedViewStmt, CreatePolicyStmt,
     CreatePublicationStmt, CreateRoleStmt, CreateSchemaStmt, CreateSequenceStmt,
     CreateSubscriptionStmt, CreateTableAsStmt, CreateTableStmt, CreateTablespaceStmt, AlterTablespaceStmt, AlterTablespaceAction,
@@ -106,9 +107,9 @@ use rusty_wal::{
 };
 
 use crate::ddl::{
-    DDL_FILE, DatabaseMeta, DdlState, DomainCheck, FunctionMeta, LanguageMeta, NamespaceMeta,
-    PolicyMeta, RoleMeta, SequenceMeta, TableCheckMeta, TableForeignKeyMeta, TablespaceMeta,
-    TriggerMeta, TypeAttribute, TypeMeta, UserTypeKind, ViewMeta, read_ddl_state,
+    DDL_FILE, DatabaseMeta, DdlState, DomainCheck, ExtensionMeta, FunctionMeta, LanguageMeta,
+    NamespaceMeta, PolicyMeta, RoleMeta, SequenceMeta, TableCheckMeta, TableForeignKeyMeta,
+    TablespaceMeta, TriggerMeta, TypeAttribute, TypeMeta, UserTypeKind, ViewMeta, read_ddl_state,
     write_ddl_state,
 };
 use crate::dispatch::{QueryResult, field_description};
@@ -1021,6 +1022,7 @@ impl Engine {
         inner.recover_prepared()?;
         inner.reconcile_indexes()?;
         inner.sync_acl_system_rows()?;
+        inner.install_default_extensions()?;
         inner.refresh_catalog_introspect();
         Ok(inner)
     }
@@ -4650,8 +4652,12 @@ impl EngineInner {
             Statement::CreateOperatorFamily(_) => Ok(QueryResult::command("CREATE OPERATOR FAMILY")),
             Statement::CreateConversion(_) => Ok(QueryResult::command("CREATE CONVERSION")),
             Statement::CreateAccessMethod(_) => Ok(QueryResult::command("CREATE ACCESS METHOD")),
-            Statement::CreateExtension(_) => Ok(QueryResult::command("CREATE EXTENSION")),
-            Statement::AlterExtension(_) => Ok(QueryResult::command("ALTER EXTENSION")),
+            Statement::CreateExtension(create) => {
+                self.create_extension(create, xid, command_id, &user)
+            }
+            Statement::AlterExtension(alter) => {
+                self.alter_extension(alter, snapshot, xid, command_id)
+            }
             Statement::CreateTextSearch(stmt) => Ok(QueryResult::command(match stmt.kind {
                 rusty_sql::ast::TextSearchKind::Configuration => "CREATE TEXT SEARCH CONFIGURATION",
                 rusty_sql::ast::TextSearchKind::Dictionary => "CREATE TEXT SEARCH DICTIONARY",
@@ -12450,6 +12456,23 @@ impl EngineInner {
                 }
                 Ok(QueryResult::command("DROP LANGUAGE"))
             }
+            DropObjectType::Extension => {
+                for name in &drop.names {
+                    let extension_name = name
+                        .parts
+                        .last()
+                        .map(|part| part.value.clone())
+                        .unwrap_or_default();
+                    self.drop_extension(
+                        &extension_name,
+                        drop.if_exists,
+                        snapshot,
+                        xid,
+                        command_id,
+                    )?;
+                }
+                Ok(QueryResult::command("DROP EXTENSION"))
+            }
             DropObjectType::Tablespace => {
                 for name in &drop.names {
                     self.drop_tablespace(
@@ -15173,6 +15196,255 @@ impl EngineInner {
             xid,
             command_id,
         )
+    }
+
+    // -----------------------------------------------------------------------
+    // Extensions
+    // -----------------------------------------------------------------------
+
+    /// Installs the default built-in extensions once per cluster.
+    ///
+    /// The persisted `extensions_initialized` flag keeps a later `DROP
+    /// EXTENSION plpgsql` from being undone at the next restart.
+    fn install_default_extensions(&mut self) -> Result<(), DbError> {
+        if self.ddl.extensions_initialized {
+            return Ok(());
+        }
+        let xid = self.next_xid;
+        let snapshot =
+            Snapshot::new(TransactionId::FIRST_NORMAL, xid, Vec::new(), CommandId::FIRST);
+        let command_id = CommandId::FIRST;
+        let name_position = self.system_column(PG_EXTENSION_RELATION, "extname")?;
+        let oid_position = self.system_column(PG_EXTENSION_RELATION, "oid")?;
+        let namespace_position = self.system_column(PG_EXTENSION_RELATION, "extnamespace")?;
+        let owner_position = self.system_column(PG_EXTENSION_RELATION, "extowner")?;
+        let relocatable_position = self.system_column(PG_EXTENSION_RELATION, "extrelocatable")?;
+        let version_position = self.system_column(PG_EXTENSION_RELATION, "extversion")?;
+        for row in self.system_rows(PG_EXTENSION_RELATION, &snapshot, xid)? {
+            let Some(name) = row_text(&row, name_position) else {
+                continue;
+            };
+            if self
+                .ddl
+                .extensions
+                .values()
+                .any(|meta| meta.name == name)
+            {
+                continue;
+            }
+            let oid = row_oid(&row, oid_position).unwrap_or(0);
+            if oid == 0 {
+                continue;
+            }
+            self.ddl.extensions.insert(
+                oid,
+                ExtensionMeta {
+                    oid,
+                    name: name.to_owned(),
+                    owner: row_oid(&row, owner_position)
+                        .unwrap_or(BOOTSTRAP_SUPERUSER.value()),
+                    namespace: row_oid(&row, namespace_position)
+                        .unwrap_or(rusty_catalog::PG_CATALOG_NAMESPACE.value()),
+                    relocatable: row_bool(&row, relocatable_position).unwrap_or(false),
+                    version: row_text(&row, version_position)
+                        .unwrap_or("1.0")
+                        .to_owned(),
+                },
+            );
+        }
+        let mut inserted = false;
+        for extension in crate::extension::BUILTIN_EXTENSIONS {
+            if self
+                .ddl
+                .extensions
+                .values()
+                .any(|meta| meta.name == extension.name)
+            {
+                continue;
+            }
+            let meta = crate::extension::default_extension_meta(extension);
+            self.insert_extension_row(&meta, xid, command_id)?;
+            self.ddl.extensions.insert(meta.oid, meta);
+            inserted = true;
+        }
+        if inserted {
+            self.clog
+                .set_status(xid, TransactionStatus::Committed)
+                .map_err(mvcc_error)?;
+            self.next_xid = xid.next();
+            write_next_xid(&self.next_xid_path, self.next_xid)?;
+        }
+        self.ddl.extensions_initialized = true;
+        self.persist_ddl()?;
+        Ok(())
+    }
+
+    /// Looks up an installed extension by name.
+    fn extension_meta(&self, name: &str) -> Option<ExtensionMeta> {
+        self.ddl
+            .extensions
+            .values()
+            .find(|meta| meta.name == name)
+            .cloned()
+    }
+
+    /// Writes one `pg_extension` row.
+    fn insert_extension_row(
+        &mut self,
+        meta: &ExtensionMeta,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        self.insert_system_row(
+            PG_EXTENSION_RELATION,
+            &[
+                ("oid", Datum::Oid(meta.oid)),
+                ("extname", Datum::Text(meta.name.clone())),
+                ("extowner", Datum::Oid(meta.owner)),
+                ("extnamespace", Datum::Oid(meta.namespace)),
+                ("extrelocatable", Datum::Bool(meta.relocatable)),
+                ("extversion", Datum::Text(meta.version.clone())),
+                ("extconfig", Datum::Null),
+                ("extcondition", Datum::Null),
+            ],
+            xid,
+            command_id,
+        )
+    }
+
+    /// Executes `CREATE EXTENSION`.
+    fn create_extension(
+        &mut self,
+        create: &CreateExtensionStmt,
+        xid: TransactionId,
+        command_id: CommandId,
+        user: &str,
+    ) -> Result<QueryResult, DbError> {
+        let name = create.name.value.clone();
+        let Some(definition) = crate::extension::builtin_extension(&name) else {
+            return Err(DbError::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                format!("extension \"{name}\" is not available"),
+            ));
+        };
+        let namespace = match &create.schema {
+            Some(schema) => self
+                .catalog
+                .namespace(&schema.value)
+                .map(|entry| entry.oid)
+                .map_err(|_| {
+                    DbError::new(
+                        sqlstate::INVALID_SCHEMA_NAME,
+                        format!("schema \"{}\" does not exist", schema.value),
+                    )
+                })?,
+            None => rusty_catalog::PG_CATALOG_NAMESPACE,
+        };
+        if let Some(version) = &create.version
+            && version != definition.default_version
+        {
+            return Err(DbError::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                format!(
+                    "extension \"{name}\" has no installation script nor update path for version \"{version}\""
+                ),
+            ));
+        }
+        if self.extension_meta(&name).is_some() {
+            if create.if_not_exists {
+                return Ok(QueryResult::command("CREATE EXTENSION"));
+            }
+            return Err(DbError::new(
+                "42710",
+                format!("extension \"{name}\" already exists"),
+            ));
+        }
+        let meta = ExtensionMeta {
+            oid: definition.oid,
+            name: name.clone(),
+            owner: self.owner_oid(user).value(),
+            namespace: namespace.value(),
+            relocatable: false,
+            version: definition.default_version.to_owned(),
+        };
+        self.insert_extension_row(&meta, xid, command_id)?;
+        self.ddl.extensions.insert(meta.oid, meta);
+        self.persist_ddl()?;
+        Ok(QueryResult::command("CREATE EXTENSION"))
+    }
+
+    /// Executes `ALTER EXTENSION`.
+    fn alter_extension(
+        &mut self,
+        alter: &AlterExtensionStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<QueryResult, DbError> {
+        let name = alter.name.value.clone();
+        let Some(mut meta) = self.extension_meta(&name) else {
+            return Err(DbError::new(
+                "42704",
+                format!("extension \"{name}\" does not exist"),
+            ));
+        };
+        let definition = crate::extension::builtin_extension(&name);
+        match &alter.action {
+            AlterExtensionAction::Update(version) => {
+                let default_version = definition
+                    .map(|entry| entry.default_version)
+                    .unwrap_or(meta.version.as_str());
+                let target = version.as_deref().unwrap_or(default_version);
+                if Some(target) != definition.map(|entry| entry.default_version) {
+                    return Err(DbError::new(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        format!(
+                            "extension \"{name}\" has no update path from version \"{}\" to version \"{target}\"",
+                            meta.version
+                        ),
+                    ));
+                }
+                meta.version = target.to_owned();
+            }
+            AlterExtensionAction::SetSchema(schema) => {
+                let namespace = self.catalog.namespace(&schema.value).map_err(|_| {
+                    DbError::new(
+                        sqlstate::INVALID_SCHEMA_NAME,
+                        format!("schema \"{}\" does not exist", schema.value),
+                    )
+                })?;
+                meta.namespace = namespace.oid.value();
+            }
+        }
+        self.delete_system_row_by_oid(PG_EXTENSION_RELATION, meta.oid, snapshot, xid, command_id)?;
+        self.insert_extension_row(&meta, xid, command_id)?;
+        self.ddl.extensions.insert(meta.oid, meta);
+        self.persist_ddl()?;
+        Ok(QueryResult::command("ALTER EXTENSION"))
+    }
+
+    /// Drops one extension and its `pg_extension` row.
+    fn drop_extension(
+        &mut self,
+        name: &str,
+        if_exists: bool,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let Some(meta) = self.extension_meta(name) else {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(DbError::new(
+                "42704",
+                format!("extension \"{name}\" does not exist"),
+            ));
+        };
+        self.delete_system_row_by_oid(PG_EXTENSION_RELATION, meta.oid, snapshot, xid, command_id)?;
+        self.ddl.extensions.remove(&meta.oid);
+        self.persist_ddl()?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -27669,6 +27941,8 @@ fn add_information_schema_relations(catalog: &mut Catalog) -> Result<(), DbError
 /// do not carry yet. The values are supplied by the scan adapter.
 fn add_system_aliases(catalog: &mut Catalog) -> Result<(), DbError> {
     let aliases = [
+        (PG_EXTENSION_RELATION, "extconfig", oid::OID_OID_ARRAY),
+        (PG_EXTENSION_RELATION, "extcondition", oid::OID_TEXT_ARRAY),
         (PG_ATTRIBUTE_RELATION, "atthasdef", oid::OID_BOOL),
         (PG_DATABASE_RELATION, "datcollate", oid::OID_TEXT),
         (PG_DATABASE_RELATION, "datctype", oid::OID_TEXT),
@@ -27813,7 +28087,9 @@ fn column_mapping(catalog: &Catalog, relation_oid: Oid) -> Result<Vec<Option<usi
 fn is_alias_column(name: &str) -> bool {
     matches!(
         name,
-        "atthasdef"
+        "extconfig"
+            | "extcondition"
+            | "atthasdef"
             | "datcollate"
             | "datctype"
             | "datconnlimit"
