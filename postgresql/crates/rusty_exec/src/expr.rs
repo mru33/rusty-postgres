@@ -25,7 +25,7 @@ use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BOOL, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL,
-    OID_INVALID, OID_NUMERIC, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ,
+    OID_INVALID, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ,
 };
 
 use crate::error::ExecError;
@@ -424,6 +424,14 @@ enum ExprKind {
         is_slice: bool,
     },
     Row(Vec<CompiledExpr>),
+    Composite {
+        fields: Vec<CompiledExpr>,
+    },
+    FieldAccess {
+        expr: Box<CompiledExpr>,
+        index: usize,
+        field_type: u32,
+    },
     RowCompare {
         op: OpKind,
         left: Box<CompiledExpr>,
@@ -826,6 +834,64 @@ impl CompiledExpr {
                         .map(|vector| vector.get(row).unwrap_or(Datum::Null))
                         .collect();
                     out.push(Some(Datum::Array(values)));
+                }
+                Ok(Vector::Datum(out))
+            }
+            ExprKind::Composite { fields } => {
+                let vectors = fields
+                    .iter()
+                    .map(|field| field.eval(batch))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let datums: Vec<Datum> = vectors
+                        .iter()
+                        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+                        .collect();
+                    out.push(Some(Datum::Text(rusty_types::composite::format(&datums))));
+                }
+                Ok(Vector::Datum(out))
+            }
+            ExprKind::FieldAccess {
+                expr,
+                index,
+                field_type,
+            } => {
+                let vector = expr.eval(batch)?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let value = vector.get(row).unwrap_or(Datum::Null);
+                    let field = match value {
+                        Datum::Null => Datum::Null,
+                        Datum::Text(text) => {
+                            let parsed = rusty_types::composite::parse(&text)
+                                .map_err(|error| ExecError::Type(error.to_string()))?;
+                            match parsed.get(*index).cloned().flatten() {
+                                None => Datum::Null,
+                                Some(text) => {
+                                    if *field_type == OID_INVALID
+                                        || *field_type == OID_UNKNOWN
+                                        || *field_type == OID_TEXT
+                                    {
+                                        Datum::Text(text)
+                                    } else {
+                                        cast(&Datum::Text(text), *field_type)
+                                            .map_err(ExecError::Function)?
+                                    }
+                                }
+                            }
+                        }
+                        Datum::Array(values) => {
+                            values.get(*index).cloned().unwrap_or(Datum::Null)
+                        }
+                        other => {
+                            return Err(ExecError::Type(format!(
+                                "cannot extract field from type {}",
+                                other.type_name()
+                            )));
+                        }
+                    };
+                    out.push(Some(field));
                 }
                 Ok(Vector::Datum(out))
             }
@@ -2157,6 +2223,30 @@ impl<'a> ExprCompiler<'a> {
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
                 OID_RECORD,
+                self.registry(),
+            )),
+            Expr::Composite { fields, .. } => Ok(CompiledExpr::new(
+                ExprKind::Composite {
+                    fields: fields
+                        .iter()
+                        .map(|field| self.compile(field))
+                        .collect::<Result<Vec<_>, _>>()?,
+                },
+                expr.expr_type(),
+                self.registry(),
+            )),
+            Expr::FieldAccess {
+                expr: inner,
+                index,
+                result_type,
+                ..
+            } => Ok(CompiledExpr::new(
+                ExprKind::FieldAccess {
+                    expr: Box::new(self.compile(inner)?),
+                    index: *index,
+                    field_type: *result_type,
+                },
+                *result_type,
                 self.registry(),
             )),
             Expr::Array {

@@ -22,6 +22,7 @@
 pub mod array;
 pub mod bitstring;
 pub mod catalog;
+pub mod composite;
 pub mod datetime;
 pub mod datum;
 pub mod embedded_tz;

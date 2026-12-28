@@ -284,6 +284,14 @@ fn infer_expr(expr: &mut Expr, context: &Context<'_>) {
                 infer_expr(item, context);
             }
         }
+        Expr::Composite { fields, .. } => {
+            for field in fields {
+                infer_expr(field, context);
+            }
+        }
+        Expr::FieldAccess { expr, .. } => {
+            infer_expr(expr, context);
+        }
         Expr::Array {
             elements,
             element_type,
