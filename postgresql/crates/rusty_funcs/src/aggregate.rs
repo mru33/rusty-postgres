@@ -64,6 +64,24 @@ pub enum AggregateKind {
     CovarPop,
     /// `covar_samp(y, x)`: sample covariance.
     CovarSamp,
+    /// `regr_count(y, x)`: number of non-null input pairs.
+    RegrCount,
+    /// `regr_avgx(y, x)`: average of the independent variable.
+    RegrAvgx,
+    /// `regr_avgy(y, x)`: average of the dependent variable.
+    RegrAvgy,
+    /// `regr_sxx(y, x)`: sum of squares of the independent variable.
+    RegrSxx,
+    /// `regr_syy(y, x)`: sum of squares of the dependent variable.
+    RegrSyy,
+    /// `regr_sxy(y, x)`: sum of products of the variables.
+    RegrSxy,
+    /// `regr_slope(y, x)`: slope of the least-squares fit.
+    RegrSlope,
+    /// `regr_intercept(y, x)`: y-intercept of the least-squares fit.
+    RegrIntercept,
+    /// `regr_r2(y, x)`: coefficient of determination.
+    RegrR2,
     /// `percentile_cont(fraction)`: interpolated percentile.
     PercentileCont,
     /// `percentile_disc(fraction)`: first value at or above the fraction.
@@ -386,6 +404,27 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             name,
             &[OID_FLOAT8, OID_FLOAT8],
             OID_FLOAT8,
+            FunctionKind::Aggregate,
+            Volatility::Immutable,
+            true,
+            Implementation::Aggregate(kind),
+        )?;
+    }
+    for (name, kind, ret) in [
+        ("regr_count", AggregateKind::RegrCount, OID_INT8),
+        ("regr_avgx", AggregateKind::RegrAvgx, OID_FLOAT8),
+        ("regr_avgy", AggregateKind::RegrAvgy, OID_FLOAT8),
+        ("regr_sxx", AggregateKind::RegrSxx, OID_FLOAT8),
+        ("regr_syy", AggregateKind::RegrSyy, OID_FLOAT8),
+        ("regr_sxy", AggregateKind::RegrSxy, OID_FLOAT8),
+        ("regr_slope", AggregateKind::RegrSlope, OID_FLOAT8),
+        ("regr_intercept", AggregateKind::RegrIntercept, OID_FLOAT8),
+        ("regr_r2", AggregateKind::RegrR2, OID_FLOAT8),
+    ] {
+        registry.register_builtin(
+            name,
+            &[OID_FLOAT8, OID_FLOAT8],
+            ret,
             FunctionKind::Aggregate,
             Volatility::Immutable,
             true,
@@ -764,7 +803,16 @@ impl AggregateState {
             | AggregateKind::VarPop
             | AggregateKind::Corr
             | AggregateKind::CovarPop
-            | AggregateKind::CovarSamp => State::Statistic {
+            | AggregateKind::CovarSamp
+            | AggregateKind::RegrCount
+            | AggregateKind::RegrAvgx
+            | AggregateKind::RegrAvgy
+            | AggregateKind::RegrSxx
+            | AggregateKind::RegrSyy
+            | AggregateKind::RegrSxy
+            | AggregateKind::RegrSlope
+            | AggregateKind::RegrIntercept
+            | AggregateKind::RegrR2 => State::Statistic {
                 values: Vec::new(),
                 pairs: Vec::new(),
                 floating: false,
@@ -962,7 +1010,18 @@ impl AggregateState {
                 let number = datum_as_f64(value)?;
                 if matches!(
                     kind,
-                    AggregateKind::Corr | AggregateKind::CovarPop | AggregateKind::CovarSamp
+                    AggregateKind::Corr
+                        | AggregateKind::CovarPop
+                        | AggregateKind::CovarSamp
+                        | AggregateKind::RegrCount
+                        | AggregateKind::RegrAvgx
+                        | AggregateKind::RegrAvgy
+                        | AggregateKind::RegrSxx
+                        | AggregateKind::RegrSyy
+                        | AggregateKind::RegrSxy
+                        | AggregateKind::RegrSlope
+                        | AggregateKind::RegrIntercept
+                        | AggregateKind::RegrR2
                 ) {
                     let other = args
                         .get(1)
@@ -1345,6 +1404,74 @@ fn finalize_statistic(
     pairs: &[(f64, f64)],
     floating: bool,
 ) -> Result<Datum, FuncError> {
+    if kind == AggregateKind::RegrCount {
+        return Ok(Datum::Int8(
+            i64::try_from(pairs.len()).unwrap_or(i64::MAX),
+        ));
+    }
+    if matches!(
+        kind,
+        AggregateKind::RegrAvgx
+            | AggregateKind::RegrAvgy
+            | AggregateKind::RegrSxx
+            | AggregateKind::RegrSyy
+            | AggregateKind::RegrSxy
+            | AggregateKind::RegrSlope
+            | AggregateKind::RegrIntercept
+            | AggregateKind::RegrR2
+    ) {
+        if pairs.is_empty() {
+            return Ok(Datum::Null);
+        }
+        let count = pairs.len() as f64;
+        let sum_x = pairs.iter().map(|(_, x)| *x).sum::<f64>();
+        let sum_y = pairs.iter().map(|(y, _)| *y).sum::<f64>();
+        let mean_x = sum_x / count;
+        let mean_y = sum_y / count;
+        let sxx = pairs
+            .iter()
+            .map(|(_, x)| (x - mean_x).powi(2))
+            .sum::<f64>();
+        let syy = pairs
+            .iter()
+            .map(|(y, _)| (y - mean_y).powi(2))
+            .sum::<f64>();
+        let sxy = pairs
+            .iter()
+            .map(|(y, x)| (y - mean_y) * (x - mean_x))
+            .sum::<f64>();
+        let value = match kind {
+            AggregateKind::RegrAvgx => mean_x,
+            AggregateKind::RegrAvgy => mean_y,
+            AggregateKind::RegrSxx => sxx,
+            AggregateKind::RegrSyy => syy,
+            AggregateKind::RegrSxy => sxy,
+            AggregateKind::RegrSlope => {
+                if sxx == 0.0 {
+                    return Ok(Datum::Null);
+                }
+                sxy / sxx
+            }
+            AggregateKind::RegrIntercept => {
+                if sxx == 0.0 {
+                    return Ok(Datum::Null);
+                }
+                (sum_y - sum_x * sxy / sxx) / count
+            }
+            AggregateKind::RegrR2 => {
+                if sxx == 0.0 {
+                    return Ok(Datum::Null);
+                }
+                if syy == 0.0 {
+                    1.0
+                } else {
+                    (sxy * sxy) / (sxx * syy)
+                }
+            }
+            _ => unreachable!(),
+        };
+        return Ok(Datum::Float8(value));
+    }
     let result = match kind {
         AggregateKind::Variance | AggregateKind::Stddev => {
             if values.len() < 2 {

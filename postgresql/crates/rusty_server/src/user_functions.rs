@@ -467,7 +467,7 @@ fn substitute_parameters(
 // AST walking
 // ---------------------------------------------------------------------------
 
-fn walk_statement_mut<F>(statement: &mut Statement, visit: &mut F) -> Result<(), DbError>
+pub(crate) fn walk_statement_mut<F>(statement: &mut Statement, visit: &mut F) -> Result<(), DbError>
 where
     F: FnMut(&mut Expr) -> Result<(), DbError>,
 {
