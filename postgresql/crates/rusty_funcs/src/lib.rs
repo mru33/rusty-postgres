@@ -140,6 +140,7 @@ mod size;
 mod text;
 mod textsearch;
 mod typeinfo;
+mod typeio_funcs;
 mod uuid;
 mod wal;
 mod xml;
