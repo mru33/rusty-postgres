@@ -94,8 +94,8 @@ use rusty_wal::{WalConfig, WalWriter};
 
 use crate::ddl::{
     DDL_FILE, DatabaseMeta, DdlState, DomainCheck, FunctionMeta, LanguageMeta, NamespaceMeta,
-    PolicyMeta, RoleMeta, SequenceMeta, TablespaceMeta, TriggerMeta, TypeAttribute, TypeMeta,
-    UserTypeKind, ViewMeta, read_ddl_state, write_ddl_state,
+    PolicyMeta, RoleMeta, SequenceMeta, TableCheckMeta, TablespaceMeta, TriggerMeta,
+    TypeAttribute, TypeMeta, UserTypeKind, ViewMeta, read_ddl_state, write_ddl_state,
 };
 use crate::dispatch::{QueryResult, field_description};
 use crate::error::{DbError, sqlstate};
@@ -429,6 +429,25 @@ impl Engine {
                     Some(expression.clone()),
                 );
             }
+        }
+        for check in ddl.table_checks.values() {
+            let constraint_oid = Oid::new(check.oid);
+            if catalog.constraint_by_oid(constraint_oid).is_ok()
+                || catalog.relation_by_oid(Oid::new(check.relation)).is_err()
+            {
+                continue;
+            }
+            let entry = rusty_catalog::ConstraintEntry::new(
+                constraint_oid,
+                &check.name,
+                Oid::new(check.namespace),
+                Oid::new(check.relation),
+                rusty_catalog::ConstraintKind::Check,
+            )
+            .map_err(catalog_error)?
+            .with_columns(check.columns.clone())
+            .with_expression(check.expression.clone());
+            catalog.add_constraint(entry).map_err(catalog_error)?;
         }
         apply_rel_acls_to_catalog(&mut catalog, &ddl);
         let system_relations: Vec<Relation> = catalog
@@ -1051,6 +1070,31 @@ impl IndexStorage {
     }
 }
 
+/// A `CHECK` constraint evaluated against each modified row.
+#[derive(Clone, Debug)]
+struct CheckConstraint {
+    relation: String,
+    name: String,
+    expression: String,
+    columns: Vec<String>,
+}
+
+impl CheckConstraint {
+    fn validate(&self, values: &[Datum]) -> Result<(), DbError> {
+        if evaluate_check_expression(&self.expression, &self.columns, values, &self.name)? {
+            Ok(())
+        } else {
+            Err(DbError::new(
+                "23514",
+                format!(
+                    "new row for relation \"{}\" violates check constraint \"{}\"",
+                    self.relation, self.name
+                ),
+            ))
+        }
+    }
+}
+
 /// Heap or columnar relations and the MVCC view of one statement, shared by
 /// the executor's scan providers and modification sinks.
 struct HeapStore {
@@ -1059,6 +1103,7 @@ struct HeapStore {
     backend_pid: i32,
     relations: BTreeMap<u32, TableStorage>,
     indexes: BTreeMap<u32, IndexStorage>,
+    check_constraints: BTreeMap<u32, Vec<CheckConstraint>>,
     sequence_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
     virtual_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
     clog: Clog,
@@ -1170,6 +1215,7 @@ impl HeapStore {
         let oid = self.sink_oid;
         let xid = self.xid;
         let command_id = self.command_id;
+        self.check_row_constraints(oid, row)?;
         self.check_unique(oid, row, None)?;
         let mut raw_tid = {
             let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
@@ -1210,6 +1256,7 @@ impl HeapStore {
         let oid = self.sink_oid;
         let xid = self.xid;
         let command_id = self.command_id;
+        self.check_row_constraints(oid, &new)?;
         let (old_tid, mut new_tid) = match method {
             AccessMethod::Heap => {
                 let tid = self.find_heap_tid(old)?;
@@ -1285,6 +1332,15 @@ impl HeapStore {
         self.stats.record_modification(oid.value(), 0, 0, 1);
         self.stats
             .acquire_relation_lock(self.backend_pid, oid.value(), "RowExclusiveLock");
+        Ok(())
+    }
+
+    fn check_row_constraints(&self, relation: Oid, values: &[Datum]) -> Result<(), DbError> {
+        if let Some(checks) = self.check_constraints.get(&relation.value()) {
+            for check in checks {
+                check.validate(values)?;
+            }
+        }
         Ok(())
     }
 
@@ -1740,6 +1796,9 @@ impl TableSink for HeapSink {
         let oid = store.sink_oid;
         let xid = store.xid;
         let command_id = store.command_id;
+        store
+            .check_row_constraints(oid, &new)
+            .map_err(exec_from_db)?;
         store
             .check_unique(oid, &new, Some(tid.raw()))
             .map_err(exec_from_db)?;
@@ -2812,6 +2871,7 @@ impl EngineInner {
         let mut attributes: Vec<Attribute> = Vec::new();
         let mut declared_types: Vec<(i16, u32)> = Vec::new();
         let mut unique_requests: Vec<(String, Vec<rusty_sql::ast::Ident>, bool)> = Vec::new();
+        let mut check_requests: Vec<(Option<String>, String, String, Vec<i16>)> = Vec::new();
 
         if let Some((parent, _)) = &partition_parent {
             if !create.columns.is_empty() {
@@ -2911,6 +2971,14 @@ impl EngineInner {
                                 false,
                             ));
                         }
+                        ColumnConstraintKind::Check(expression) => {
+                            check_requests.push((
+                                constraint.name.as_ref().map(|name| name.value.clone()),
+                                format!("{name}_{}_check", column.name.value),
+                                rusty_sql::deparse_expr(expression),
+                                vec![attnum],
+                            ));
+                        }
                         ColumnConstraintKind::NotNull
                         | ColumnConstraintKind::Null
                         | ColumnConstraintKind::Default(_) => {}
@@ -2967,8 +3035,13 @@ impl EngineInner {
                         false,
                     ));
                 }
-                rusty_sql::ast::TableConstraintKind::Check(_) => {
-                    return Err(DbError::feature_not_supported("table constraints"));
+                rusty_sql::ast::TableConstraintKind::Check(expression) => {
+                    check_requests.push((
+                        constraint.name.as_ref().map(|name| name.value.clone()),
+                        format!("{name}_check"),
+                        rusty_sql::deparse_expr(expression),
+                        Vec::new(),
+                    ));
                 }
                 rusty_sql::ast::TableConstraintKind::ForeignKey { .. } => {
                     return Err(DbError::feature_not_supported("table constraints"));
@@ -3015,6 +3088,30 @@ impl EngineInner {
                     .defaults
                     .insert((oid.value(), attribute.attnum), default.clone());
             }
+        }
+        for (explicit, base_name, expression, columns) in check_requests {
+            let constraint_name = match explicit {
+                Some(explicit) => {
+                    if self
+                        .catalog
+                        .constraints_on(oid)
+                        .any(|constraint| constraint.name == explicit)
+                    {
+                        return Err(constraint_exists(&explicit, &name));
+                    }
+                    explicit
+                }
+                None => self.choose_constraint_name(oid, &base_name),
+            };
+            self.add_check_constraint(
+                oid,
+                namespace,
+                &constraint_name,
+                &expression,
+                columns,
+                xid,
+                command_id,
+            )?;
         }
 
         if relkind != RelKind::PartitionedTable {
@@ -3218,7 +3315,9 @@ impl EngineInner {
                 other => {
                     if !matches!(
                         other,
-                        ColumnConstraintKind::PrimaryKey | ColumnConstraintKind::Unique
+                        ColumnConstraintKind::PrimaryKey
+                            | ColumnConstraintKind::Unique
+                            | ColumnConstraintKind::Check(_)
                     ) {
                         return Err(DbError::feature_not_supported(&format!(
                             "column constraint {}",
@@ -3239,6 +3338,164 @@ impl EngineInner {
             }
         }
         Ok((attribute, declared))
+    }
+
+    /// Collects the `CHECK` constraints of every relation for row-level
+    /// enforcement during DML.
+    fn collect_check_constraints(&self) -> BTreeMap<u32, Vec<CheckConstraint>> {
+        let mut checks_by_relation = BTreeMap::new();
+        for relation in self.catalog.relations() {
+            let columns: Vec<String> = relation
+                .visible_attributes()
+                .map(|attribute| attribute.name.clone())
+                .collect();
+            let checks: Vec<CheckConstraint> = self
+                .catalog
+                .constraints_on(relation.oid)
+                .filter(|constraint| constraint.kind == rusty_catalog::ConstraintKind::Check)
+                .filter_map(|constraint| {
+                    let expression = constraint.expression.clone()?;
+                    Some(CheckConstraint {
+                        relation: relation.name.clone(),
+                        name: constraint.name.clone(),
+                        expression,
+                        columns: columns.clone(),
+                    })
+                })
+                .collect();
+            if !checks.is_empty() {
+                checks_by_relation.insert(relation.oid.value(), checks);
+            }
+        }
+        checks_by_relation
+    }
+
+    /// Chooses a non-conflicting default constraint name for a relation.
+    fn choose_constraint_name(&self, relation: Oid, base: &str) -> String {
+        if !self
+            .catalog
+            .constraints_on(relation)
+            .any(|constraint| constraint.name == base)
+        {
+            return base.to_owned();
+        }
+        for suffix in 1..u32::MAX {
+            let candidate = format!("{base}{suffix}");
+            if !self
+                .catalog
+                .constraints_on(relation)
+                .any(|constraint| constraint.name == candidate)
+            {
+                return candidate;
+            }
+        }
+        base.to_owned()
+    }
+
+    /// Adds a `CHECK` constraint to the catalog, the `pg_constraint` heap and
+    /// returns its OID.
+    #[allow(clippy::too_many_arguments)]
+    fn add_check_constraint(
+        &mut self,
+        relation_oid: Oid,
+        namespace: Oid,
+        name: &str,
+        expression: &str,
+        columns: Vec<i16>,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<Oid, DbError> {
+        let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
+        let entry = rusty_catalog::ConstraintEntry::new(
+            oid,
+            name,
+            namespace,
+            relation_oid,
+            rusty_catalog::ConstraintKind::Check,
+        )
+        .map_err(catalog_error)?
+        .with_columns(columns.clone())
+        .with_expression(expression);
+        self.catalog
+            .add_constraint(entry.clone())
+            .map_err(catalog_error)?;
+        self.ddl.table_checks.insert(
+            oid.value(),
+            TableCheckMeta {
+                oid: oid.value(),
+                name: entry.name.clone(),
+                namespace: namespace.value(),
+                relation: relation_oid.value(),
+                columns: columns.clone(),
+                expression: expression.to_owned(),
+            },
+        );
+        let conkey = if columns.is_empty() {
+            Datum::Null
+        } else {
+            Datum::Text(
+                columns
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        };
+        self.insert_system_row(
+            rusty_catalog::PG_CONSTRAINT_RELATION,
+            &[
+                ("oid", Datum::Oid(entry.oid.value())),
+                ("conname", Datum::Text(entry.name.clone())),
+                ("connamespace", Datum::Oid(entry.namespace.value())),
+                ("conrelid", Datum::Oid(entry.relation.value())),
+                ("contype", Datum::Text(entry.kind.code().to_string())),
+                ("conkey", conkey),
+                ("consrc", Datum::Text(expression.to_owned())),
+                ("conindid", Datum::Oid(Oid::INVALID.value())),
+                ("confrelid", Datum::Oid(Oid::INVALID.value())),
+                ("confkey", Datum::Null),
+                ("confdeltype", Datum::Text("a".to_owned())),
+                ("confupdtype", Datum::Text("a".to_owned())),
+            ],
+            xid,
+            command_id,
+        )?;
+        Ok(oid)
+    }
+
+    /// Removes a constraint from the catalog and its `pg_constraint` row.
+    fn drop_constraint_entry(
+        &mut self,
+        constraint_oid: Oid,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        self.catalog
+            .drop_constraint(constraint_oid)
+            .map_err(catalog_error)?;
+        self.ddl.table_checks.remove(&constraint_oid.value());
+        self.remove_constraint_rows(constraint_oid, snapshot, xid, command_id)
+    }
+
+    /// Marks the `pg_constraint` row of a dropped constraint deleted.
+    fn remove_constraint_rows(
+        &mut self,
+        constraint_oid: Oid,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let raw = constraint_oid.value();
+        let oid_column = self.system_column(rusty_catalog::PG_CONSTRAINT_RELATION, "oid")?;
+        self.delete_system_rows(
+            rusty_catalog::PG_CONSTRAINT_RELATION,
+            |row| row.get(oid_column) == Some(&Datum::Oid(raw)),
+            snapshot,
+            xid,
+            command_id,
+        )?;
+        Ok(())
     }
 
     /// Persists engine DDL metadata to `global/ddl.catalog`.
@@ -4878,6 +5135,14 @@ impl EngineInner {
                 self.remove_index_rows(Oid::new(index_oid), &snapshot, xid, CommandId::MAX)?;
                 excluded_indexes.insert(index_oid);
             }
+            let constraint_oids: Vec<Oid> = self
+                .catalog
+                .constraints_on(relation_oid)
+                .map(|constraint| constraint.oid)
+                .collect();
+            for constraint_oid in constraint_oids {
+                self.remove_constraint_rows(constraint_oid, &snapshot, xid, CommandId::MAX)?;
+            }
             self.remove_relation_rows(relation_oid, &snapshot, xid, CommandId::MAX)?;
             if let Some(storage) = self.relations.remove(oid) {
                 match storage {
@@ -4898,11 +5163,15 @@ impl EngineInner {
             |relation| !oids.contains(&relation.oid.value()),
             &excluded_indexes,
         )?;
+        self.ddl
+            .table_checks
+            .retain(|_, check| !oids.contains(&check.relation));
         self.clog
             .set_status(xid, TransactionStatus::Committed)
             .map_err(mvcc_error)?;
         self.active.remove(&xid.as_u32());
         self.persist_relations()?;
+        self.persist_ddl()?;
         Ok(())
     }
 
@@ -5983,6 +6252,7 @@ impl EngineInner {
                         ));
                     }
                     let mut unique_request = None;
+                    let mut check_requests: Vec<(Option<String>, String, String)> = Vec::new();
                     for constraint in &column.constraints {
                         match &constraint.kind {
                             ColumnConstraintKind::PrimaryKey => {
@@ -5995,6 +6265,13 @@ impl EngineInner {
                                 unique_request = Some((
                                     format!("{}_{}_key", relation.name, column.name.value),
                                     false,
+                                ));
+                            }
+                            ColumnConstraintKind::Check(expression) => {
+                                check_requests.push((
+                                    constraint.name.as_ref().map(|name| name.value.clone()),
+                                    format!("{}_{}_check", relation.name, column.name.value),
+                                    rusty_sql::deparse_expr(expression),
                                 ));
                             }
                             _ => {}
@@ -6042,6 +6319,53 @@ impl EngineInner {
                             unique,
                             &columns,
                             snapshot,
+                            xid,
+                            command_id,
+                        )?;
+                    }
+                    for (explicit, base_name, expression_text) in check_requests {
+                        let constraint_name = match explicit {
+                            Some(explicit) => {
+                                if self
+                                    .catalog
+                                    .constraints_on(oid)
+                                    .any(|existing| existing.name == explicit)
+                                {
+                                    return Err(constraint_exists(&explicit, &relation.name));
+                                }
+                                explicit
+                            }
+                            None => self.choose_constraint_name(oid, &base_name),
+                        };
+                        let updated = self
+                            .catalog
+                            .relation_by_oid(oid)
+                            .map_err(catalog_error)?
+                            .clone();
+                        let column_names: Vec<String> = updated
+                            .visible_attributes()
+                            .map(|attribute| attribute.name.clone())
+                            .collect();
+                        let rows = self.relation_rows_for_index(oid, snapshot, xid)?;
+                        for (values, _, _) in &rows {
+                            if !evaluate_check_expression(
+                                &expression_text,
+                                &column_names,
+                                values,
+                                &constraint_name,
+                            )? {
+                                return Err(check_constraint_violated_existing(
+                                    &updated.name,
+                                    &constraint_name,
+                                ));
+                            }
+                        }
+                        self.add_check_constraint(
+                            oid,
+                            updated.namespace,
+                            &constraint_name,
+                            &expression_text,
+                            vec![attribute.attnum],
                             xid,
                             command_id,
                         )?;
@@ -6453,6 +6777,73 @@ impl EngineInner {
                         .replace_relation(updated)
                         .map_err(catalog_error)?;
                 }
+                AlterTableAction::AddConstraint(constraint) => {
+                    let rusty_sql::ast::TableConstraintKind::Check(expression) = &constraint.kind
+                    else {
+                        return Err(DbError::feature_not_supported(&format!(
+                            "ALTER {kind} action {action:?}"
+                        )));
+                    };
+                    let expression_text = rusty_sql::deparse_expr(expression);
+                    let constraint_name = match &constraint.name {
+                        Some(explicit) => {
+                            if self
+                                .catalog
+                                .constraints_on(oid)
+                                .any(|existing| existing.name == explicit.value)
+                            {
+                                return Err(constraint_exists(&explicit.value, &relation.name));
+                            }
+                            explicit.value.clone()
+                        }
+                        None => self.choose_constraint_name(oid, &format!("{}_check", relation.name)),
+                    };
+                    let column_names: Vec<String> = relation
+                        .visible_attributes()
+                        .map(|attribute| attribute.name.clone())
+                        .collect();
+                    let rows = self.relation_rows_for_index(oid, snapshot, xid)?;
+                    for (values, _, _) in &rows {
+                        if !evaluate_check_expression(
+                            &expression_text,
+                            &column_names,
+                            values,
+                            &constraint_name,
+                        )? {
+                            return Err(check_constraint_violated_existing(
+                                &relation.name,
+                                &constraint_name,
+                            ));
+                        }
+                    }
+                    self.add_check_constraint(
+                        oid,
+                        relation.namespace,
+                        &constraint_name,
+                        &expression_text,
+                        Vec::new(),
+                        xid,
+                        command_id,
+                    )?;
+                }
+                AlterTableAction::DropConstraint {
+                    if_exists,
+                    name,
+                    cascade: _,
+                } => {
+                    let constraint = self
+                        .catalog
+                        .constraints_on(oid)
+                        .find(|constraint| constraint.name == name.value)
+                        .cloned();
+                    let Some(constraint) = constraint else {
+                        if *if_exists {
+                            continue;
+                        }
+                        return Err(constraint_missing(&name.value, &relation.name));
+                    };
+                    self.drop_constraint_entry(constraint.oid, snapshot, xid, command_id)?;
+                }
                 other => {
                     return Err(DbError::feature_not_supported(&format!(
                         "ALTER {kind} action {other:?}"
@@ -6858,6 +7249,7 @@ impl EngineInner {
             .collect();
         for constraint_oid in constraint_oids {
             let _ = self.catalog.drop_constraint(constraint_oid);
+            self.remove_constraint_rows(constraint_oid, snapshot, xid, command_id)?;
         }
         let index_oids: Vec<u32> = self
             .indexes
@@ -6885,6 +7277,9 @@ impl EngineInner {
         self.ddl
             .defaults
             .retain(|(relation, _), _| *relation != oid.value());
+        self.ddl
+            .table_checks
+            .retain(|_, check| check.relation != oid.value());
         if let Some(storage) = self.relations.remove(&oid.value()) {
             match storage {
                 TableStorage::Heap(_) => {
@@ -12648,6 +13043,7 @@ impl EngineInner {
             })
             .collect();
         let virtual_rows = self.information_schema_rows();
+        let check_constraints = self.collect_check_constraints();
         let relations = std::mem::take(&mut self.relations);
         let indexes = std::mem::take(&mut self.indexes);
         let clog = std::mem::replace(&mut self.clog, Clog::in_memory());
@@ -12657,6 +13053,7 @@ impl EngineInner {
             backend_pid,
             relations,
             indexes,
+            check_constraints,
             sequence_rows,
             virtual_rows,
             clog,
@@ -12761,6 +13158,39 @@ impl EngineInner {
             }
             None => Err(missing_row()),
         }
+    }
+
+    fn check_row_check_constraints(
+        &self,
+        relation: Oid,
+        values: &[Datum],
+    ) -> Result<(), DbError> {
+        let entry = self
+            .catalog
+            .relation_by_oid(relation)
+            .map_err(catalog_error)?;
+        let columns: Vec<String> = entry
+            .visible_attributes()
+            .map(|attribute| attribute.name.clone())
+            .collect();
+        for constraint in self.catalog.constraints_on(relation) {
+            if constraint.kind != rusty_catalog::ConstraintKind::Check {
+                continue;
+            }
+            let Some(expression) = &constraint.expression else {
+                continue;
+            };
+            if !evaluate_check_expression(expression, &columns, values, &constraint.name)? {
+                return Err(DbError::new(
+                    "23514",
+                    format!(
+                        "new row for relation \"{}\" violates check constraint \"{}\"",
+                        entry.name, constraint.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn check_unique_direct(
@@ -12917,6 +13347,7 @@ impl EngineInner {
                 .collect::<Result<_, DbError>>()?
         };
         for full in rows {
+            self.check_row_check_constraints(relation_oid, &full)?;
             self.check_unique_direct(relation_oid, &full, None)?;
             let mut raw_tid = {
                 let table =
@@ -13376,6 +13807,8 @@ fn batch_rows(batches: &[Batch]) -> Vec<Vec<Datum>> {
 fn exec_from_db(error: DbError) -> ExecError {
     if error.code == "23505" {
         ExecError::Plan(format!("unique_violation:{}", error.message))
+    } else if error.code == "23514" {
+        ExecError::Plan(format!("check_violation:{}", error.message))
     } else {
         ExecError::Plan(error.message)
     }
@@ -13397,10 +13830,13 @@ fn columnar_error(error: rusty_columnar::TableError) -> DbError {
 }
 
 fn exec_error(error: ExecError) -> DbError {
-    if let ExecError::Plan(message) = &error
-        && let Some(detail) = message.strip_prefix("unique_violation:")
-    {
-        return DbError::new("23505", detail.to_owned());
+    if let ExecError::Plan(message) = &error {
+        if let Some(detail) = message.strip_prefix("unique_violation:") {
+            return DbError::new("23505", detail.to_owned());
+        }
+        if let Some(detail) = message.strip_prefix("check_violation:") {
+            return DbError::new("23514", detail.to_owned());
+        }
     }
     DbError::new(error.sqlstate(), error.to_string())
 }
@@ -14995,6 +15431,51 @@ fn unique_violation(index: &str) -> DbError {
         "23505",
         format!("duplicate key value violates unique constraint \"{index}\""),
     )
+}
+
+fn constraint_exists(name: &str, relation: &str) -> DbError {
+    DbError::new(
+        "42710",
+        format!("constraint \"{name}\" for relation \"{relation}\" already exists"),
+    )
+}
+
+fn constraint_missing(name: &str, relation: &str) -> DbError {
+    DbError::new(
+        "42704",
+        format!("constraint \"{name}\" of relation \"{relation}\" does not exist"),
+    )
+}
+
+fn check_constraint_violated_existing(relation: &str, name: &str) -> DbError {
+    DbError::new(
+        "23514",
+        format!("check constraint \"{name}\" of relation \"{relation}\" is violated by some row"),
+    )
+}
+
+/// Evaluates a `CHECK` expression against one row.
+///
+/// Returns `Ok(true)` when the row satisfies the constraint. A `NULL` result
+/// satisfies `CHECK`, matching PostgreSQL's three-valued logic.
+fn evaluate_check_expression(
+    expression: &str,
+    columns: &[String],
+    values: &[Datum],
+    constraint_name: &str,
+) -> Result<bool, DbError> {
+    let value = eval_row_expr(expression, columns, values)?;
+    match value {
+        Datum::Null | Datum::Bool(true) => Ok(true),
+        Datum::Bool(false) => Ok(false),
+        other => Err(DbError::new(
+            "42804",
+            format!(
+                "argument of CHECK constraint \"{constraint_name}\" is of type {}, not boolean",
+                other.type_name()
+            ),
+        )),
+    }
 }
 
 /// Encodes index key values as a self-describing byte string for the B-tree.
