@@ -270,6 +270,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         "pg_opclass_is_visible",
         "pg_opfamily_is_visible",
         "pg_collation_is_visible",
+        "pg_statistics_obj_is_visible",
         "pg_conversion_is_visible",
         "pg_ts_parser_is_visible",
         "pg_ts_dict_is_visible",

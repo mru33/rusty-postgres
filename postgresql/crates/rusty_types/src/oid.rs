@@ -67,6 +67,21 @@ pub const OID_VOID: u32 = 2278;
 /// `regtype`.
 pub const OID_REGTYPE: u32 = 2206;
 
+/// `regprocedure`.
+pub const OID_REGPROCEDURE: u32 = 2202;
+
+/// `regoper`.
+pub const OID_REGOPER: u32 = 2203;
+
+/// `regoperator`.
+pub const OID_REGOPERATOR: u32 = 2204;
+
+/// `regcollation`.
+pub const OID_REGCOLLATION: u32 = 4191;
+
+/// `regclass[]`, the array type returned by `pg_partition_ancestors`.
+pub const OID_REGCLASS_ARRAY: u32 = 2210;
+
 /// `pg_lsn`.
 pub const OID_PG_LSN: u32 = 3220;
 
