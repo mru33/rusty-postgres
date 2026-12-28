@@ -193,6 +193,241 @@ pub(crate) struct SequenceSessionState {
     pub last_value: Option<i64>,
 }
 
+/// Runtime sequence state installed into the function registry while an
+/// execution runs, so sequence calls evaluate once per row.
+#[derive(Clone, Debug, Default)]
+struct SequenceRuntime {
+    /// Sequence metadata keyed by sequence OID.
+    sequences: BTreeMap<u32, SequenceMeta>,
+    /// Sequence relation names keyed by sequence OID.
+    names: BTreeMap<u32, String>,
+    /// Per-session sequence values for `currval` and `lastval`.
+    sessions: BTreeMap<i32, SequenceSessionState>,
+    /// Session executing the current statement.
+    session_id: i32,
+    /// Whether any sequence position changed.
+    dirty: bool,
+}
+
+impl SequenceRuntime {
+    /// Returns the stored name of a sequence, falling back to its OID.
+    fn sequence_name(&self, oid: u32) -> String {
+        self.names
+            .get(&oid)
+            .cloned()
+            .unwrap_or_else(|| oid.to_string())
+    }
+
+    /// Evaluates one sequence function call.
+    fn call(&mut self, name: &str, args: &[Datum]) -> Result<Datum, rusty_funcs::FuncError> {
+        match name {
+            "nextval" => {
+                let oid = sequence_oid_arg(args.first())?;
+                let sequence_name = self.sequence_name(oid);
+                let value = self.next_value(oid, &sequence_name)?;
+                let session = self.sessions.entry(self.session_id).or_default();
+                session.values.insert(oid, value);
+                session.last_value = Some(value);
+                self.dirty = true;
+                Ok(Datum::Int8(value))
+            }
+            "currval" => {
+                let oid = sequence_oid_arg(args.first())?;
+                let sequence_name = self.sequence_name(oid);
+                match self
+                    .sessions
+                    .get(&self.session_id)
+                    .and_then(|session| session.values.get(&oid))
+                {
+                    Some(value) => Ok(Datum::Int8(*value)),
+                    None => Err(rusty_funcs::FuncError::Runtime {
+                        sqlstate: "55000",
+                        message: format!(
+                            "currval of sequence \"{sequence_name}\" is not yet defined in this session"
+                        ),
+                    }),
+                }
+            }
+            "setval" => {
+                if args.len() != 2 && args.len() != 3 {
+                    return Err(rusty_funcs::FuncError::Runtime {
+                        sqlstate: "42883",
+                        message: format!("function setval({} arguments) does not exist", args.len()),
+                    });
+                }
+                let oid = sequence_oid_arg(args.first())?;
+                let value = sequence_i64_arg(args.get(1), "bigint")?;
+                let is_called = match args.get(2) {
+                    Some(value) => sequence_bool_arg(value)?,
+                    None => true,
+                };
+                let sequence_name = self.sequence_name(oid);
+                let sequence = self
+                    .sequences
+                    .entry(oid)
+                    .or_insert_with(|| SequenceMeta::new(oid));
+                if value < sequence.min_value || value > sequence.max_value {
+                    return Err(rusty_funcs::FuncError::Runtime {
+                        sqlstate: "22003",
+                        message: format!(
+                            "setval: value {value} is out of bounds for sequence \"{sequence_name}\" ({}..{})",
+                            sequence.min_value, sequence.max_value
+                        ),
+                    });
+                }
+                sequence.last_value = value;
+                sequence.is_called = is_called;
+                self.dirty = true;
+                Ok(Datum::Int8(value))
+            }
+            "lastval" => match self
+                .sessions
+                .get(&self.session_id)
+                .and_then(|session| session.last_value)
+            {
+                Some(value) => Ok(Datum::Int8(value)),
+                None => Err(rusty_funcs::FuncError::Runtime {
+                    sqlstate: "55000",
+                    message: "lastval is not yet defined in this session".to_owned(),
+                }),
+            },
+            other => Err(rusty_funcs::FuncError::Runtime {
+                sqlstate: "42883",
+                message: format!("function {other}() does not exist"),
+            }),
+        }
+    }
+
+    /// Advances one sequence.
+    fn next_value(&mut self, oid: u32, name: &str) -> Result<i64, rusty_funcs::FuncError> {
+        let sequence = self
+            .sequences
+            .entry(oid)
+            .or_insert_with(|| SequenceMeta::new(oid));
+        let value = if !sequence.is_called {
+            sequence.last_value
+        } else {
+            let next = match sequence.last_value.checked_add(sequence.increment) {
+                Some(next) => next,
+                None if sequence.increment > 0 => {
+                    if !sequence.cycle {
+                        return Err(sequence_limit_func_error(sequence, name));
+                    }
+                    sequence.min_value
+                }
+                None => {
+                    if !sequence.cycle {
+                        return Err(sequence_limit_func_error(sequence, name));
+                    }
+                    sequence.max_value
+                }
+            };
+            if sequence.increment > 0 {
+                if next > sequence.max_value {
+                    if sequence.cycle {
+                        sequence.min_value
+                    } else {
+                        return Err(sequence_limit_func_error(sequence, name));
+                    }
+                } else {
+                    next
+                }
+            } else if next < sequence.min_value {
+                if sequence.cycle {
+                    sequence.max_value
+                } else {
+                    return Err(sequence_limit_func_error(sequence, name));
+                }
+            } else {
+                next
+            }
+        };
+        sequence.last_value = value;
+        sequence.is_called = true;
+        Ok(value)
+    }
+}
+
+/// Extracts a sequence OID from a runtime argument.
+fn sequence_oid_arg(arg: Option<&Datum>) -> Result<u32, rusty_funcs::FuncError> {
+    let invalid = || rusty_funcs::FuncError::Runtime {
+        sqlstate: "22023",
+        message: "invalid sequence name".to_owned(),
+    };
+    match arg {
+        Some(Datum::Oid(value) | Datum::RegClass(rusty_types::catalog::RegClass(value))) => {
+            Ok(*value)
+        }
+        Some(Datum::RegType(rusty_types::catalog::RegType(value))) => Ok(*value),
+        Some(Datum::Int2(value)) => u32::try_from(*value).map_err(|_| invalid()),
+        Some(Datum::Int4(value)) => u32::try_from(*value).map_err(|_| invalid()),
+        Some(Datum::Int8(value)) => u32::try_from(*value).map_err(|_| invalid()),
+        Some(Datum::Text(text)) => text.trim().parse::<u32>().map_err(|_| invalid()),
+        _ => Err(invalid()),
+    }
+}
+
+/// Extracts a 64-bit integer sequence argument.
+fn sequence_i64_arg(
+    arg: Option<&Datum>,
+    expected: &str,
+) -> Result<i64, rusty_funcs::FuncError> {
+    let invalid = || rusty_funcs::FuncError::Runtime {
+        sqlstate: "22P02",
+        message: format!("invalid input syntax for type {expected}"),
+    };
+    match arg {
+        Some(Datum::Int2(value)) => Ok(i64::from(*value)),
+        Some(Datum::Int4(value)) => Ok(i64::from(*value)),
+        Some(Datum::Int8(value)) => Ok(*value),
+        Some(Datum::Text(text)) => text.trim().parse::<i64>().map_err(|_| invalid()),
+        _ => Err(invalid()),
+    }
+}
+
+/// Extracts a boolean sequence argument.
+fn sequence_bool_arg(arg: &Datum) -> Result<bool, rusty_funcs::FuncError> {
+    match arg {
+        Datum::Bool(value) => Ok(*value),
+        Datum::Text(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "t" | "true" | "on" | "1" | "yes" | "y" => Ok(true),
+            "f" | "false" | "off" | "0" | "no" | "n" => Ok(false),
+            other => Err(rusty_funcs::FuncError::Runtime {
+                sqlstate: "22P02",
+                message: format!("invalid input syntax for type boolean: \"{other}\""),
+            }),
+        },
+        _ => Err(rusty_funcs::FuncError::Runtime {
+            sqlstate: "22P02",
+            message: "invalid input syntax for type boolean".to_owned(),
+        }),
+    }
+}
+
+/// Builds the sequence-exhaustion error raised by `nextval`.
+fn sequence_limit_func_error(
+    sequence: &SequenceMeta,
+    name: &str,
+) -> rusty_funcs::FuncError {
+    if sequence.increment > 0 {
+        rusty_funcs::FuncError::Runtime {
+            sqlstate: "2200H",
+            message: format!(
+                "nextval: reached maximum value of sequence \"{name}\" ({})",
+                sequence.max_value
+            ),
+        }
+    } else {
+        rusty_funcs::FuncError::Runtime {
+            sqlstate: "2200H",
+            message: format!(
+                "nextval: reached minimum value of sequence \"{name}\" ({})",
+                sequence.min_value
+            ),
+        }
+    }
+}
+
 /// The shared engine of one server.
 ///
 /// The engine state is owned by a dedicated thread because the commit log's
@@ -3479,7 +3714,8 @@ impl EngineInner {
         Ok(oid)
     }
 
-    /// Removes a constraint from the catalog and its `pg_constraint` row.
+    /// Removes a constraint from the catalog, its `pg_constraint` row and any
+    /// backing unique index.
     fn drop_constraint_entry(
         &mut self,
         constraint_oid: Oid,
@@ -3487,11 +3723,244 @@ impl EngineInner {
         xid: TransactionId,
         command_id: CommandId,
     ) -> Result<(), DbError> {
+        let entry = self.catalog.constraint_by_oid(constraint_oid).ok().cloned();
         self.catalog
             .drop_constraint(constraint_oid)
             .map_err(catalog_error)?;
         self.ddl.table_checks.remove(&constraint_oid.value());
-        self.remove_constraint_rows(constraint_oid, snapshot, xid, command_id)
+        self.remove_constraint_rows(constraint_oid, snapshot, xid, command_id)?;
+        if let Some(entry) = entry {
+            if entry.kind.has_index() {
+                let index_oid = if entry.index_oid != Oid::INVALID {
+                    Some(entry.index_oid.value())
+                } else {
+                    self.indexes
+                        .values()
+                        .find(|index| {
+                            index.entry.relation == entry.relation
+                                && index.entry.name == entry.name
+                        })
+                        .map(|index| index.entry.oid.value())
+                };
+                if let Some(index_oid) = index_oid {
+                    self.drop_index_oid(index_oid, snapshot, xid, command_id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a `UNIQUE` or `PRIMARY KEY` constraint backed by a unique index.
+    #[allow(clippy::too_many_arguments)]
+    fn add_index_constraint(
+        &mut self,
+        relation: &Relation,
+        table: &ObjectName,
+        explicit_name: Option<&str>,
+        columns: &[rusty_sql::ast::Ident],
+        primary: bool,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let mut attnums = Vec::with_capacity(columns.len());
+        for column in columns {
+            let attribute = relation
+                .attribute(&column.value)
+                .map_err(|_| DbError::undefined_column(&column.value))?;
+            if attnums.contains(&attribute.attnum) {
+                return Err(DbError::new(
+                    "42701",
+                    format!(
+                        "column \"{}\" appears twice in {} constraint",
+                        column.value,
+                        if primary { "primary key" } else { "unique" }
+                    ),
+                ));
+            }
+            attnums.push(attribute.attnum);
+        }
+        if attnums.is_empty() {
+            return Err(DbError::new(
+                "42601",
+                "constraint requires at least one column",
+            ));
+        }
+        let constraint_name = match explicit_name {
+            Some(name) => {
+                if self
+                    .catalog
+                    .constraints_on(relation.oid)
+                    .any(|constraint| constraint.name == name)
+                    || self.indexes.values().any(|index| {
+                        index.entry.relation == relation.oid && index.entry.name == name
+                    })
+                {
+                    return Err(constraint_exists(name, &relation.name));
+                }
+                name.to_owned()
+            }
+            None => {
+                let base = if primary {
+                    format!("{}_pkey", relation.name)
+                } else {
+                    format!(
+                        "{}_{}_key",
+                        relation.name,
+                        columns
+                            .iter()
+                            .map(|column| column.value.as_str())
+                            .collect::<Vec<_>>()
+                            .join("_")
+                    )
+                };
+                self.choose_index_constraint_name(relation.oid, &base)
+            }
+        };
+        if primary {
+            let rows = self.relation_rows_for_index(relation.oid, snapshot, xid)?;
+            for attnum in &attnums {
+                let attribute = relation
+                    .columns
+                    .iter()
+                    .find(|attribute| attribute.attnum == *attnum && !attribute.dropped)
+                    .ok_or_else(|| {
+                        DbError::new(sqlstate::INTERNAL_ERROR, "constraint column disappeared")
+                    })?;
+                let position = relation
+                    .visible_attributes()
+                    .position(|candidate| candidate.attnum == *attnum)
+                    .unwrap_or(0);
+                for (values, _, _) in &rows {
+                    if values.get(position).is_none_or(Datum::is_null) {
+                        return Err(DbError::new(
+                            "23502",
+                            format!(
+                                "column \"{}\" of relation \"{}\" contains null values",
+                                attribute.name, relation.name
+                            ),
+                        ));
+                    }
+                }
+            }
+            let mut updated = relation.clone();
+            for attribute in &mut updated.columns {
+                if attnums.contains(&attribute.attnum) {
+                    attribute.not_null = true;
+                }
+            }
+            self.catalog
+                .replace_relation(updated)
+                .map_err(catalog_error)?;
+            for attnum in &attnums {
+                let attribute = self
+                    .catalog
+                    .attribute_by_number(relation.oid, *attnum)
+                    .map_err(catalog_error)?
+                    .clone();
+                self.update_attribute_row(relation.oid, &attribute, snapshot, xid, command_id)?;
+            }
+        }
+        self.create_column_index(
+            table,
+            constraint_name.clone(),
+            true,
+            columns,
+            snapshot,
+            xid,
+            command_id,
+        )?;
+        let index_oid = self
+            .indexes
+            .values()
+            .find(|index| {
+                index.entry.relation == relation.oid && index.entry.name == constraint_name
+            })
+            .map(|index| index.entry.oid)
+            .ok_or_else(|| {
+                DbError::new(sqlstate::INTERNAL_ERROR, "created constraint index is missing")
+            })?;
+        if primary {
+            if let Some(index) = self.indexes.get_mut(&index_oid.value()) {
+                index.entry.primary = true;
+                let updated_entry = index.entry.clone();
+                let _ = self.catalog.drop_index(updated_entry.oid);
+                self.catalog
+                    .add_index(updated_entry)
+                    .map_err(catalog_error)?;
+            }
+        }
+        let constraint_oid = self.catalog.allocate_oid().map_err(catalog_error)?;
+        let kind = if primary {
+            rusty_catalog::ConstraintKind::PrimaryKey
+        } else {
+            rusty_catalog::ConstraintKind::Unique
+        };
+        let entry = rusty_catalog::ConstraintEntry::new(
+            constraint_oid,
+            &constraint_name,
+            relation.namespace,
+            relation.oid,
+            kind,
+        )
+        .map_err(catalog_error)?
+        .with_columns(attnums.clone())
+        .with_index(index_oid);
+        self.catalog
+            .add_constraint(entry.clone())
+            .map_err(catalog_error)?;
+        self.insert_system_row(
+            rusty_catalog::PG_CONSTRAINT_RELATION,
+            &[
+                ("oid", Datum::Oid(entry.oid.value())),
+                ("conname", Datum::Text(entry.name.clone())),
+                ("connamespace", Datum::Oid(entry.namespace.value())),
+                ("conrelid", Datum::Oid(entry.relation.value())),
+                ("contype", Datum::Text(entry.kind.code().to_string())),
+                (
+                    "conkey",
+                    Datum::Text(
+                        attnums
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                ),
+                ("consrc", Datum::Null),
+                ("conindid", Datum::Oid(index_oid.value())),
+                ("confrelid", Datum::Oid(Oid::INVALID.value())),
+                ("confkey", Datum::Null),
+                ("confdeltype", Datum::Text("a".to_owned())),
+                ("confupdtype", Datum::Text("a".to_owned())),
+            ],
+            xid,
+            command_id,
+        )?;
+        Ok(())
+    }
+
+    /// Chooses a constraint name that collides with neither a constraint nor
+    /// an index of the relation.
+    fn choose_index_constraint_name(&self, relation: Oid, base: &str) -> String {
+        let taken = |candidate: &str| {
+            self.catalog
+                .constraints_on(relation)
+                .any(|constraint| constraint.name == candidate)
+                || self.indexes.values().any(|index| {
+                    index.entry.relation == relation && index.entry.name == candidate
+                })
+        };
+        if !taken(base) {
+            return base.to_owned();
+        }
+        for suffix in 1..u32::MAX {
+            let candidate = format!("{base}{suffix}");
+            if !taken(&candidate) {
+                return candidate;
+            }
+        }
+        base.to_owned()
     }
 
     /// Marks the `pg_constraint` row of a dropped constraint deleted.
@@ -6794,55 +7263,92 @@ impl EngineInner {
                         .replace_relation(updated)
                         .map_err(catalog_error)?;
                 }
-                AlterTableAction::AddConstraint(constraint) => {
-                    let rusty_sql::ast::TableConstraintKind::Check(expression) = &constraint.kind
-                    else {
+                AlterTableAction::AddConstraint(constraint) => match &constraint.kind {
+                    rusty_sql::ast::TableConstraintKind::Check(expression) => {
+                        let expression_text = rusty_sql::deparse_expr(expression);
+                        let constraint_name = match &constraint.name {
+                            Some(explicit) => {
+                                if self
+                                    .catalog
+                                    .constraints_on(oid)
+                                    .any(|existing| existing.name == explicit.value)
+                                {
+                                    return Err(constraint_exists(&explicit.value, &relation.name));
+                                }
+                                explicit.value.clone()
+                            }
+                            None => {
+                                self.choose_constraint_name(oid, &format!("{}_check", relation.name))
+                            }
+                        };
+                        let column_names: Vec<String> = relation
+                            .visible_attributes()
+                            .map(|attribute| attribute.name.clone())
+                            .collect();
+                        let rows = self.relation_rows_for_index(oid, snapshot, xid)?;
+                        for (values, _, _) in &rows {
+                            if !evaluate_check_expression(
+                                &expression_text,
+                                &column_names,
+                                values,
+                                &constraint_name,
+                            )? {
+                                return Err(check_constraint_violated_existing(
+                                    &relation.name,
+                                    &constraint_name,
+                                ));
+                            }
+                        }
+                        self.add_check_constraint(
+                            oid,
+                            relation.namespace,
+                            &constraint_name,
+                            &expression_text,
+                            Vec::new(),
+                            xid,
+                            command_id,
+                        )?;
+                    }
+                    rusty_sql::ast::TableConstraintKind::Unique(columns) => {
+                        if expected.is_some() {
+                            return Err(DbError::feature_not_supported(
+                                "ALTER VIEW ADD CONSTRAINT",
+                            ));
+                        }
+                        self.add_index_constraint(
+                            &relation,
+                            &alter.table,
+                            constraint.name.as_ref().map(|name| name.value.as_str()),
+                            columns,
+                            false,
+                            snapshot,
+                            xid,
+                            command_id,
+                        )?;
+                    }
+                    rusty_sql::ast::TableConstraintKind::PrimaryKey(columns) => {
+                        if expected.is_some() {
+                            return Err(DbError::feature_not_supported(
+                                "ALTER VIEW ADD CONSTRAINT",
+                            ));
+                        }
+                        self.add_index_constraint(
+                            &relation,
+                            &alter.table,
+                            constraint.name.as_ref().map(|name| name.value.as_str()),
+                            columns,
+                            true,
+                            snapshot,
+                            xid,
+                            command_id,
+                        )?;
+                    }
+                    _ => {
                         return Err(DbError::feature_not_supported(&format!(
                             "ALTER {kind} action {action:?}"
                         )));
-                    };
-                    let expression_text = rusty_sql::deparse_expr(expression);
-                    let constraint_name = match &constraint.name {
-                        Some(explicit) => {
-                            if self
-                                .catalog
-                                .constraints_on(oid)
-                                .any(|existing| existing.name == explicit.value)
-                            {
-                                return Err(constraint_exists(&explicit.value, &relation.name));
-                            }
-                            explicit.value.clone()
-                        }
-                        None => self.choose_constraint_name(oid, &format!("{}_check", relation.name)),
-                    };
-                    let column_names: Vec<String> = relation
-                        .visible_attributes()
-                        .map(|attribute| attribute.name.clone())
-                        .collect();
-                    let rows = self.relation_rows_for_index(oid, snapshot, xid)?;
-                    for (values, _, _) in &rows {
-                        if !evaluate_check_expression(
-                            &expression_text,
-                            &column_names,
-                            values,
-                            &constraint_name,
-                        )? {
-                            return Err(check_constraint_violated_existing(
-                                &relation.name,
-                                &constraint_name,
-                            ));
-                        }
                     }
-                    self.add_check_constraint(
-                        oid,
-                        relation.namespace,
-                        &constraint_name,
-                        &expression_text,
-                        Vec::new(),
-                        xid,
-                        command_id,
-                    )?;
-                }
+                },
                 AlterTableAction::DropConstraint {
                     if_exists,
                     name,
@@ -6853,13 +7359,26 @@ impl EngineInner {
                         .constraints_on(oid)
                         .find(|constraint| constraint.name == name.value)
                         .cloned();
-                    let Some(constraint) = constraint else {
-                        if *if_exists {
+                    if let Some(constraint) = constraint {
+                        self.drop_constraint_entry(constraint.oid, snapshot, xid, command_id)?;
+                    } else {
+                        let index_oid = self
+                            .indexes
+                            .values()
+                            .find(|index| {
+                                index.entry.relation == oid
+                                    && index.entry.unique
+                                    && index.entry.name == name.value
+                            })
+                            .map(|index| index.entry.oid.value());
+                        if let Some(index_oid) = index_oid {
+                            self.drop_index_oid(index_oid, snapshot, xid, command_id)?;
+                        } else if *if_exists {
                             continue;
+                        } else {
+                            return Err(constraint_missing(&name.value, &relation.name));
                         }
-                        return Err(constraint_missing(&name.value, &relation.name));
-                    };
-                    self.drop_constraint_entry(constraint.oid, snapshot, xid, command_id)?;
+                    }
                 }
                 other => {
                     return Err(DbError::feature_not_supported(&format!(
@@ -12706,7 +13225,7 @@ impl EngineInner {
         expr: &mut Expr,
         session_id: i32,
     ) -> Result<(), DbError> {
-        let sequence_call = match &mut expr.kind {
+        let _sequence_call: Option<()> = match &mut expr.kind {
             ExprKind::Function(call) => {
                 for arg in &mut call.args {
                     let rusty_sql::ast::FunctionArg::Expr(arg_expr) = arg;
@@ -12732,11 +13251,21 @@ impl EngineInner {
                     .last()
                     .map(|ident| ident.value.to_ascii_lowercase())
                     .unwrap_or_default();
-                if is_sequence_function(&name) {
-                    Some((name, call.args.clone()))
-                } else {
-                    None
+                if matches!(name.as_str(), "nextval" | "currval" | "setval") {
+                    if let Some(rusty_sql::ast::FunctionArg::Expr(first)) = call.args.first() {
+                        if let Some(target) = sequence_target_from_expr(first) {
+                            let relation = self.resolve_sequence_relation(&target)?;
+                            let oid = relation.oid.value();
+                            let span = first.span;
+                            if let Some(rusty_sql::ast::FunctionArg::Expr(first)) =
+                                call.args.first_mut()
+                            {
+                                first.kind = sequence_oid_literal(oid, span);
+                            }
+                        }
+                    }
                 }
+                None
             }
             ExprKind::Unary { expr: inner, .. }
             | ExprKind::IsNull { expr: inner, .. }
@@ -12875,11 +13404,6 @@ impl EngineInner {
             }
             _ => None,
         };
-        if let Some((name, args)) = sequence_call
-            && let Some(value) = self.eval_sequence_call(&name, &args, session_id)?
-        {
-            expr.kind = sequence_value_literal(value, expr.span);
-        }
         Ok(())
     }
 
@@ -12904,176 +13428,6 @@ impl EngineInner {
             ));
         }
         Ok(relation)
-    }
-
-    /// Evaluates one sequence function call against the engine state.
-    fn eval_sequence_call(
-        &mut self,
-        name: &str,
-        args: &[rusty_sql::ast::FunctionArg],
-        session_id: i32,
-    ) -> Result<Option<i64>, DbError> {
-        match name {
-            "nextval" => {
-                if args.len() != 1 {
-                    return Ok(None);
-                }
-                let Some(target) = sequence_target_from_expr(function_arg_expr(&args[0])) else {
-                    return Ok(None);
-                };
-                let relation = self.resolve_sequence_relation(&target)?;
-                let oid = relation.oid.value();
-                let sequence_name = relation.name.clone();
-                let value = self.nextval_sequence(oid, &sequence_name)?;
-                let session = self.sequence_sessions.entry(session_id).or_default();
-                session.values.insert(oid, value);
-                session.last_value = Some(value);
-                Ok(Some(value))
-            }
-            "currval" => {
-                if args.len() != 1 {
-                    return Ok(None);
-                }
-                let Some(target) = sequence_target_from_expr(function_arg_expr(&args[0])) else {
-                    return Ok(None);
-                };
-                let relation = self.resolve_sequence_relation(&target)?;
-                let oid = relation.oid.value();
-                match self
-                    .sequence_sessions
-                    .get(&session_id)
-                    .and_then(|session| session.values.get(&oid))
-                {
-                    Some(value) => Ok(Some(*value)),
-                    None => Err(DbError::new(
-                        "55000",
-                        format!(
-                            "currval of sequence \"{}\" is not yet defined in this session",
-                            relation.name
-                        ),
-                    )),
-                }
-            }
-            "setval" => {
-                if args.len() != 2 && args.len() != 3 {
-                    return Ok(None);
-                }
-                let Some(target) = sequence_target_from_expr(function_arg_expr(&args[0])) else {
-                    return Ok(None);
-                };
-                let value_expr = function_arg_expr(&args[1]);
-                if !is_sequence_constant(value_expr) {
-                    return Ok(None);
-                }
-                let value = eval_i64_expr(value_expr)?;
-                let is_called = match args.get(2) {
-                    Some(arg) => {
-                        let expr = function_arg_expr(arg);
-                        if !is_sequence_constant(expr) {
-                            return Ok(None);
-                        }
-                        match sequence_bool_from_expr(expr) {
-                            Some(flag) => flag,
-                            None => return Ok(None),
-                        }
-                    }
-                    None => true,
-                };
-                let relation = self.resolve_sequence_relation(&target)?;
-                let oid = relation.oid.value();
-                let sequence_name = relation.name.clone();
-                let mut sequence = self
-                    .ddl
-                    .sequences
-                    .get(&oid)
-                    .cloned()
-                    .unwrap_or_else(|| SequenceMeta::new(oid));
-                if value < sequence.min_value || value > sequence.max_value {
-                    return Err(DbError::new(
-                        "22003",
-                        format!(
-                            "setval: value {value} is out of bounds for sequence \"{sequence_name}\" ({}..{})",
-                            sequence.min_value, sequence.max_value
-                        ),
-                    ));
-                }
-                sequence.last_value = value;
-                sequence.is_called = is_called;
-                self.ddl.sequences.insert(oid, sequence);
-                self.persist_ddl()?;
-                Ok(Some(value))
-            }
-            "lastval" => {
-                if !args.is_empty() {
-                    return Ok(None);
-                }
-                match self
-                    .sequence_sessions
-                    .get(&session_id)
-                    .and_then(|session| session.last_value)
-                {
-                    Some(value) => Ok(Some(value)),
-                    None => Err(DbError::new(
-                        "55000",
-                        "lastval is not yet defined in this session",
-                    )),
-                }
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// Advances a sequence and persists its new state.
-    fn nextval_sequence(&mut self, oid: u32, name: &str) -> Result<i64, DbError> {
-        let mut sequence = self
-            .ddl
-            .sequences
-            .get(&oid)
-            .cloned()
-            .unwrap_or_else(|| SequenceMeta::new(oid));
-        let value = if !sequence.is_called {
-            sequence.last_value
-        } else {
-            let next = match sequence.last_value.checked_add(sequence.increment) {
-                Some(next) => next,
-                None if sequence.increment > 0 => {
-                    if !sequence.cycle {
-                        return Err(sequence_limit_error(&sequence, name));
-                    }
-                    sequence.min_value
-                }
-                None => {
-                    if !sequence.cycle {
-                        return Err(sequence_limit_error(&sequence, name));
-                    }
-                    sequence.max_value
-                }
-            };
-            if sequence.increment > 0 {
-                if next > sequence.max_value {
-                    if sequence.cycle {
-                        sequence.min_value
-                    } else {
-                        return Err(sequence_limit_error(&sequence, name));
-                    }
-                } else {
-                    next
-                }
-            } else if next < sequence.min_value {
-                if sequence.cycle {
-                    sequence.max_value
-                } else {
-                    return Err(sequence_limit_error(&sequence, name));
-                }
-            } else {
-                next
-            }
-        };
-        sequence.last_value = value;
-        sequence.is_called = true;
-        self.ddl.sequences.insert(oid, sequence);
-        self.persist_ddl()?;
-        Ok(value)
     }
 
     /// Drops index entries that do not point at a live row and rewrites each
@@ -13772,6 +14126,26 @@ impl EngineInner {
             deleted: 0,
         }));
         let plan = rewrite_index_only(plan.clone());
+        let runtime = Arc::new(Mutex::new(SequenceRuntime {
+            sequences: self.ddl.sequences.clone(),
+            names: self
+                .catalog
+                .relations()
+                .filter(|relation| relation.relkind == RelKind::Sequence)
+                .map(|relation| (relation.oid.value(), relation.name.clone()))
+                .collect(),
+            sessions: self.sequence_sessions.clone(),
+            session_id: backend_pid,
+            dirty: false,
+        }));
+        let provider_runtime = Arc::clone(&runtime);
+        let provider: rusty_funcs::SequenceProvider = Arc::new(move |name, args| {
+            provider_runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .call(name, args)
+        });
+        rusty_funcs::set_sequence_provider(Some(provider));
         let result = run_executor(
             &self.catalog,
             &plan,
@@ -13780,6 +14154,17 @@ impl EngineInner {
             sink_oid,
             params,
         );
+        rusty_funcs::set_sequence_provider(None);
+        let (sequences, sessions, dirty) = {
+            let guard = runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard.sequences.clone(),
+                guard.sessions.clone(),
+                guard.dirty,
+            )
+        };
         let heap = match Rc::try_unwrap(store) {
             Ok(heap) => heap.into_inner(),
             Err(_) => {
@@ -13792,6 +14177,13 @@ impl EngineInner {
         self.relations = heap.relations;
         self.indexes = heap.indexes;
         self.clog = heap.clog;
+        if dirty {
+            self.ddl.sequences = sequences;
+            self.sequence_sessions = sessions;
+            self.persist_ddl()?;
+        } else {
+            self.sequence_sessions = sessions;
+        }
         let counts = Counts {
             inserted: heap.inserted,
             updated: heap.updated,
@@ -15715,46 +16107,19 @@ fn is_sequence_function(name: &str) -> bool {
     matches!(name, "nextval" | "currval" | "setval" | "lastval")
 }
 
-/// Extracts the expression of a function argument.
-fn function_arg_expr(arg: &rusty_sql::ast::FunctionArg) -> &Expr {
-    let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
-    expr
-}
-
-/// Builds a `bigint` constant expression for a sequence result.
-fn sequence_value_literal(value: i64, span: rusty_sql::Span) -> ExprKind {
+/// Builds an `oid` constant expression for a resolved sequence target.
+fn sequence_oid_literal(oid: u32, span: rusty_sql::Span) -> ExprKind {
     ExprKind::Cast {
         expr: Box::new(Expr {
-            kind: ExprKind::Literal(Literal::Number(value.to_string())),
+            kind: ExprKind::Literal(Literal::Number(oid.to_string())),
             span,
         }),
         type_name: TypeName {
-            words: vec!["bigint".to_owned()],
+            words: vec!["oid".to_owned()],
             modifiers: Vec::new(),
             array_dims: Vec::new(),
             span,
         },
-    }
-}
-
-/// Builds the error raised when `nextval` exhausts a sequence.
-fn sequence_limit_error(sequence: &SequenceMeta, name: &str) -> DbError {
-    if sequence.increment > 0 {
-        DbError::new(
-            "2200H",
-            format!(
-                "nextval: reached maximum value of sequence \"{name}\" ({})",
-                sequence.max_value
-            ),
-        )
-    } else {
-        DbError::new(
-            "2200H",
-            format!(
-                "nextval: reached minimum value of sequence \"{name}\" ({})",
-                sequence.min_value
-            ),
-        )
     }
 }
 
@@ -15832,44 +16197,6 @@ fn sequence_target_from_expr(expr: &Expr) -> Option<SequenceTarget> {
         ExprKind::Cast { expr: inner, .. } | ExprKind::Nested(inner) => {
             sequence_target_from_expr(inner)
         }
-        _ => None,
-    }
-}
-
-/// Whether an expression is built only from constants and operators, so it
-/// can be evaluated once before planning.
-fn is_sequence_constant(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Literal(_) => true,
-        ExprKind::Unary { expr: inner, .. }
-        | ExprKind::Cast { expr: inner, .. }
-        | ExprKind::Nested(inner) => is_sequence_constant(inner),
-        ExprKind::Binary { left, right, .. } => {
-            is_sequence_constant(left) && is_sequence_constant(right)
-        }
-        _ => false,
-    }
-}
-
-/// Extracts a boolean constant from a `setval` flag argument.
-fn sequence_bool_from_expr(expr: &Expr) -> Option<bool> {
-    match &expr.kind {
-        ExprKind::Literal(Literal::Boolean(value)) => Some(*value),
-        ExprKind::Literal(Literal::String(text)) => {
-            match text.trim().to_ascii_lowercase().as_str() {
-                "t" | "true" | "on" | "1" | "yes" | "y" => Some(true),
-                "f" | "false" | "off" | "0" | "no" | "n" => Some(false),
-                _ => None,
-            }
-        }
-        ExprKind::Literal(Literal::Number(text)) => match text.trim() {
-            "0" => Some(false),
-            "1" => Some(true),
-            _ => None,
-        },
-        ExprKind::Cast { expr: inner, .. }
-        | ExprKind::Nested(inner)
-        | ExprKind::Unary { expr: inner, .. } => sequence_bool_from_expr(inner),
         _ => None,
     }
 }

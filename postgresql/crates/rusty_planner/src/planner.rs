@@ -607,6 +607,15 @@ impl<'a> Planner<'a> {
             .map(|column| PlanColumn::new(&column.name, column.type_oid))
             .collect();
         let width = schema_width(&schema).max(1);
+        if reference.self_reference {
+            let scan = Plan::WorkTableScan(WorkTableScanPlan {
+                cte_index: reference.index,
+                name: reference.name.clone(),
+                schema,
+                stats: NodeStats::new(Cost::ZERO, 1.0, width),
+            });
+            return Ok(apply_filters(scan, filters, &self.model));
+        }
         if reference.recursive {
             if let Some(set_op) = &subquery.set_op {
                 let seed = self.plan_select(&set_op.left)?;
@@ -622,7 +631,7 @@ impl<'a> Planner<'a> {
                     seed.startup_cost(),
                     seed.total_cost() + recursive_term.total_cost() * 10.0,
                 );
-                return Ok(Plan::RecursiveUnion(RecursiveUnionPlan {
+                let union = Plan::RecursiveUnion(RecursiveUnionPlan {
                     seed: Box::new(seed),
                     working_table: Box::new(working_table),
                     recursive_term: Box::new(recursive_term),
@@ -630,18 +639,20 @@ impl<'a> Planner<'a> {
                     max_depth: crate::plan::DEFAULT_RECURSION_DEPTH,
                     schema,
                     stats: NodeStats::new(cost, rows, width),
-                }));
+                });
+                return Ok(apply_filters(union, filters, &self.model));
             }
         }
         if reference.materialized {
             let subplan = self.plan_select(subquery)?;
-            return Ok(Plan::CteScan(CteScanPlan {
+            let scan = Plan::CteScan(CteScanPlan {
                 cte_index: reference.index,
                 name: reference.name.clone(),
                 stats: NodeStats::new(subplan.cost(), subplan.rows(), width),
                 schema,
                 subplan: Box::new(subplan),
-            }));
+            });
+            return Ok(apply_filters(scan, filters, &self.model));
         }
         self.subquery_scan(rte, filters)
     }

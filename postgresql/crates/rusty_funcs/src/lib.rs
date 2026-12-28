@@ -152,7 +152,7 @@ mod wal;
 mod xml;
 
 pub use aggregate::{AggregateKind, AggregateState};
-pub use cast::cast;
+pub use cast::{cast, cast_with_typmod};
 pub use error::FuncError;
 pub use function::{FunctionDef, FunctionKind, Implementation, ScalarFn, Volatility, WindowKind};
 pub use introspect::{CatalogIntrospectData, catalog_introspect, set_catalog_introspect, set_catalog_introspect_provider};
@@ -166,6 +166,7 @@ pub use json_query::{
 };
 pub use oid_names::{OID_JSONB_ARRAY, OID_TEXT_ARRAY, type_name};
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};
+pub use sequence::{SequenceProvider, set_sequence_provider};
 pub use stats::{
     DatabaseStat, RelationStat, SessionStat, StatsProvider, StatsSnapshot, set_stats_provider,
     stats_snapshot,

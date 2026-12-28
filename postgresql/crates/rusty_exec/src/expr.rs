@@ -296,6 +296,7 @@ enum ExprKind {
     Cast {
         arg: Box<CompiledExpr>,
         target: u32,
+        typmod: i32,
     },
     BoolAnd(Vec<CompiledExpr>),
     BoolOr(Vec<CompiledExpr>),
@@ -456,10 +457,20 @@ impl CompiledExpr {
                 }
                 Vector::try_from_datums(&out, self.type_oid)
             }
-            ExprKind::Cast { arg, target } => {
+            ExprKind::Cast {
+                arg,
+                target,
+                typmod,
+            } => {
                 let vector = arg.eval(batch)?;
                 let datums: Vec<Datum> = (0..batch.len())
-                    .map(|row| cast(&vector.get(row).unwrap_or(Datum::Null), *target))
+                    .map(|row| {
+                        rusty_funcs::cast_with_typmod(
+                            &vector.get(row).unwrap_or(Datum::Null),
+                            *target,
+                            *typmod,
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(ExecError::Function)?;
                 Vector::try_from_datums(&datums, *target)
@@ -1891,10 +1902,15 @@ impl<'a> ExprCompiler<'a> {
                 OID_BOOL,
                 self.registry(),
             )),
-            Expr::Cast { expr, target_type } => Ok(CompiledExpr::new(
+            Expr::Cast {
+                expr,
+                target_type,
+                typmod,
+            } => Ok(CompiledExpr::new(
                 ExprKind::Cast {
                     arg: Box::new(self.compile(expr)?),
                     target: *target_type,
+                    typmod: *typmod,
                 },
                 *target_type,
                 self.registry(),
