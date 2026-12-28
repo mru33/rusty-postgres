@@ -642,6 +642,11 @@ enum Request {
         user: String,
         reply: SyncSender<Result<Vec<(String, String)>, DbError>>,
     },
+    CheckConnect {
+        database: String,
+        user: String,
+        reply: SyncSender<Result<(), DbError>>,
+    },
 }
 
 /// Action taken for a temporary table at the end of its transaction.
@@ -1234,6 +1239,26 @@ impl Engine {
         reply_rx.recv().map_err(|_| engine_gone())?
     }
 
+    /// Checks that `user` may connect to `database`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `3D000` for an unknown database, `42501` when the role lacks
+    /// `CONNECT`, or a [`DbError`] when the engine is no longer running.
+    pub(crate) fn check_database_connect(
+        &self,
+        database: &str,
+        user: &str,
+    ) -> Result<(), DbError> {
+        let (reply_tx, reply_rx) = sync_channel(0);
+        self.send(Request::CheckConnect {
+            database: database.to_owned(),
+            user: user.to_owned(),
+            reply: reply_tx,
+        })?;
+        reply_rx.recv().map_err(|_| engine_gone())?
+    }
+
     /// Drops the temporary relations of a finished session.
     ///
     /// # Errors
@@ -1653,6 +1678,17 @@ fn engine_loop(requests: Receiver<Request>) {
                 };
                 let _ = reply.send(result);
             }
+            Request::CheckConnect {
+                database,
+                user,
+                reply,
+            } => {
+                let result = match inner.as_ref() {
+                    Some(inner) => inner.check_database_connect(&database, &user),
+                    None => Err(engine_gone()),
+                };
+                let _ = reply.send(result);
+            }
         }
     }
 }
@@ -1672,6 +1708,7 @@ fn describe_statement(
     crate::user_functions::expand_statement(
         &inner.ddl.functions,
         &inner.catalog,
+        "postgres",
         &mut expanded,
         Some(crate::user_functions::ExpandOptions {
             params: Vec::new(),
@@ -3739,6 +3776,7 @@ impl EngineInner {
         if let Err(error) = crate::user_functions::expand_statement(
             &self.ddl.functions,
             &self.catalog,
+            &context.user,
             &mut statement,
             None,
         ) {
@@ -4844,6 +4882,7 @@ impl EngineInner {
             crate::user_functions::expand_statement(
                 &functions,
                 &catalog,
+                user,
                 &mut expanded,
                 Some(crate::user_functions::ExpandOptions {
                     params: params.to_vec(),
@@ -7385,6 +7424,35 @@ impl EngineInner {
             );
         }
         settings
+    }
+
+    /// Checks `CONNECT` privilege for `user` on `database_name`.
+    fn check_database_connect(&self, database_name: &str, user: &str) -> Result<(), DbError> {
+        let database = self.catalog.database(database_name).map_err(|_| {
+            DbError::new(
+                "3D000",
+                format!("database \"{database_name}\" does not exist"),
+            )
+        })?;
+        let Ok(role) = self.catalog.role(user) else {
+            return Ok(());
+        };
+        let allowed = self
+            .catalog
+            .has_privilege(
+                role.oid,
+                ObjectAddress::new(PG_DATABASE_RELATION, database.oid),
+                CatalogPrivilege::Connect,
+            )
+            .unwrap_or(false);
+        if allowed {
+            Ok(())
+        } else {
+            Err(DbError::new(
+                "42501",
+                format!("permission denied for database {}", database.name),
+            ))
+        }
     }
 
     /// Persists engine DDL metadata to `global/ddl.catalog`.
@@ -12626,6 +12694,8 @@ impl EngineInner {
             .map_err(catalog_error)?
             .with_kind(FunctionKind::Aggregate)
             .with_volatility(Volatility::Immutable);
+        let mut entry = entry;
+        entry.acl = default_function_acl(owner);
         self.catalog
             .add_function(entry.clone())
             .map_err(catalog_error)?;
@@ -12641,6 +12711,13 @@ impl EngineInner {
             arg_defaults: Vec::new(),
         };
         self.insert_function_row(&meta, xid, command_id)?;
+        if meta.entry.acl.is_empty() {
+            self.ddl.function_acls.remove(&oid.value());
+        } else {
+            self.ddl
+                .function_acls
+                .insert(oid.value(), meta.entry.acl.to_text());
+        }
         self.ddl.functions.insert(oid.value(), meta);
         self.persist_ddl()?;
         Ok(QueryResult::command("CREATE AGGREGATE"))
@@ -13549,6 +13626,7 @@ impl EngineInner {
         )?;
         let _ = raw;
         self.ddl.functions.remove(&oid);
+        self.ddl.function_acls.remove(&oid);
         let _ = self.catalog.drop_function(Oid::new(oid));
         self.persist_ddl()?;
         Ok(())
@@ -13670,6 +13748,7 @@ impl EngineInner {
             command_id,
         )?;
         self.ddl.databases.remove(&database.oid.value());
+        self.ddl.database_acls.remove(&database.oid.value());
         let _ = self.catalog.drop_database(database.oid);
         self.persist_ddl()?;
         Ok(())
@@ -15212,6 +15291,10 @@ impl EngineInner {
         };
         entry.volatility = volatility;
         entry.strict = strict;
+        entry.acl = existing
+            .as_ref()
+            .map(|existing| existing.acl.clone())
+            .unwrap_or_else(|| default_function_acl(entry.owner));
         let meta = FunctionMeta {
             entry: entry.clone(),
             language,
@@ -15240,6 +15323,13 @@ impl EngineInner {
                 .map_err(catalog_error)?;
         }
         self.insert_function_row(&meta, xid, command_id)?;
+        if meta.entry.acl.is_empty() {
+            self.ddl.function_acls.remove(&oid.value());
+        } else {
+            self.ddl
+                .function_acls
+                .insert(oid.value(), meta.entry.acl.to_text());
+        }
         self.ddl.functions.insert(oid.value(), meta);
         self.persist_ddl()?;
         Ok(QueryResult::command(if create.is_procedure {
@@ -15372,6 +15462,7 @@ impl EngineInner {
                 format!("procedure {name} does not exist"),
             ));
         };
+        crate::user_functions::check_function_privilege(&self.catalog, user, &meta.entry)?;
         let body = meta.body.as_deref().unwrap_or(&meta.entry.source);
         let mut argument_state = SessionState::new(
             GucMap::with_defaults(),
@@ -15407,6 +15498,7 @@ impl EngineInner {
                 crate::user_functions::expand_statement(
                     &self.ddl.functions,
                     &self.catalog,
+                    user,
                     &mut statement,
                     None,
                 )?;
@@ -15503,6 +15595,7 @@ impl EngineInner {
                 ("prolang", Datum::Oid(language_oid)),
                 ("proargnames", arg_names),
                 ("proargmodes", arg_modes),
+                ("proacl", acl_datum(&meta.entry.acl)),
             ],
             xid,
             command_id,
@@ -16134,6 +16227,7 @@ impl EngineInner {
         entry.encoding = encoding;
         entry.allow_connections = allow_connections;
         entry.is_template = is_template;
+        let acl = entry.acl.clone();
         self.catalog.add_database(entry).map_err(catalog_error)?;
         let meta = DatabaseMeta {
             oid: oid.value(),
@@ -16147,7 +16241,7 @@ impl EngineInner {
             connection_limit,
             settings: BTreeMap::new(),
         };
-        self.insert_database_row(&meta, xid, command_id)?;
+        self.insert_database_row(&meta, &acl, xid, command_id)?;
         let _ = template_oid;
         self.ddl.databases.insert(oid.value(), meta);
         self.persist_ddl()?;
@@ -16251,7 +16345,7 @@ impl EngineInner {
         updated.is_template = meta.is_template;
         updated.encoding = meta.encoding;
         self.catalog
-            .replace_database(updated)
+            .replace_database(updated.clone())
             .map_err(catalog_error)?;
         self.delete_system_row_by_oid(
             PG_DATABASE_RELATION,
@@ -16260,7 +16354,7 @@ impl EngineInner {
             xid,
             command_id,
         )?;
-        self.insert_database_row(&meta, xid, command_id)?;
+        self.insert_database_row(&meta, &updated.acl, xid, command_id)?;
         self.ddl.databases.insert(meta.oid, meta);
         self.persist_ddl()?;
         Ok(QueryResult::command("ALTER DATABASE"))
@@ -16269,6 +16363,7 @@ impl EngineInner {
     fn insert_database_row(
         &mut self,
         meta: &DatabaseMeta,
+        acl: &Acl,
         xid: TransactionId,
         command_id: CommandId,
     ) -> Result<(), DbError> {
@@ -16285,6 +16380,7 @@ impl EngineInner {
                 ("datcollate", Datum::Text(meta.collate.clone())),
                 ("datctype", Datum::Text(meta.ctype.clone())),
                 ("datconnlimit", Datum::Int4(meta.connection_limit)),
+                ("datacl", acl_datum(acl)),
             ],
             xid,
             command_id,
@@ -16343,20 +16439,51 @@ impl EngineInner {
         if grant.admin_option || grant.inherit_option.is_some() || grant.set_option.is_some() {
             return Err(DbError::feature_not_supported("GRANT/REVOKE options"));
         }
+        #[derive(Clone, Copy, PartialEq, Eq)]
         enum GrantObjectKind {
             Table,
             Sequence,
             Schema,
+            Function,
+            AllFunctionsInSchema,
+            Database,
+            AllTablesInSchema,
+            AllSequencesInSchema,
         }
         let (privilege_specs, object_names, object_kind) = match &grant.target {
             GrantTarget::Privileges {
                 privileges,
                 objects,
             } => match objects {
-                GrantObjects::Tables(names) => (privileges, names, GrantObjectKind::Table),
-                GrantObjects::Sequences(names) => (privileges, names, GrantObjectKind::Sequence),
-                GrantObjects::Schemas(names) => (privileges, names, GrantObjectKind::Schema),
-                _ => {
+                GrantObjects::Tables(names) => (privileges, names.as_slice(), GrantObjectKind::Table),
+                GrantObjects::Sequences(names) => {
+                    (privileges, names.as_slice(), GrantObjectKind::Sequence)
+                }
+                GrantObjects::Schemas(names) => {
+                    (privileges, names.as_slice(), GrantObjectKind::Schema)
+                }
+                GrantObjects::Functions(names) => {
+                    (privileges, names.as_slice(), GrantObjectKind::Function)
+                }
+                GrantObjects::AllFunctionsInSchema(names) => (
+                    privileges,
+                    names.as_slice(),
+                    GrantObjectKind::AllFunctionsInSchema,
+                ),
+                GrantObjects::Databases(names) => {
+                    (privileges, names.as_slice(), GrantObjectKind::Database)
+                }
+                GrantObjects::AllTablesInSchema(names) => (
+                    privileges,
+                    names.as_slice(),
+                    GrantObjectKind::AllTablesInSchema,
+                ),
+                GrantObjects::AllSequencesInSchema(names) => (
+                    privileges,
+                    names.as_slice(),
+                    GrantObjectKind::AllSequencesInSchema,
+                ),
+                GrantObjects::Types(_) => {
                     return Err(DbError::feature_not_supported(
                         "GRANT/REVOKE object kind",
                     ));
@@ -16412,33 +16539,93 @@ impl EngineInner {
                 "GRANT/REVOKE requires a grantee",
             ));
         }
-        if matches!(object_kind, GrantObjectKind::Schema) {
-            self.grant_revoke_schemas(
-                grant,
-                privilege_specs,
-                object_names,
-                &grantees,
-                grantor,
-                snapshot,
-                xid,
-                command_id,
-            )?;
-            return Ok(QueryResult::command(if grant.revoke {
-                "REVOKE"
-            } else {
-                "GRANT"
-            }));
+        let command_tag = if grant.revoke { "REVOKE" } else { "GRANT" };
+        match object_kind {
+            GrantObjectKind::Schema => {
+                self.grant_revoke_schemas(
+                    grant,
+                    privilege_specs,
+                    object_names,
+                    &grantees,
+                    grantor,
+                    snapshot,
+                    xid,
+                    command_id,
+                )?;
+                return Ok(QueryResult::command(command_tag));
+            }
+            GrantObjectKind::Function | GrantObjectKind::AllFunctionsInSchema => {
+                self.grant_revoke_functions(
+                    grant,
+                    privilege_specs,
+                    object_names,
+                    object_kind == GrantObjectKind::AllFunctionsInSchema,
+                    &grantees,
+                    grantor,
+                    snapshot,
+                    xid,
+                    command_id,
+                )?;
+                return Ok(QueryResult::command(command_tag));
+            }
+            GrantObjectKind::Database => {
+                self.grant_revoke_databases(
+                    grant,
+                    privilege_specs,
+                    object_names,
+                    &grantees,
+                    grantor,
+                    snapshot,
+                    xid,
+                    command_id,
+                )?;
+                return Ok(QueryResult::command(command_tag));
+            }
+            _ => {}
         }
-        let is_sequence = matches!(object_kind, GrantObjectKind::Sequence);
+        let is_sequence = matches!(
+            object_kind,
+            GrantObjectKind::Sequence | GrantObjectKind::AllSequencesInSchema
+        );
 
-        // Resolve relations and column targets before mutating anything.
+        // Resolve target relations and column targets before mutating anything.
+        let mut target_relations: Vec<Relation> = Vec::new();
+        match object_kind {
+            GrantObjectKind::Table | GrantObjectKind::Sequence => {
+                for name in object_names {
+                    target_relations.push(self.resolve_relation(name)?.clone());
+                }
+            }
+            GrantObjectKind::AllTablesInSchema | GrantObjectKind::AllSequencesInSchema => {
+                for name in object_names {
+                    let namespace_oid = self.resolve_grant_schema_oid(name)?;
+                    for relation in self.catalog.relations_in(namespace_oid) {
+                        let matches_kind = if is_sequence {
+                            relation.relkind == RelKind::Sequence
+                        } else {
+                            matches!(
+                                relation.relkind,
+                                RelKind::Table | RelKind::PartitionedTable
+                            )
+                        };
+                        if matches_kind {
+                            target_relations.push(relation.clone());
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err(DbError::feature_not_supported(
+                    "GRANT/REVOKE object kind",
+                ));
+            }
+        }
         #[allow(clippy::type_complexity)]
         let mut plans: Vec<(
             Relation,
             Vec<(CatalogPrivileges, Vec<i16>)>,
-        )> = Vec::with_capacity(object_names.len());
-        for name in object_names {
-            let relation = self.resolve_relation(name)?.clone();
+        )> = Vec::with_capacity(target_relations.len());
+        for relation in target_relations {
             let mut entries: Vec<(CatalogPrivileges, Vec<i16>)> = Vec::new();
             if privilege_specs.is_empty() {
                 entries.push((all_catalog_privileges(is_sequence), Vec::new()));
@@ -16624,6 +16811,254 @@ impl EngineInner {
         }
         self.persist_ddl()?;
         Ok(())
+    }
+
+    /// Executes `GRANT`/`REVOKE` for function and procedure privileges.
+    #[allow(clippy::too_many_arguments)]
+    fn grant_revoke_functions(
+        &mut self,
+        grant: &GrantStmt,
+        privilege_specs: &[GrantPrivilege],
+        object_names: &[ObjectName],
+        all_in_schema: bool,
+        grantees: &[Oid],
+        grantor: Oid,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let mut targets: Vec<FunctionEntry> = Vec::new();
+        if all_in_schema {
+            for name in object_names {
+                let namespace_oid = self.resolve_grant_schema_oid(name)?;
+                targets.extend(
+                    self.catalog
+                        .functions()
+                        .filter(|entry| entry.namespace == namespace_oid)
+                        .cloned(),
+                );
+            }
+        } else {
+            for name in object_names {
+                let function_name = name
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                let namespace_oid = if name.parts.len() == 2 {
+                    let schema_name = &name.parts[0].value;
+                    Some(
+                        self.catalog
+                            .namespace(schema_name)
+                            .map_err(|_| {
+                                DbError::new(
+                                    "3F000",
+                                    format!("schema \"{schema_name}\" does not exist"),
+                                )
+                            })?
+                            .oid,
+                    )
+                } else {
+                    None
+                };
+                let matches: Vec<FunctionEntry> = self
+                    .catalog
+                    .functions()
+                    .filter(|entry| {
+                        entry.name == function_name
+                            && namespace_oid.is_none_or(|namespace| entry.namespace == namespace)
+                    })
+                    .cloned()
+                    .collect();
+                if matches.is_empty() {
+                    let display = name
+                        .parts
+                        .iter()
+                        .map(|part| part.value.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    return Err(DbError::new(
+                        "42704",
+                        format!("function {display} does not exist"),
+                    ));
+                }
+                targets.extend(matches);
+            }
+        }
+        let mut entries: Vec<CatalogPrivileges> = Vec::new();
+        if privilege_specs.is_empty() {
+            entries.push(function_privileges("ALL")?);
+        }
+        for spec in privilege_specs {
+            if !spec.columns.is_empty() {
+                return Err(DbError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    format!("invalid privilege type {} for column privileges", spec.name),
+                ));
+            }
+            entries.push(function_privileges(&spec.name)?);
+        }
+        for entry in targets {
+            let mut updated = entry.clone();
+            for grantee in grantees {
+                for privileges in &entries {
+                    self.apply_acl(&mut updated.acl, *grantee, grantor, *privileges, grant);
+                }
+            }
+            let oid = updated.oid;
+            self.catalog
+                .replace_function(updated.clone())
+                .map_err(catalog_error)?;
+            if let Some(meta) = self.ddl.functions.get_mut(&oid.value()) {
+                meta.entry = updated.clone();
+            }
+            if updated.acl.is_empty() {
+                self.ddl.function_acls.remove(&oid.value());
+            } else {
+                self.ddl
+                    .function_acls
+                    .insert(oid.value(), updated.acl.to_text());
+            }
+            if let Some(meta) = self.ddl.functions.get(&oid.value()).cloned() {
+                self.delete_system_row_by_oid(
+                    PG_PROC_RELATION,
+                    oid.value(),
+                    snapshot,
+                    xid,
+                    command_id,
+                )?;
+                self.insert_function_row(&meta, xid, command_id)?;
+            }
+        }
+        self.persist_ddl()?;
+        Ok(())
+    }
+
+    /// Executes `GRANT`/`REVOKE` for database privileges.
+    #[allow(clippy::too_many_arguments)]
+    fn grant_revoke_databases(
+        &mut self,
+        grant: &GrantStmt,
+        privilege_specs: &[GrantPrivilege],
+        object_names: &[ObjectName],
+        grantees: &[Oid],
+        grantor: Oid,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let mut targets: Vec<DatabaseEntry> = Vec::new();
+        for name in object_names {
+            let database_name = name
+                .parts
+                .last()
+                .map(|part| part.value.clone())
+                .unwrap_or_default();
+            let database = self
+                .catalog
+                .database(&database_name)
+                .map_err(|_| {
+                    DbError::new(
+                        "3D000",
+                        format!("database \"{database_name}\" does not exist"),
+                    )
+                })?
+                .clone();
+            targets.push(database);
+        }
+        let mut entries: Vec<CatalogPrivileges> = Vec::new();
+        if privilege_specs.is_empty() {
+            entries.push(all_database_privileges());
+        }
+        for spec in privilege_specs {
+            if !spec.columns.is_empty() {
+                return Err(DbError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    format!("invalid privilege type {} for column privileges", spec.name),
+                ));
+            }
+            entries.push(database_privileges(&spec.name)?);
+        }
+        for database in targets {
+            let mut updated = database.clone();
+            if updated.acl.is_empty() {
+                updated.acl = default_database_acl(updated.owner);
+            }
+            for grantee in grantees {
+                for privileges in &entries {
+                    self.apply_acl(&mut updated.acl, *grantee, grantor, *privileges, grant);
+                }
+            }
+            let oid = updated.oid;
+            self.catalog
+                .replace_database(updated.clone())
+                .map_err(catalog_error)?;
+            if updated.acl.is_empty() {
+                self.ddl.database_acls.remove(&oid.value());
+            } else {
+                self.ddl
+                    .database_acls
+                    .insert(oid.value(), updated.acl.to_text());
+            }
+            let meta = self.database_meta_for(&updated);
+            self.delete_system_row_by_oid(
+                PG_DATABASE_RELATION,
+                oid.value(),
+                snapshot,
+                xid,
+                command_id,
+            )?;
+            self.insert_database_row(&meta, &updated.acl, xid, command_id)?;
+        }
+        self.persist_ddl()?;
+        Ok(())
+    }
+
+    /// Builds DDL metadata for a database entry that may have been bootstrapped
+    /// rather than created through `CREATE DATABASE`.
+    fn database_meta_for(&self, database: &DatabaseEntry) -> DatabaseMeta {
+        let mut meta = self
+            .ddl
+            .databases
+            .get(&database.oid.value())
+            .cloned()
+            .unwrap_or_else(|| DatabaseMeta {
+                oid: database.oid.value(),
+                name: database.name.clone(),
+                owner: database.owner.value(),
+                encoding: database.encoding,
+                allow_connections: database.allow_connections,
+                is_template: database.is_template,
+                collate: "C".to_owned(),
+                ctype: "C".to_owned(),
+                connection_limit: -1,
+                settings: BTreeMap::new(),
+            });
+        meta.oid = database.oid.value();
+        meta.name = database.name.clone();
+        meta.owner = database.owner.value();
+        meta.encoding = database.encoding;
+        meta.allow_connections = database.allow_connections;
+        meta.is_template = database.is_template;
+        meta
+    }
+
+    /// Resolves a schema name used by `GRANT ... ON ALL ... IN SCHEMA`.
+    fn resolve_grant_schema_oid(&self, name: &ObjectName) -> Result<Oid, DbError> {
+        let schema_name = name
+            .parts
+            .last()
+            .map(|part| part.value.clone())
+            .unwrap_or_default();
+        self.catalog
+            .namespace(&schema_name)
+            .map(|namespace| namespace.oid)
+            .map_err(|_| {
+                DbError::new(
+                    "3F000",
+                    format!("schema \"{schema_name}\" does not exist"),
+                )
+            })
     }
 
     /// Executes `GRANT`/`REVOKE` role membership.
@@ -19038,6 +19473,8 @@ impl EngineInner {
         if self.ddl.acls.is_empty()
             && self.ddl.column_acls.is_empty()
             && self.ddl.namespace_acls.is_empty()
+            && self.ddl.function_acls.is_empty()
+            && self.ddl.database_acls.is_empty()
         {
             return Ok(());
         }
@@ -19087,6 +19524,41 @@ impl EngineInner {
                 command_id,
             )?;
             self.insert_namespace_row(&namespace, xid, command_id)?;
+        }
+        let proc_oids: Vec<u32> = self.ddl.function_acls.keys().copied().collect();
+        for oid_value in proc_oids {
+            let Ok(function) = self.catalog.function_by_oid(Oid::new(oid_value)) else {
+                continue;
+            };
+            let mut meta = match self.ddl.functions.get(&oid_value).cloned() {
+                Some(meta) => meta,
+                None => continue,
+            };
+            meta.entry = function.clone();
+            self.delete_system_row_by_oid(
+                PG_PROC_RELATION,
+                oid_value,
+                &snapshot,
+                xid,
+                command_id,
+            )?;
+            self.insert_function_row(&meta, xid, command_id)?;
+        }
+        let database_oids: Vec<u32> = self.ddl.database_acls.keys().copied().collect();
+        for oid_value in database_oids {
+            let Ok(database) = self.catalog.database_by_oid(Oid::new(oid_value)) else {
+                continue;
+            };
+            let database = database.clone();
+            let meta = self.database_meta_for(&database);
+            self.delete_system_row_by_oid(
+                PG_DATABASE_RELATION,
+                oid_value,
+                &snapshot,
+                xid,
+                command_id,
+            )?;
+            self.insert_database_row(&meta, &database.acl, xid, command_id)?;
         }
         Ok(())
     }
@@ -28078,6 +28550,68 @@ fn schema_privileges(name: &str) -> Result<CatalogPrivileges, DbError> {
     }
 }
 
+/// Maps one parsed privilege name to a function privilege set.
+fn function_privileges(name: &str) -> Result<CatalogPrivileges, DbError> {
+    match name {
+        "ALL" | "EXECUTE" => {
+            Ok(CatalogPrivileges::from_bits(CatalogPrivilege::Execute.bit()))
+        }
+        _ => Err(DbError::new(
+            "0A000",
+            format!("invalid privilege type {name} for function"),
+        )),
+    }
+}
+
+/// All privileges `ALL PRIVILEGES` (or an empty list) expands to on a
+/// database.
+fn all_database_privileges() -> CatalogPrivileges {
+    let mut result = CatalogPrivileges::NONE;
+    result.insert(CatalogPrivilege::Connect);
+    result.insert(CatalogPrivilege::Create);
+    result.insert(CatalogPrivilege::Temporary);
+    result
+}
+
+/// Maps one parsed privilege name to a database privilege set.
+fn database_privileges(name: &str) -> Result<CatalogPrivileges, DbError> {
+    let single =
+        |privilege: CatalogPrivilege| Ok(CatalogPrivileges::from_bits(privilege.bit()));
+    match name {
+        "ALL" => Ok(all_database_privileges()),
+        "CONNECT" => single(CatalogPrivilege::Connect),
+        "CREATE" => single(CatalogPrivilege::Create),
+        "TEMP" | "TEMPORARY" => single(CatalogPrivilege::Temporary),
+        _ => Err(DbError::new(
+            "0A000",
+            format!("invalid privilege type {name} for database"),
+        )),
+    }
+}
+
+/// The default ACL of a newly created function: PUBLIC may execute it.
+fn default_function_acl(grantor: Oid) -> Acl {
+    let mut acl = Acl::default();
+    acl.grant(
+        grantor,
+        ACL_PUBLIC,
+        CatalogPrivileges::from_bits(CatalogPrivilege::Execute.bit()),
+    );
+    acl
+}
+
+/// The default ACL of a database with no explicit `datacl`: the owner has
+/// every privilege and PUBLIC may connect and create temporary tables.
+fn default_database_acl(owner: Oid) -> Acl {
+    let mut acl = Acl::default();
+    acl.grant(owner, owner, all_database_privileges());
+    let mut public = CatalogPrivileges::NONE;
+    public.insert(CatalogPrivilege::Connect);
+    public.insert(CatalogPrivilege::Temporary);
+    acl.grant(owner, ACL_PUBLIC, public);
+    acl
+}
+
 /// All privileges `ALL PRIVILEGES` (or an empty list) expands to.
 fn all_catalog_privileges(is_sequence: bool) -> CatalogPrivileges {
     let privileges: &[CatalogPrivilege] = if is_sequence {
@@ -28767,6 +29301,24 @@ fn apply_rel_acls_to_catalog(catalog: &mut Catalog, ddl: &DdlState) {
         if let Ok(acl) = Acl::parse(text) {
             namespace.acl = acl;
             let _ = catalog.replace_namespace(namespace);
+        }
+    }
+    for (oid, text) in &ddl.function_acls {
+        let Ok(mut function) = catalog.function_by_oid(Oid::new(*oid)).map(Clone::clone) else {
+            continue;
+        };
+        if let Ok(acl) = Acl::parse(text) {
+            function.acl = acl;
+            let _ = catalog.replace_function(function);
+        }
+    }
+    for (oid, text) in &ddl.database_acls {
+        let Ok(mut database) = catalog.database_by_oid(Oid::new(*oid)).map(Clone::clone) else {
+            continue;
+        };
+        if let Ok(acl) = Acl::parse(text) {
+            database.acl = acl;
+            let _ = catalog.replace_database(database);
         }
     }
 }

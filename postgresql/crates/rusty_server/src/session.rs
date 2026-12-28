@@ -376,6 +376,15 @@ pub fn run<Stream: Connection + 'static>(
         return Ok(());
     }
 
+    if let Some(engine) = shared.engine()
+        && let Err(error) = engine.check_database_connect(&database, &user)
+    {
+        let error = error.fatal();
+        let _ = transport.write_all(&error_response(&error.to_fields()));
+        let _ = transport.flush();
+        return Ok(());
+    }
+
     if let Some(encoding) = client_encoding
         && let Err(error) = gucs.set("client_encoding", &encoding, GucSource::Startup)
     {

@@ -433,6 +433,10 @@ pub(crate) struct DdlState {
     pub column_acls: BTreeMap<(u32, i16), String>,
     /// Rendered namespace ACL (`aclitem[]` text) per namespace OID.
     pub namespace_acls: BTreeMap<u32, String>,
+    /// Rendered function ACL (`aclitem[]` text) per function OID.
+    pub function_acls: BTreeMap<u32, String>,
+    /// Rendered database ACL (`aclitem[]` text) per database OID.
+    pub database_acls: BTreeMap<u32, String>,
     /// Object comments keyed by `(classoid, objoid, objsubid)`.
     pub comments: BTreeMap<(u32, u32, i32), String>,
     /// Planner statistics collected by `ANALYZE` per relation OID.
@@ -1079,6 +1083,16 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 let acl = reader.string()?;
                 state.namespace_acls.insert(oid, acl);
             }
+            b'u' => {
+                let oid = reader.u32()?;
+                let acl = reader.string()?;
+                state.function_acls.insert(oid, acl);
+            }
+            b'j' => {
+                let oid = reader.u32()?;
+                let acl = reader.string()?;
+                state.database_acls.insert(oid, acl);
+            }
             b'C' => {
                 let classoid = reader.u32()?;
                 let objoid = reader.u32()?;
@@ -1452,6 +1466,16 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
     }
     for (oid, acl) in &state.namespace_acls {
         put_u8(&mut body, b'J');
+        put_u32(&mut body, *oid);
+        put_str(&mut body, acl);
+    }
+    for (oid, acl) in &state.function_acls {
+        put_u8(&mut body, b'u');
+        put_u32(&mut body, *oid);
+        put_str(&mut body, acl);
+    }
+    for (oid, acl) in &state.database_acls {
+        put_u8(&mut body, b'j');
         put_u32(&mut body, *oid);
         put_str(&mut body, acl);
     }

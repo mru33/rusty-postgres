@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use rusty_catalog::Catalog;
+use rusty_catalog::{Catalog, FunctionEntry, ObjectAddress, PG_PROC_RELATION, Privilege};
 use rusty_sql::ast::{
     Alias, ColumnRef, Expr, ExprKind, FromItem, FromRelation, FunctionArg, FunctionCall,
     GroupByItem, GroupByItemKind, Ident, InsertSource, JoinConstraint, MergeAction, ObjectName,
@@ -73,16 +73,46 @@ pub(crate) struct ExpandOptions<'a> {
 pub(crate) fn expand_statement<'a>(
     functions: &BTreeMap<u32, FunctionMeta>,
     catalog: &Catalog,
+    user: &str,
     statement: &mut Statement,
     options: Option<ExpandOptions<'a>>,
 ) -> Result<(), DbError> {
     let mut expander = Expander {
         functions,
         catalog,
+        user,
         options,
     };
     expander.rewrite_statement_srfs(statement, 0)?;
     walk_statement_mut(statement, &mut |expr| expander.expand_node(expr, 0))
+}
+
+/// Checks that `user` may execute the function `entry`.
+///
+/// Built-in functions are not catalog entries and are not checked here.
+pub(crate) fn check_function_privilege(
+    catalog: &Catalog,
+    user: &str,
+    entry: &FunctionEntry,
+) -> Result<(), DbError> {
+    let Ok(role) = catalog.role(user) else {
+        return Ok(());
+    };
+    let allowed = catalog
+        .has_privilege(
+            role.oid,
+            ObjectAddress::new(PG_PROC_RELATION, entry.oid),
+            Privilege::Execute,
+        )
+        .unwrap_or(false);
+    if allowed {
+        Ok(())
+    } else {
+        Err(DbError::new(
+            "42501",
+            format!("permission denied for function {}", entry.name),
+        ))
+    }
 }
 
 /// Returns whether `statement` calls a user-defined function.
@@ -95,6 +125,7 @@ pub(crate) fn statement_uses_function(
     let expander = Expander {
         functions,
         catalog,
+        user: "",
         options: None,
     };
     let mut found = false;
@@ -112,6 +143,7 @@ pub(crate) fn statement_uses_function(
 struct Expander<'a, 'r> {
     functions: &'a BTreeMap<u32, FunctionMeta>,
     catalog: &'a Catalog,
+    user: &'a str,
     options: Option<ExpandOptions<'r>>,
 }
 
@@ -123,6 +155,7 @@ impl Expander<'_, '_> {
         let Some(meta) = self.lookup(&call.name, call.args.len()) else {
             return Ok(());
         };
+        check_function_privilege(self.catalog, self.user, &meta.entry)?;
         if depth >= MAX_FUNCTION_DEPTH {
             return Err(DbError::new("54001", "stack depth limit exceeded"));
         }
@@ -505,6 +538,7 @@ impl Expander<'_, '_> {
                 let Some((meta, func_call)) = user_srf else {
                     return self.rewrite_expr_srfs(call, depth);
                 };
+                check_function_privilege(self.catalog, self.user, &meta.entry)?;
                 if meta.language.eq_ignore_ascii_case("plpgsql") && self.options.is_none() {
                     // Leave PL/pgSQL set-returning functions untouched until the
                     // pass that has a runtime for them.
