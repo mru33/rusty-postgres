@@ -4023,6 +4023,9 @@ impl EngineInner {
         let mut declared_types: Vec<(i16, u32)> = Vec::new();
         let mut generated_requests: Vec<(i16, String, Expr)> = Vec::new();
         let mut identity_requests: Vec<(i16, String, bool)> = Vec::new();
+        let mut serial_requests: Vec<(i16, String)> = Vec::new();
+        let mut like_generated: Vec<(i16, String)> = Vec::new();
+        let mut like_index_requests: Vec<(String, bool, bool, Vec<String>)> = Vec::new();
         let mut unique_requests: Vec<(String, Vec<rusty_sql::ast::Ident>, bool)> = Vec::new();
         let mut check_requests: Vec<(Option<String>, String, String, Vec<i16>)> = Vec::new();
         let mut foreign_key_requests: Vec<(
@@ -4084,6 +4087,156 @@ impl EngineInner {
                     }
                 }
             }
+            // `LIKE source [INCLUDING ...]` copies columns from each source
+            // before explicitly listed columns. The base copy includes column
+            // names, types, type modifiers and NOT NULL. DEFAULTS, CONSTRAINTS
+            // (CHECK), INDEXES and GENERATED are honored when requested;
+            // comments, statistics, storage, compression and identity are not
+            // copied (there is no engine metadata for them in LIKE).
+            for like in &create.like {
+                let source = self.resolve_relation(&like.source)?.clone();
+                if !matches!(
+                    source.relkind,
+                    RelKind::Table
+                        | RelKind::PartitionedTable
+                        | RelKind::View
+                        | RelKind::MaterializedView
+                        | RelKind::ForeignTable
+                ) {
+                    return Err(DbError::new(
+                        "42809",
+                        format!("\"{}\" is not a table", source.name),
+                    ));
+                }
+                let options = table_like_options(&like.options);
+                let source_attributes: Vec<Attribute> =
+                    source.visible_attributes().cloned().collect();
+                let mut copied_columns: Vec<(i16, i16)> = Vec::new();
+                for source_attribute in &source_attributes {
+                    if attributes
+                        .iter()
+                        .any(|existing| !existing.dropped && existing.name == source_attribute.name)
+                    {
+                        return Err(DbError::new(
+                            "42701",
+                            format!(
+                                "column \"{}\" of relation \"{name}\" already exists",
+                                source_attribute.name
+                            ),
+                        ));
+                    }
+                    let attnum = next_attnum(&attributes);
+                    let mut copy = source_attribute.clone();
+                    copy.attnum = attnum;
+                    if !options.defaults {
+                        copy.default_expr = None;
+                    } else if copy.default_expr.is_none() {
+                        copy.default_expr = self
+                            .ddl
+                            .defaults
+                            .get(&(source.oid.value(), source_attribute.attnum))
+                            .cloned();
+                    }
+                    if let Some(declared) = self
+                        .ddl
+                        .declared_types
+                        .get(&(source.oid.value(), source_attribute.attnum))
+                        .copied()
+                        && declared != 0
+                    {
+                        declared_types.push((attnum, declared));
+                    }
+                    if options.generated
+                        && let Some(expression) = self
+                            .ddl
+                            .generated_columns
+                            .get(&(source.oid.value(), source_attribute.attnum))
+                    {
+                        like_generated.push((attnum, expression.clone()));
+                    }
+                    copied_columns.push((source_attribute.attnum, attnum));
+                    attributes.push(copy);
+                }
+                if options.constraints {
+                    let source_constraints: Vec<rusty_catalog::ConstraintEntry> = self
+                        .catalog
+                        .constraints_on(source.oid)
+                        .filter(|constraint| {
+                            constraint.kind == rusty_catalog::ConstraintKind::Check
+                        })
+                        .cloned()
+                        .collect();
+                    for constraint in source_constraints {
+                        let Some(expression) = constraint.expression.clone() else {
+                            continue;
+                        };
+                        let mut columns = Vec::with_capacity(constraint.columns.len());
+                        let mut names = Vec::with_capacity(constraint.columns.len());
+                        let mut valid = true;
+                        for source_attnum in &constraint.columns {
+                            let Some((_, new_attnum)) = copied_columns
+                                .iter()
+                                .find(|(old, _)| old == source_attnum)
+                            else {
+                                valid = false;
+                                break;
+                            };
+                            columns.push(*new_attnum);
+                            if let Some(attribute) = source_attributes
+                                .iter()
+                                .find(|attribute| attribute.attnum == *source_attnum)
+                            {
+                                names.push(attribute.name.clone());
+                            }
+                        }
+                        if !valid {
+                            continue;
+                        }
+                        let base = if names.is_empty() {
+                            format!("{name}_check")
+                        } else {
+                            format!("{name}_{}_check", names.join("_"))
+                        };
+                        check_requests.push((None, base, expression, columns));
+                    }
+                }
+                if options.indexes {
+                    let source_indexes: Vec<IndexEntry> =
+                        self.catalog.indexes_on(source.oid).cloned().collect();
+                    for index in source_indexes {
+                        // Expression and partial indexes are skipped because
+                        // their expressions/predicates are not copied yet.
+                        if !index.expressions.is_empty()
+                            || index.predicate.is_some()
+                            || index.columns.is_empty()
+                        {
+                            continue;
+                        }
+                        let mut index_columns = Vec::with_capacity(index.columns.len());
+                        let mut valid = true;
+                        for source_attnum in &index.columns {
+                            if let Some(attribute) = source_attributes
+                                .iter()
+                                .find(|attribute| attribute.attnum == *source_attnum)
+                            {
+                                index_columns.push(attribute.name.clone());
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if !valid {
+                            continue;
+                        }
+                        like_index_requests.push((
+                            index.name.clone(),
+                            index.unique,
+                            index.primary,
+                            index_columns,
+                        ));
+                    }
+                }
+            }
             for column in &create.columns {
                 if attributes
                     .iter()
@@ -4097,9 +4250,26 @@ impl EngineInner {
                         ),
                     ));
                 }
+                let serial_oid = serial_type_oid(&column.type_name.words);
+                if serial_oid.is_some()
+                    && column.constraints.iter().any(|constraint| {
+                        matches!(constraint.kind, ColumnConstraintKind::Default(_))
+                    })
+                {
+                    return Err(DbError::new(
+                        "42601",
+                        format!(
+                            "multiple default values specified for column \"{}\" of table \"{name}\"",
+                            column.name.value
+                        ),
+                    ));
+                }
                 let attnum = next_attnum(&attributes);
                 let (mut attribute, declared) =
                     self.build_column_attribute(column, attnum, &name)?;
+                if serial_oid.is_some() {
+                    serial_requests.push((attnum, column.name.value.clone()));
+                }
                 if let Some(declared_oid) = declared {
                     if let Some(meta) = self.ddl.types.get(&declared_oid) {
                         if meta.kind == UserTypeKind::Domain {
@@ -4207,7 +4377,7 @@ impl EngineInner {
                         format!("identity column \"{column_name}\" is missing"),
                     )
                 })?;
-            let default = self.create_identity_sequence(
+            let default = self.create_owned_column_sequence(
                 namespace,
                 &name,
                 column_name,
@@ -4220,6 +4390,30 @@ impl EngineInner {
             )?;
             attribute.default_expr = Some(default);
             self.ddl.identity_columns.insert((oid.value(), *attnum), *always);
+        }
+
+        for (attnum, column_name) in &serial_requests {
+            let attribute = attributes
+                .iter_mut()
+                .find(|attribute| attribute.attnum == *attnum)
+                .ok_or_else(|| {
+                    DbError::new(
+                        sqlstate::INTERNAL_ERROR,
+                        format!("serial column \"{column_name}\" is missing"),
+                    )
+                })?;
+            let default = self.create_owned_column_sequence(
+                namespace,
+                &name,
+                column_name,
+                owner,
+                oid,
+                *attnum,
+                attribute.type_oid.value(),
+                xid,
+                command_id,
+            )?;
+            attribute.default_expr = Some(default);
         }
 
         for constraint in &create.constraints {
@@ -4366,6 +4560,11 @@ impl EngineInner {
                 rusty_sql::deparse_expr(expression),
             );
         }
+        for (attnum, expression) in &like_generated {
+            self.ddl
+                .generated_columns
+                .insert((oid.value(), *attnum), expression.clone());
+        }
         for (explicit, base_name, expression, columns) in check_requests {
             let constraint_name = match explicit {
                 Some(explicit) => {
@@ -4489,6 +4688,54 @@ impl EngineInner {
                     .find(|index| index.entry.relation == oid && index.entry.name == lookup_name)
             {
                 index.entry.primary = true;
+            }
+        }
+        for (base_name, unique, primary, columns) in like_index_requests {
+            let mut index_name = base_name.clone();
+            let mut suffix = 1u32;
+            while self
+                .indexes
+                .values()
+                .any(|index| index.entry.name == index_name)
+                || self.catalog.relation_in(namespace, &index_name).is_ok()
+                || self
+                    .catalog
+                    .constraints_on(oid)
+                    .any(|constraint| constraint.name == index_name)
+            {
+                index_name = format!("{base_name}{suffix}");
+                suffix += 1;
+            }
+            let idents: Vec<rusty_sql::ast::Ident> = columns
+                .iter()
+                .map(|column| rusty_sql::ast::Ident {
+                    value: column.clone(),
+                    quoted: false,
+                    span: create.span,
+                })
+                .collect();
+            let snapshot = self.snapshot(command_id);
+            self.create_column_index(
+                &create.name,
+                index_name.clone(),
+                unique,
+                &idents,
+                &snapshot,
+                xid,
+                command_id,
+            )?;
+            if primary
+                && let Some(index) = self
+                    .indexes
+                    .values_mut()
+                    .find(|index| index.entry.relation == oid && index.entry.name == index_name)
+            {
+                index.entry.primary = true;
+                let updated_entry = index.entry.clone();
+                let _ = self.catalog.drop_index(updated_entry.oid);
+                self.catalog
+                    .add_index(updated_entry)
+                    .map_err(catalog_error)?;
             }
         }
         let has_foreign_keys = !foreign_key_requests.is_empty();
@@ -4624,9 +4871,16 @@ impl EngineInner {
         attnum: i16,
         _relation_name: &str,
     ) -> Result<(Attribute, Option<u32>), DbError> {
-        let (declared_oid, exec_oid) = self.resolve_declared_type(&column.type_name.words)?;
+        let serial_oid = serial_type_oid(&column.type_name.words);
+        let (declared_oid, exec_oid) = match serial_oid {
+            Some(type_oid) => (type_oid, type_oid),
+            None => self.resolve_declared_type(&column.type_name.words)?,
+        };
         let mut attribute = Attribute::new(&column.name.value, Oid::new(exec_oid), attnum)
             .map_err(catalog_error)?;
+        if serial_oid.is_some() {
+            attribute.not_null = true;
+        }
         let mut declared = None;
         if declared_oid != exec_oid {
             declared = Some(declared_oid);
@@ -8476,6 +8730,20 @@ impl EngineInner {
                             }
                         }
                     }
+                    let serial_oid = serial_type_oid(&column.type_name.words);
+                    if serial_oid.is_some()
+                        && column.constraints.iter().any(|constraint| {
+                            matches!(constraint.kind, ColumnConstraintKind::Default(_))
+                        })
+                    {
+                        return Err(DbError::new(
+                            "42601",
+                            format!(
+                                "multiple default values specified for column \"{}\" of table \"{}\"",
+                                column.name.value, relation.name
+                            ),
+                        ));
+                    }
                     let mut generated_expression: Option<String> = None;
                     let mut identity_always: Option<bool> = None;
                     for constraint in &column.constraints {
@@ -8515,7 +8783,7 @@ impl EngineInner {
                                     Some(rusty_sql::deparse_expr(expr));
                             }
                             ColumnConstraintKind::Identity { always } => {
-                                let default = self.create_identity_sequence(
+                                let default = self.create_owned_column_sequence(
                                     relation.namespace,
                                     &relation.name,
                                     &column.name.value,
@@ -8532,6 +8800,20 @@ impl EngineInner {
                             _ => {}
                         }
                     }
+                    if serial_oid.is_some() {
+                        let default = self.create_owned_column_sequence(
+                            relation.namespace,
+                            &relation.name,
+                            &column.name.value,
+                            relation.owner,
+                            oid,
+                            attnum,
+                            attribute.type_oid.value(),
+                            xid,
+                            command_id,
+                        )?;
+                        attribute.default_expr = Some(default);
+                    }
                     if attribute.not_null
                         && generated_expression.is_none()
                         && self.relation_has_rows(oid, snapshot, xid)?
@@ -8545,19 +8827,24 @@ impl EngineInner {
                             ),
                         ));
                     }
-                    let mut unique_request = None;
+                    let mut unique_requests: Vec<(Option<String>, bool)> = Vec::new();
                     let mut check_requests: Vec<(Option<String>, String, String)> = Vec::new();
+                    let mut reference_requests: Vec<(
+                        Option<String>,
+                        String,
+                        rusty_sql::ast::Reference,
+                    )> = Vec::new();
                     for constraint in &column.constraints {
                         match &constraint.kind {
                             ColumnConstraintKind::PrimaryKey => {
-                                unique_request = Some((
-                                    format!("{}_{}_pkey", relation.name, column.name.value),
+                                unique_requests.push((
+                                    constraint.name.as_ref().map(|name| name.value.clone()),
                                     true,
                                 ));
                             }
                             ColumnConstraintKind::Unique => {
-                                unique_request = Some((
-                                    format!("{}_{}_key", relation.name, column.name.value),
+                                unique_requests.push((
+                                    constraint.name.as_ref().map(|name| name.value.clone()),
                                     false,
                                 ));
                             }
@@ -8566,6 +8853,13 @@ impl EngineInner {
                                     constraint.name.as_ref().map(|name| name.value.clone()),
                                     format!("{}_{}_check", relation.name, column.name.value),
                                     rusty_sql::deparse_expr(expression),
+                                ));
+                            }
+                            ColumnConstraintKind::References(reference) => {
+                                reference_requests.push((
+                                    constraint.name.as_ref().map(|name| name.value.clone()),
+                                    format!("{}_{}_fkey", relation.name, column.name.value),
+                                    reference.clone(),
                                 ));
                             }
                             _ => {}
@@ -8615,14 +8909,25 @@ impl EngineInner {
                             command_id,
                         )?;
                     }
-                    if let Some((index_name, unique)) = unique_request {
+                    // The rewritten rows carry the current command id, so
+                    // validation must use a snapshot that takes effect after it.
+                    let constraint_snapshot = self.snapshot(CommandId::from_u32(
+                        command_id.as_u32().saturating_add(1),
+                    ));
+                    for (explicit, primary) in unique_requests {
+                        let updated = self
+                            .catalog
+                            .relation_by_oid(oid)
+                            .map_err(catalog_error)?
+                            .clone();
                         let columns = vec![column.name.clone()];
-                        self.create_column_index(
+                        self.add_index_constraint(
+                            &updated,
                             &alter.table,
-                            index_name,
-                            unique,
+                            explicit.as_deref(),
                             &columns,
-                            snapshot,
+                            primary,
+                            &constraint_snapshot,
                             xid,
                             command_id,
                         )?;
@@ -8650,7 +8955,8 @@ impl EngineInner {
                             .visible_attributes()
                             .map(|attribute| attribute.name.clone())
                             .collect();
-                        let rows = self.relation_rows_for_index(oid, snapshot, xid)?;
+                        let rows =
+                            self.relation_rows_for_index(oid, &constraint_snapshot, xid)?;
                         for (values, _, _) in &rows {
                             if !evaluate_check_expression(
                                 &expression_text,
@@ -8670,6 +8976,50 @@ impl EngineInner {
                             &constraint_name,
                             &expression_text,
                             vec![attribute.attnum],
+                            xid,
+                            command_id,
+                        )?;
+                    }
+                    for (explicit, base_name, reference) in reference_requests {
+                        let constraint_name = match explicit {
+                            Some(explicit) => {
+                                if self
+                                    .catalog
+                                    .constraints_on(oid)
+                                    .any(|existing| existing.name == explicit)
+                                {
+                                    return Err(constraint_exists(&explicit, &relation.name));
+                                }
+                                explicit
+                            }
+                            None => self.choose_constraint_name(oid, &base_name),
+                        };
+                        let local_columns = vec![attribute.attnum];
+                        let (referenced_oid, referenced_columns) = self
+                            .resolve_foreign_key_target(
+                                oid,
+                                &local_columns,
+                                &reference,
+                                &constraint_name,
+                            )?;
+                        self.validate_foreign_key_existing(
+                            oid,
+                            &local_columns,
+                            referenced_oid,
+                            &referenced_columns,
+                            &constraint_name,
+                            &constraint_snapshot,
+                            xid,
+                        )?;
+                        self.add_foreign_key_constraint(
+                            oid,
+                            relation.namespace,
+                            &constraint_name,
+                            local_columns,
+                            referenced_oid,
+                            referenced_columns,
+                            reference_action(reference.on_delete),
+                            reference_action(reference.on_update),
                             xid,
                             command_id,
                         )?;
@@ -9493,6 +9843,84 @@ impl EngineInner {
         Ok(())
     }
 
+    /// Evaluates a column default while rewriting existing rows during
+    /// `ALTER TABLE ... ADD COLUMN`. Constant defaults use the regular path;
+    /// sequence defaults (`nextval(...)`) are resolved and evaluated through
+    /// the sequence runtime so a newly added serial/identity column gets a
+    /// distinct value for every existing row.
+    fn eval_column_default(&mut self, default: &str) -> Result<Datum, DbError> {
+        if let Ok(value) = eval_constant_expr(default) {
+            return Ok(value);
+        }
+        let statements = rusty_sql::parse_sql(&format!("SELECT {default}")).map_err(|error| {
+            DbError::new(
+                sqlstate::SYNTAX_ERROR,
+                format!("invalid expression \"{default}\": {}", error.message),
+            )
+        })?;
+        let Some(statement) = statements.first() else {
+            return eval_constant_expr(default);
+        };
+        let rewritten = self.rewrite_sequence_statement(statement, 0)?;
+        let Statement::Select(select) = rewritten else {
+            return eval_constant_expr(default);
+        };
+        let SelectBody::Simple(simple) = select.body else {
+            return eval_constant_expr(default);
+        };
+        let Some(item) = simple.targets.into_iter().next() else {
+            return eval_constant_expr(default);
+        };
+        let rusty_sql::ast::SelectItemKind::Expr(expr) = item.kind else {
+            return eval_constant_expr(default);
+        };
+        let runtime = Arc::new(Mutex::new(SequenceRuntime {
+            sequences: self.ddl.sequences.clone(),
+            names: self
+                .catalog
+                .relations()
+                .filter(|relation| relation.relkind == RelKind::Sequence)
+                .map(|relation| (relation.oid.value(), relation.name.clone()))
+                .collect(),
+            sessions: self.sequence_sessions.clone(),
+            session_id: 0,
+            dirty: false,
+        }));
+        let provider_runtime = Arc::clone(&runtime);
+        let provider: rusty_funcs::SequenceProvider = Arc::new(move |name, args| {
+            provider_runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .call(name, args)
+        });
+        rusty_funcs::set_sequence_provider(Some(provider));
+        let state = SessionState::new(
+            GucMap::with_defaults(),
+            "postgres".to_owned(),
+            "postgres".to_owned(),
+            0,
+            0,
+        );
+        let result = crate::exec::eval_expr(&state, &expr);
+        rusty_funcs::set_sequence_provider(None);
+        let (sequences, sessions, dirty) = {
+            let guard = runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard.sequences.clone(),
+                guard.sessions.clone(),
+                guard.dirty,
+            )
+        };
+        self.sequence_sessions = sessions;
+        if dirty {
+            self.ddl.sequences = sequences;
+            self.persist_ddl()?;
+        }
+        result.map(|value| value.datum)
+    }
+
     /// Rewrites a relation's storage according to `new_relation`, optional
     /// per-column casts, and rebuilds its indexes.
     #[allow(clippy::too_many_arguments)]
@@ -9533,7 +9961,8 @@ impl EngineInner {
                     }
                     row.push(value);
                 } else if let Some(default) = &attribute.default_expr {
-                    row.push(eval_constant_expr(default)?);
+                    let default = default.clone();
+                    row.push(self.eval_column_default(&default)?);
                 } else {
                     row.push(Datum::Null);
                 }
@@ -14818,10 +15247,10 @@ impl EngineInner {
         Ok(oid)
     }
 
-    /// Creates the implicit sequence of an identity column and returns the
-    /// default expression text for the column.
+    /// Creates the implicit sequence owned by a column (identity or serial)
+    /// and returns the default expression text for the column.
     #[allow(clippy::too_many_arguments)]
-    fn create_identity_sequence(
+    fn create_owned_column_sequence(
         &mut self,
         namespace: Oid,
         table_name: &str,
@@ -19142,6 +19571,63 @@ fn constraint_name(kind: &ColumnConstraintKind) -> &'static str {
         ColumnConstraintKind::Collate(_) => "COLLATE",
         ColumnConstraintKind::Identity { .. } => "IDENTITY",
         ColumnConstraintKind::Generated { .. } => "GENERATED",
+    }
+}
+
+/// Options requested by a `CREATE TABLE ... (LIKE source ...)` clause.
+#[derive(Clone, Copy, Default)]
+struct TableLikeOptions {
+    /// Copy column defaults.
+    defaults: bool,
+    /// Copy CHECK constraints.
+    constraints: bool,
+    /// Copy indexes.
+    indexes: bool,
+    /// Copy generated column expressions.
+    generated: bool,
+}
+
+/// Parses the `INCLUDING`/`EXCLUDING` options of a `LIKE` clause.
+fn table_like_options(options: &[String]) -> TableLikeOptions {
+    let mut flags = TableLikeOptions::default();
+    for option in options {
+        let mut parts = option.split_whitespace();
+        let action = parts.next().unwrap_or_default().to_ascii_uppercase();
+        let what = parts.next().unwrap_or_default().to_ascii_uppercase();
+        let include = match action.as_str() {
+            "INCLUDING" => true,
+            "EXCLUDING" => false,
+            _ => continue,
+        };
+        match what.as_str() {
+            "ALL" => {
+                flags.defaults = include;
+                flags.constraints = include;
+                flags.indexes = include;
+                flags.generated = include;
+            }
+            "DEFAULTS" => flags.defaults = include,
+            "CONSTRAINTS" => flags.constraints = include,
+            "INDEXES" => flags.indexes = include,
+            "GENERATED" => flags.generated = include,
+            // COMMENTS, COMPRESSION, STATISTICS and STORAGE have no engine
+            // metadata to copy.
+            _ => {}
+        }
+    }
+    flags
+}
+
+/// Maps a serial pseudo-type name to the integer type OID it expands to.
+fn serial_type_oid(words: &[String]) -> Option<u32> {
+    if words.len() != 1 {
+        return None;
+    }
+    match words[0].to_ascii_lowercase().as_str() {
+        "serial" | "serial4" => Some(oid::OID_INT4),
+        "bigserial" | "serial8" => Some(oid::OID_INT8),
+        "smallserial" | "serial2" => Some(oid::OID_INT2),
+        _ => None,
     }
 }
 
