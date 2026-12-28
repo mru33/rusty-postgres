@@ -900,6 +900,217 @@ pub fn render_expr(expr: &Expr) -> String {
     }
 }
 
+/// Actual execution statistics included by JSON `EXPLAIN ANALYZE`.
+#[derive(Debug, Clone, Copy)]
+pub struct ExplainActuals {
+    /// Number of rows produced by the statement.
+    pub actual_rows: usize,
+    /// Execution time in milliseconds.
+    pub execution_ms: f64,
+    /// Planning time in milliseconds.
+    pub planning_ms: f64,
+}
+
+/// Renders a plan as PostgreSQL `EXPLAIN (FORMAT JSON)` output.
+#[must_use]
+pub fn explain_json(plan: &Plan) -> String {
+    explain_json_with_options(plan, false, None)
+}
+
+/// Renders a plan as PostgreSQL `EXPLAIN (FORMAT JSON)` output, optionally
+/// including verbose output and `ANALYZE` statistics.
+#[must_use]
+pub fn explain_json_with_options(
+    plan: &Plan,
+    verbose: bool,
+    actuals: Option<ExplainActuals>,
+) -> String {
+    let mut out = String::from("[\n  {\n    \"Plan\": ");
+    render_json_node(plan, verbose, actuals, None, 4, &mut out);
+    if let Some(actual) = actuals {
+        let _ = write!(
+            out,
+            ",\n    \"Planning Time\": {:.3},\n    \"Execution Time\": {:.3}",
+            actual.planning_ms, actual.execution_ms
+        );
+    }
+    out.push_str("\n  }\n]");
+    out
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            character if (character as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", character as u32);
+            }
+            character => out.push(character),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn render_json_node(
+    plan: &Plan,
+    verbose: bool,
+    actuals: Option<ExplainActuals>,
+    parent_relationship: Option<&str>,
+    indent: usize,
+    out: &mut String,
+) {
+    let pad = " ".repeat(indent + 2);
+    let mut fields: Vec<(String, String)> = Vec::new();
+    if let Some(relationship) = parent_relationship {
+        fields.push((
+            "Parent Relationship".to_owned(),
+            json_string(relationship),
+        ));
+    }
+    fields.push(("Node Type".to_owned(), json_string(plan.node_name())));
+    match plan {
+        Plan::SeqScan(node) => {
+            fields.push(("Relation Name".to_owned(), json_string(&node.relation_name)));
+            fields.push(("Alias".to_owned(), json_string(&node.alias)));
+            if node.parallel_aware {
+                fields.push(("Parallel Aware".to_owned(), "true".to_owned()));
+            }
+        }
+        Plan::IndexScan(node) => {
+            fields.push(("Relation Name".to_owned(), json_string(&node.relation_name)));
+            fields.push(("Alias".to_owned(), json_string(&node.alias)));
+            fields.push(("Index Name".to_owned(), json_string(&node.index_name)));
+        }
+        Plan::IndexOnlyScan(node) => {
+            fields.push(("Relation Name".to_owned(), json_string(&node.relation_name)));
+            fields.push(("Alias".to_owned(), json_string(&node.alias)));
+            fields.push(("Index Name".to_owned(), json_string(&node.index_name)));
+        }
+        Plan::BitmapIndexScan(node) => {
+            fields.push(("Index Name".to_owned(), json_string(&node.index_name)));
+        }
+        Plan::BitmapHeapScan(node) => {
+            fields.push(("Relation Name".to_owned(), json_string(&node.relation_name)));
+            fields.push(("Alias".to_owned(), json_string(&node.alias)));
+        }
+        Plan::SubqueryScan(node) => {
+            fields.push(("Alias".to_owned(), json_string(&node.alias)));
+        }
+        Plan::CteScan(node) => {
+            fields.push(("CTE Name".to_owned(), json_string(&node.name)));
+        }
+        Plan::WorkTableScan(node) => {
+            fields.push(("CTE Name".to_owned(), json_string(&node.name)));
+        }
+        Plan::FunctionScan(node) => {
+            fields.push(("Function Name".to_owned(), json_string(&node.alias)));
+        }
+        Plan::Insert(node) => {
+            fields.push(("Operation".to_owned(), json_string("Insert")));
+            fields.push(("Relation Name".to_owned(), json_string(&node.relation_name)));
+        }
+        Plan::Update(node) => {
+            fields.push(("Operation".to_owned(), json_string("Update")));
+            fields.push(("Relation Name".to_owned(), json_string(&node.relation_name)));
+        }
+        Plan::Delete(node) => {
+            fields.push(("Operation".to_owned(), json_string("Delete")));
+            fields.push(("Relation Name".to_owned(), json_string(&node.relation_name)));
+        }
+        Plan::Merge(node) => {
+            fields.push(("Operation".to_owned(), json_string("Merge")));
+            fields.push(("Relation Name".to_owned(), json_string(&node.relation_name)));
+        }
+        _ => {}
+    }
+    fields.push((
+        "Startup Cost".to_owned(),
+        format!("{:.2}", plan.startup_cost()),
+    ));
+    fields.push((
+        "Total Cost".to_owned(),
+        format!("{:.2}", plan.total_cost()),
+    ));
+    fields.push(("Plan Rows".to_owned(), format_rows(plan.rows())));
+    fields.push(("Plan Width".to_owned(), plan.width().to_string()));
+    if verbose {
+        let output = plan
+            .schema()
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !output.is_empty() {
+            fields.push(("Output".to_owned(), json_string(&output)));
+        }
+    }
+    for detail in node_details(plan) {
+        if let Some((key, value)) = detail.split_once(": ") {
+            fields.push((key.to_owned(), json_string(value)));
+        } else {
+            fields.push((detail, "true".to_owned()));
+        }
+    }
+    if let Some(actual) = actuals {
+        fields.push(("Actual Rows".to_owned(), actual.actual_rows.to_string()));
+        fields.push(("Actual Loops".to_owned(), "1".to_owned()));
+        fields.push(("Actual Time".to_owned(), format!("{:.3}", actual.execution_ms)));
+        fields.push(("Actual Startup Time".to_owned(), format!("{:.3}", actual.execution_ms)));
+        fields.push(("Actual Total Time".to_owned(), format!("{:.3}", actual.execution_ms)));
+    }
+
+    out.push_str("{\n");
+    for (index, (key, value)) in fields.iter().enumerate() {
+        if index > 0 {
+            out.push_str(",\n");
+        }
+        let _ = write!(out, "{pad}{}: {value}", json_string(key));
+    }
+    let children = plan.children();
+    if !children.is_empty() {
+        if !fields.is_empty() {
+            out.push_str(",\n");
+        }
+        let _ = write!(out, "{pad}\"Plans\": [\n");
+        for (index, child) in children.iter().enumerate() {
+            if index > 0 {
+                out.push_str(",\n");
+            }
+            let relationship = match plan {
+                Plan::HashJoin(_) | Plan::MergeJoin(_) | Plan::NestedLoopJoin(_) => {
+                    if index == 0 {
+                        "Outer"
+                    } else {
+                        "Inner"
+                    }
+                }
+                Plan::SetOp(_) | Plan::Append(_) => "Member",
+                Plan::InitPlan(_) => "InitPlan",
+                Plan::SubPlan(_) => "SubPlan",
+                _ => "Outer",
+            };
+            out.push_str(&" ".repeat(indent + 4));
+            render_json_node(
+                child,
+                verbose,
+                None,
+                Some(relationship),
+                indent + 4,
+                out,
+            );
+        }
+        let _ = write!(out, "\n{pad}]");
+    }
+    let _ = write!(out, "\n{}}}", " ".repeat(indent));
+}
+
 fn render_const(constant: &crate::query::Const) -> String {
     use crate::query::ConstValue;
     match &constant.value {

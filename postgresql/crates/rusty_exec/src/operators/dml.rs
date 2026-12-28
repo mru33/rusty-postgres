@@ -25,6 +25,18 @@ use crate::index::Tid;
 use crate::provider::{TableProvider, TableSink};
 use crate::vector::Batch;
 
+/// Builds the layout `RETURNING` expressions are evaluated against: two
+/// consecutive copies of the target relation. Index 1 is the row unqualified
+/// references denote (`NEW` for `INSERT`/`UPDATE`, `OLD` for `DELETE`) and
+/// index 2 is the other row.
+fn returning_layout(schema: &[PlanColumn], default_new: bool) -> Layout {
+    if default_new {
+        Layout::concat(&Layout::from_scan(2, schema), &Layout::from_scan(1, schema))
+    } else {
+        Layout::concat(&Layout::from_scan(1, schema), &Layout::from_scan(2, schema))
+    }
+}
+
 /// Builds the output schema of a `RETURNING` list.
 fn returning_schema(entries: &[TargetEntry]) -> Vec<PlanColumn> {
     entries
@@ -180,19 +192,33 @@ impl InsertNode {
 
     /// Inserts one source batch, resolving conflicts when requested.
     fn apply(&mut self, batch: Batch) -> Result<Vec<Batch>, ExecError> {
-        let stored = if self.on_conflict.is_none() {
+        let combined = if self.on_conflict.is_none() {
             let mut rows = Vec::with_capacity(batch.len());
             for row in batch.rows() {
                 rows.push(self.full_row(&row)?);
             }
-            self.sink.borrow_mut().insert(&rows)?
+            let stored = self.sink.borrow_mut().insert(&rows)?;
+            let old = vec![Datum::Null; self.sink_types.len()];
+            stored
+                .into_iter()
+                .map(|new| {
+                    let mut row = old.clone();
+                    row.extend(new);
+                    row
+                })
+                .collect()
         } else {
             self.apply_conflict(batch)?
         };
         if self.returning.is_empty() {
             return Ok(Vec::new());
         }
-        project_returning(&self.returning, &stored, &self.sink_types, self.batch_size)
+        project_returning(
+            &self.returning,
+            &combined,
+            &self.combined_types,
+            self.batch_size,
+        )
     }
 
     /// Inserts one source batch with `ON CONFLICT` handling.
@@ -272,7 +298,9 @@ impl InsertNode {
                         if let Some(rows) = &mut self.conflict_rows {
                             rows[index].row = stored.clone();
                         }
-                        stored_rows.push(stored);
+                        let mut combined = existing;
+                        combined.extend(stored);
+                        stored_rows.push(combined);
                     }
                 },
                 None => {
@@ -286,7 +314,9 @@ impl InsertNode {
                         });
                     }
                     self.affected.insert(index);
-                    stored_rows.push(stored_row);
+                    let mut combined = vec![Datum::Null; self.sink_types.len()];
+                    combined.extend(stored_row);
+                    stored_rows.push(combined);
                 }
             }
         }
@@ -334,10 +364,10 @@ struct UpdateNode {
     input: Box<dyn ExecNode>,
     sink: Rc<RefCell<dyn TableSink>>,
     sink_schema: Vec<PlanColumn>,
-    sink_types: Vec<u32>,
     target_indices: Vec<usize>,
     assignments: Vec<(usize, Option<CompiledExpr>)>,
     returning: Vec<CompiledExpr>,
+    combined_types: Vec<u32>,
     pending: VecDeque<Batch>,
     seen: HashSet<Tid>,
     finished: bool,
@@ -383,7 +413,9 @@ impl UpdateNode {
                 Some(tid) => self.sink.borrow_mut().update_at(tid, &old, new)?,
                 None => self.sink.borrow_mut().update(&old, new)?,
             };
-            stored_rows.push(stored);
+            let mut combined = old;
+            combined.extend(stored);
+            stored_rows.push(combined);
         }
         if self.returning.is_empty() {
             return Ok(Vec::new());
@@ -391,7 +423,7 @@ impl UpdateNode {
         project_returning(
             &self.returning,
             &stored_rows,
-            &self.sink_types,
+            &self.combined_types,
             self.batch_size,
         )
     }
@@ -439,6 +471,7 @@ struct DeleteNode {
     sink_types: Vec<u32>,
     target_indices: Vec<usize>,
     returning: Vec<CompiledExpr>,
+    combined_types: Vec<u32>,
     pending: VecDeque<Batch>,
     seen: HashSet<Tid>,
     finished: bool,
@@ -466,7 +499,9 @@ impl DeleteNode {
                 Some(tid) => self.sink.borrow_mut().delete_at(tid, &target)?,
                 None => self.sink.borrow_mut().delete(&target)?,
             };
-            deleted_rows.push(deleted);
+            let mut combined = deleted;
+            combined.extend(vec![Datum::Null; self.sink_types.len()]);
+            deleted_rows.push(combined);
         }
         if self.returning.is_empty() {
             return Ok(Vec::new());
@@ -474,7 +509,7 @@ impl DeleteNode {
         project_returning(
             &self.returning,
             &deleted_rows,
-            &self.sink_types,
+            &self.combined_types,
             self.batch_size,
         )
     }
@@ -559,7 +594,7 @@ pub(crate) fn compile_insert(
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let returning_layout = Layout::from_relation(&schema);
+    let returning_layout = returning_layout(&schema, true);
     let returning = node
         .returning
         .iter()
@@ -701,22 +736,24 @@ pub(crate) fn compile_update(
             Ok((column, expression))
         })
         .collect::<Result<Vec<_>, ExecError>>()?;
-    let returning_layout = Layout::from_relation(&schema);
+    let returning_layout = returning_layout(&schema, true);
     let returning = node
         .returning
         .iter()
         .map(|entry| compiler.expr(&returning_layout, &entry.expr))
         .collect::<Result<Vec<_>, _>>()?;
-    let sink_types = schema.iter().map(|column| column.type_oid).collect();
+    let sink_types: Vec<u32> = schema.iter().map(|column| column.type_oid).collect();
+    let mut combined_types = sink_types.clone();
+    combined_types.extend(sink_types.iter().copied());
     Ok(Box::new(UpdateNode {
         schema: returning_schema(&node.returning),
         input,
         sink,
         sink_schema: schema,
-        sink_types,
         target_indices: indices,
         assignments,
         returning,
+        combined_types,
         pending: VecDeque::new(),
         seen: HashSet::new(),
         finished: false,
@@ -734,13 +771,15 @@ pub(crate) fn compile_delete(
     let sink = compiler.sink(node.relation_oid)?;
     let schema = sink_schema(&sink);
     let indices = target_indices(&schema, &input_layout)?;
-    let returning_layout = Layout::from_relation(&schema);
+    let returning_layout = returning_layout(&schema, false);
     let returning = node
         .returning
         .iter()
         .map(|entry| compiler.expr(&returning_layout, &entry.expr))
         .collect::<Result<Vec<_>, _>>()?;
-    let sink_types = schema.iter().map(|column| column.type_oid).collect();
+    let sink_types: Vec<u32> = schema.iter().map(|column| column.type_oid).collect();
+    let mut combined_types = sink_types.clone();
+    combined_types.extend(sink_types.iter().copied());
     Ok(Box::new(DeleteNode {
         schema: returning_schema(&node.returning),
         input,
@@ -748,6 +787,7 @@ pub(crate) fn compile_delete(
         sink_types,
         target_indices: indices,
         returning,
+        combined_types,
         pending: VecDeque::new(),
         seen: HashSet::new(),
         finished: false,
