@@ -105,6 +105,7 @@
 
 mod advisory;
 mod aggregate;
+mod aggregate_support;
 mod arg_names;
 mod arithmetic;
 mod array;
