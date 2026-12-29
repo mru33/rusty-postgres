@@ -44,6 +44,8 @@ mod case_tables;
 mod collation;
 mod encoding;
 mod like;
+mod mb_conv;
+mod mb_tables;
 mod normalization;
 mod normalization_tables;
 mod single_byte_tables;

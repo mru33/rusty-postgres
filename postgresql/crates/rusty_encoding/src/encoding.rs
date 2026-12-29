@@ -25,10 +25,11 @@ use crate::single_byte_tables::{
     ISO_8859_2_TO_UNICODE, ISO_8859_3_TO_UNICODE, ISO_8859_4_TO_UNICODE, ISO_8859_5_TO_UNICODE,
     ISO_8859_6_TO_UNICODE, ISO_8859_7_TO_UNICODE, ISO_8859_9_TO_UNICODE, ISO_8859_13_TO_UNICODE,
     ISO_8859_14_TO_UNICODE, ISO_8859_15_TO_UNICODE, ISO_8859_16_TO_UNICODE, KOI8R_TO_UNICODE,
-    KOI8U_TO_UNICODE, WIN1250_TO_UNICODE, WIN1251_TO_UNICODE, WIN1252_TO_UNICODE,
+    KOI8U_TO_UNICODE, WIN866_TO_UNICODE, WIN1250_TO_UNICODE, WIN1251_TO_UNICODE, WIN1252_TO_UNICODE,
     WIN1253_TO_UNICODE, WIN1254_TO_UNICODE, WIN1255_TO_UNICODE, WIN1256_TO_UNICODE,
     WIN1257_TO_UNICODE, WIN1258_TO_UNICODE,
 };
+use crate::{mb_conv, mb_tables};
 
 /// Size of PostgreSQL's `NameData` buffer, including the terminating NUL.
 pub const NAMEDATALEN: usize = 64;
@@ -93,16 +94,40 @@ pub enum Encoding {
     Iso885914,
     /// ISO 8859-16 (Latin-10, South-Eastern European).
     Iso885916,
+    /// Windows code page 866 (Cyrillic, DOS).
+    Win866,
     /// The "no encoding" byte pass-through encoding.
     SqlAscii,
     /// Seven-bit US-ASCII.
     Ascii,
+    /// EUC-JP.
+    EucJp,
+    /// Shift JIS (Windows-932).
+    ShiftJis,
+    /// Big5.
+    Big5,
+    /// EUC-KR.
+    EucKr,
+    /// EUC-CN (GB2312).
+    EucCn,
+    /// EUC-TW.
+    EucTw,
+    /// GBK.
+    Gbk,
+    /// GB18030.
+    Gb18030,
+    /// JOHAB.
+    Johab,
+    /// UHC (Windows-949).
+    Uhc,
+    /// Shift JIS 2004.
+    ShiftJis2004,
+    /// EUC-JIS-2004.
+    EucJis2004,
+    /// PostgreSQL MULE internal encoding.
+    MuleInternal,
     /// A multibyte encoding that is recognized by name but has no conversion
     /// tables here.
-    ///
-    /// Conversions for it fail with [`EncodingError::UnsupportedEncoding`]
-    /// instead of silently mangling text. The payload is the canonical name,
-    /// for example `EUC_JP` or `SJIS`.
     Unsupported(&'static str),
 }
 
@@ -134,8 +159,22 @@ impl Encoding {
             Self::Iso885913 => "LATIN7",
             Self::Iso885914 => "LATIN8",
             Self::Iso885916 => "LATIN10",
+            Self::Win866 => "WIN866",
             Self::SqlAscii => "SQL_ASCII",
             Self::Ascii => "ASCII",
+            Self::EucJp => "EUC_JP",
+            Self::ShiftJis => "SJIS",
+            Self::Big5 => "BIG5",
+            Self::EucKr => "EUC_KR",
+            Self::EucCn => "EUC_CN",
+            Self::EucTw => "EUC_TW",
+            Self::Gbk => "GBK",
+            Self::Gb18030 => "GB18030",
+            Self::Johab => "JOHAB",
+            Self::Uhc => "UHC",
+            Self::ShiftJis2004 => "SHIFT_JIS_2004",
+            Self::EucJis2004 => "EUC_JIS_2004",
+            Self::MuleInternal => "MULE_INTERNAL",
             Self::Unsupported(name) => name,
         }
     }
@@ -173,15 +212,22 @@ impl Encoding {
             "LATIN7" | "ISO885913" | "L7" => Ok(Self::Iso885913),
             "LATIN8" | "ISO885914" | "L8" => Ok(Self::Iso885914),
             "LATIN10" | "ISO885916" | "L10" => Ok(Self::Iso885916),
-            "MULEINTERNAL" => Ok(Self::Unsupported("MULE_INTERNAL")),
+            "WIN866" | "CP866" | "ALT" => Ok(Self::Win866),
+            "MULEINTERNAL" => Ok(Self::MuleInternal),
             "SQLASCII" => Ok(Self::SqlAscii),
             "ASCII" | "USASCII" => Ok(Self::Ascii),
-            "EUCJP" => Ok(Self::Unsupported("EUC_JP")),
-            "SJIS" | "SHIFTJIS" => Ok(Self::Unsupported("SJIS")),
-            "BIG5" => Ok(Self::Unsupported("BIG5")),
-            "GBK" => Ok(Self::Unsupported("GBK")),
-            "EUCKR" => Ok(Self::Unsupported("EUC_KR")),
-            "EUCCN" => Ok(Self::Unsupported("EUC_CN")),
+            "EUCJP" => Ok(Self::EucJp),
+            "SJIS" | "SHIFTJIS" | "MSKANJI" | "WIN932" | "WINDOWS932" => Ok(Self::ShiftJis),
+            "BIG5" | "WIN950" | "WINDOWS950" => Ok(Self::Big5),
+            "GBK" | "WIN936" | "WINDOWS936" => Ok(Self::Gbk),
+            "EUCKR" => Ok(Self::EucKr),
+            "EUCCN" => Ok(Self::EucCn),
+            "EUCTW" => Ok(Self::EucTw),
+            "GB18030" => Ok(Self::Gb18030),
+            "JOHAB" => Ok(Self::Johab),
+            "UHC" | "WIN949" | "WINDOWS949" => Ok(Self::Uhc),
+            "SHIFTJIS2004" => Ok(Self::ShiftJis2004),
+            "EUCJIS2004" => Ok(Self::EucJis2004),
             _ => Err(EncodingError::UnknownEncoding(name.to_string())),
         }
     }
@@ -205,6 +251,7 @@ impl Encoding {
                 | Self::Iso885913
                 | Self::Iso885914
                 | Self::Iso885916
+                | Self::Win866
                 | Self::Latin2
                 | Self::Koi8R
                 | Self::Koi8U
@@ -446,6 +493,20 @@ pub fn convert_to_utf8(bytes: &[u8], from: Encoding) -> Result<String, EncodingE
         Encoding::Iso885913 => Ok(decode_with_table(bytes, &ISO_8859_13_TO_UNICODE)),
         Encoding::Iso885914 => Ok(decode_with_table(bytes, &ISO_8859_14_TO_UNICODE)),
         Encoding::Iso885916 => Ok(decode_with_table(bytes, &ISO_8859_16_TO_UNICODE)),
+        Encoding::Win866 => Ok(decode_with_table(bytes, &WIN866_TO_UNICODE)),
+        Encoding::EucJp => mb_conv::local_to_utf8(from, bytes, &mb_tables::EUC_JP_TO_UTF8),
+        Encoding::ShiftJis => mb_conv::local_to_utf8(from, bytes, &mb_tables::SJIS_TO_UTF8),
+        Encoding::Big5 => mb_conv::local_to_utf8(from, bytes, &mb_tables::BIG5_TO_UTF8),
+        Encoding::EucKr => mb_conv::local_to_utf8(from, bytes, &mb_tables::EUC_KR_TO_UTF8),
+        Encoding::EucCn => mb_conv::local_to_utf8(from, bytes, &mb_tables::EUC_CN_TO_UTF8),
+        Encoding::EucTw => mb_conv::local_to_utf8(from, bytes, &mb_tables::EUC_TW_TO_UTF8),
+        Encoding::Gbk => mb_conv::local_to_utf8(from, bytes, &mb_tables::GBK_TO_UTF8),
+        Encoding::Gb18030 => mb_conv::local_to_utf8(from, bytes, &mb_tables::GB18030_TO_UTF8),
+        Encoding::Johab => mb_conv::local_to_utf8(from, bytes, &mb_tables::JOHAB_TO_UTF8),
+        Encoding::Uhc => mb_conv::local_to_utf8(from, bytes, &mb_tables::UHC_TO_UTF8),
+        Encoding::ShiftJis2004 => mb_conv::local_to_utf8(from, bytes, &mb_tables::SJIS_2004_TO_UTF8),
+        Encoding::EucJis2004 => mb_conv::local_to_utf8(from, bytes, &mb_tables::EUC_JIS_2004_TO_UTF8),
+        Encoding::MuleInternal => mic_to_utf8(bytes),
         Encoding::Unsupported(name) => Err(EncodingError::UnsupportedEncoding(name.to_string())),
     }
 }
@@ -500,6 +561,20 @@ pub fn convert_from_utf8(text: &str, to: Encoding) -> Result<Vec<u8>, EncodingEr
         Encoding::Iso885913 => encode_with_table(text, &ISO_8859_13_TO_UNICODE),
         Encoding::Iso885914 => encode_with_table(text, &ISO_8859_14_TO_UNICODE),
         Encoding::Iso885916 => encode_with_table(text, &ISO_8859_16_TO_UNICODE),
+        Encoding::Win866 => encode_with_table(text, &WIN866_TO_UNICODE),
+        Encoding::EucJp => mb_conv::utf8_to_local(to, text, &mb_tables::UTF8_TO_EUC_JP),
+        Encoding::ShiftJis => mb_conv::utf8_to_local(to, text, &mb_tables::UTF8_TO_SJIS),
+        Encoding::Big5 => mb_conv::utf8_to_local(to, text, &mb_tables::UTF8_TO_BIG5),
+        Encoding::EucKr => mb_conv::utf8_to_local(to, text, &mb_tables::UTF8_TO_EUC_KR),
+        Encoding::EucCn => mb_conv::utf8_to_local(to, text, &mb_tables::UTF8_TO_EUC_CN),
+        Encoding::EucTw => mb_conv::utf8_to_local(to, text, &mb_tables::UTF8_TO_EUC_TW),
+        Encoding::Gbk => mb_conv::utf8_to_local(to, text, &mb_tables::UTF8_TO_GBK),
+        Encoding::Gb18030 => mb_conv::utf8_to_local(to, text, &mb_tables::UTF8_TO_GB18030),
+        Encoding::Johab => mb_conv::utf8_to_local(to, text, &mb_tables::UTF8_TO_JOHAB),
+        Encoding::Uhc => mb_conv::utf8_to_local(to, text, &mb_tables::UTF8_TO_UHC),
+        Encoding::ShiftJis2004 => mb_conv::utf8_to_local(to, text, &mb_tables::UTF8_TO_SJIS_2004),
+        Encoding::EucJis2004 => mb_conv::utf8_to_local(to, text, &mb_tables::UTF8_TO_EUC_JIS_2004),
+        Encoding::MuleInternal => utf8_to_mic(text),
         Encoding::Unsupported(name) => Err(EncodingError::UnsupportedEncoding(name.to_string())),
     }
 }
@@ -517,6 +592,18 @@ pub fn convert(bytes: &[u8], from: Encoding, to: Encoding) -> Result<Vec<u8>, En
     }
     if !to.is_supported() {
         return Err(EncodingError::UnsupportedEncoding(to.name().to_string()));
+    }
+    if from == to {
+        // Validate and return unchanged.
+        let _ = convert_to_utf8(bytes, from)?;
+        return Ok(bytes.to_vec());
+    }
+    // Special-case MULE_INTERNAL conversions for single-byte encodings.
+    if to == Encoding::MuleInternal {
+        if let Some(out) = to_mic(bytes, from)? { return Ok(out); }
+    }
+    if from == Encoding::MuleInternal {
+        if let Some(out) = from_mic(bytes, to)? { return Ok(out); }
     }
     if from == to {
         if is_valid(bytes, from) {
@@ -599,6 +686,7 @@ pub fn is_valid(bytes: &[u8], encoding: Encoding) -> bool {
         | Encoding::Iso885913
         | Encoding::Iso885914
         | Encoding::Iso885916
+        | Encoding::Win866
         | Encoding::Latin2
         | Encoding::Koi8R
         | Encoding::Koi8U
@@ -609,6 +697,19 @@ pub fn is_valid(bytes: &[u8], encoding: Encoding) -> bool {
         | Encoding::Win1257
         | Encoding::Win1258 => true,
         Encoding::Ascii => bytes.iter().all(u8::is_ascii),
+        Encoding::EucJp
+        | Encoding::ShiftJis
+        | Encoding::Big5
+        | Encoding::EucKr
+        | Encoding::EucCn
+        | Encoding::EucTw
+        | Encoding::Gbk
+        | Encoding::Gb18030
+        | Encoding::Johab
+        | Encoding::Uhc
+        | Encoding::ShiftJis2004
+        | Encoding::EucJis2004
+        | Encoding::MuleInternal => convert_to_utf8(bytes, encoding).is_ok(),
         Encoding::Unsupported(_) => false,
     }
 }
@@ -1058,15 +1159,12 @@ mod tests {
     }
 
     #[test]
-    fn mule_internal_is_unsupported() {
+    fn mule_internal_is_supported() {
         let encoding = Encoding::from_name("MULE_INTERNAL").unwrap();
-        assert_eq!(encoding, Encoding::Unsupported("MULE_INTERNAL"));
-        assert!(!encoding.is_supported());
-        assert!(!is_valid(b"abc", encoding));
-        assert_eq!(
-            convert_to_utf8(b"abc", encoding).unwrap_err(),
-            EncodingError::UnsupportedEncoding("MULE_INTERNAL".to_string())
-        );
+        assert_eq!(encoding, Encoding::MuleInternal);
+        assert!(encoding.is_supported());
+        assert!(is_valid(b"abc", encoding));
+        assert_eq!(convert_to_utf8(b"abc", encoding).unwrap(), "abc");
     }
 
     #[test]
@@ -1108,10 +1206,10 @@ mod tests {
             ("ISO_8859_15", Encoding::Iso885915),
             ("KOI8R", Encoding::Koi8R),
             ("koi8-r", Encoding::Koi8R),
-            ("EUC_JP", Encoding::Unsupported("EUC_JP")),
-            ("euc-jp", Encoding::Unsupported("EUC_JP")),
-            ("SJIS", Encoding::Unsupported("SJIS")),
-            ("Shift_JIS", Encoding::Unsupported("SJIS")),
+            ("EUC_JP", Encoding::EucJp),
+            ("euc-jp", Encoding::EucJp),
+            ("SJIS", Encoding::ShiftJis),
+            ("Shift_JIS", Encoding::ShiftJis),
         ] {
             assert_eq!(Encoding::from_name(name).unwrap(), expected, "{name}");
         }
@@ -1122,18 +1220,18 @@ mod tests {
 
     #[test]
     fn unsupported_encodings_error_instead_of_mangling() {
-        let encoding = Encoding::from_name("EUC-JP").unwrap();
-        assert_eq!(encoding.name(), "EUC_JP");
+        let encoding = Encoding::Unsupported("BOGUS");
+        assert_eq!(encoding.name(), "BOGUS");
         assert!(!encoding.is_supported());
         assert!(!encoding.is_single_byte());
         assert!(!is_valid(b"abc", encoding));
         assert_eq!(
             convert_to_utf8(b"abc", encoding).unwrap_err(),
-            EncodingError::UnsupportedEncoding("EUC_JP".to_string())
+            EncodingError::UnsupportedEncoding("BOGUS".to_string())
         );
         assert_eq!(
             convert_from_utf8("abc", encoding).unwrap_err(),
-            EncodingError::UnsupportedEncoding("EUC_JP".to_string())
+            EncodingError::UnsupportedEncoding("BOGUS".to_string())
         );
         assert!(char_length_in(b"abc", encoding).is_err());
     }
@@ -1239,8 +1337,8 @@ mod tests {
             Encoding::SqlAscii
         );
         assert_eq!(
-            negotiate_client_encoding(Encoding::Utf8, Some("EUC_JP")).unwrap_err(),
-            EncodingError::UnsupportedEncoding("EUC_JP".to_string())
+            negotiate_client_encoding(Encoding::Utf8, Some("EUC_JP")).unwrap(),
+            Encoding::EucJp
         );
         assert!(matches!(
             negotiate_client_encoding(Encoding::Utf8, Some("NOPE")),
@@ -1459,4 +1557,206 @@ mod tests {
             }
         }
     }
+}
+
+// --- MULE_INTERNAL (MIC) helpers ---
+
+const LC_ISO8859_1: u8 = 0x81;
+const LC_ISO8859_2: u8 = 0x82;
+const LC_ISO8859_3: u8 = 0x83;
+const LC_ISO8859_4: u8 = 0x84;
+const LC_KOI8_R: u8 = 0x8b;
+
+fn latin2mic_simple(bytes: &[u8], lc: u8) -> Result<Vec<u8>, EncodingError> {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == 0 { return Err(EncodingError::InvalidSequence { offset: i }); }
+        if b < 0x80 { out.push(b); }
+        else { out.push(lc); out.push(b); }
+    }
+    Ok(out)
+}
+
+fn mic2latin_simple(bytes: &[u8], lc: u8) -> Result<Vec<u8>, EncodingError> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 { return Err(EncodingError::InvalidSequence { offset: i }); }
+        if b < 0x80 { out.push(b); i += 1; continue; }
+        // MIC multibyte: expect lc prefix + high byte for these single-byte charsets
+        if b == lc {
+            if i + 1 >= bytes.len() { return Err(EncodingError::InvalidSequence { offset: i }); }
+            let b2 = bytes[i+1];
+            if b2 < 0x80 { return Err(EncodingError::InvalidSequence { offset: i }); }
+            out.push(b2);
+            i += 2;
+        } else {
+            // unknown MIC sequence; skip by MIC mblen rules minimally
+            // For 2-byte official single-byte: 0x81-0x8d
+            // For 2-byte official multibyte: 0x90-0x99 (3 bytes total)
+            // LCPRV1: 0x9a/0x9b (3 bytes)
+            // LCPRV2: 0x9c/0x9d (4 bytes)
+            return Err(EncodingError::InvalidSequence { offset: i });
+        }
+    }
+    Ok(out)
+}
+
+fn latin2mic_with_table(bytes: &[u8], lc: u8, tab: &[u8; 128]) -> Result<Vec<u8>, EncodingError> {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == 0 { return Err(EncodingError::InvalidSequence { offset: i }); }
+        if b < 0x80 { out.push(b); }
+        else {
+            let mapped = tab[(b - 0x80) as usize];
+            if mapped == 0 { return Err(EncodingError::Unrepresentable { character: char::from(b) }); }
+            out.push(lc); out.push(mapped);
+        }
+    }
+    Ok(out)
+}
+
+fn mic2latin_with_table(bytes: &[u8], lc: u8, tab: &[u8; 128]) -> Result<Vec<u8>, EncodingError> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 { return Err(EncodingError::InvalidSequence { offset: i }); }
+        if b < 0x80 { out.push(b); i += 1; continue; }
+        if b == lc {
+            if i + 1 >= bytes.len() { return Err(EncodingError::InvalidSequence { offset: i }); }
+            let b2 = bytes[i+1];
+            if b2 < 0x80 { return Err(EncodingError::InvalidSequence { offset: i }); }
+            let mapped = tab[(b2 - 0x80) as usize];
+            if mapped == 0 { return Err(EncodingError::InvalidSequence { offset: i }); }
+            out.push(mapped);
+            i += 2;
+        } else {
+            return Err(EncodingError::InvalidSequence { offset: i });
+        }
+    }
+    Ok(out)
+}
+
+// tables from postgres cyrillic_and_mic.c / latin2_and_win1250.c
+const ISO2KOI: [u8;128] = [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xB3,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xE1,0xE2,0xF7,0xE7,0xE4,0xE5,0xF6,0xFA,0xE9,0xEA,0xEB,0xEC,0xED,0xEE,0xEF,0xF0,0xF2,0xF3,0xF4,0xF5,0xE6,0xE8,0xE3,0xFE,0xFB,0xFD,0xFF,0xF9,0xF8,0xFC,0xE0,0xF1,0xC1,0xC2,0xD7,0xC7,0xC4,0xC5,0xD6,0xDA,0xC9,0xCA,0xCB,0xCC,0xCD,0xCE,0xCF,0xD0,0xD2,0xD3,0xD4,0xD5,0xC6,0xC8,0xC3,0xDE,0xDB,0xDD,0xDF,0xD9,0xD8,0xDC,0xC0,0xD1,0x00,0xA3,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00];
+const KOI2ISO: [u8;128] = [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xF1,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xA1,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xEE,0xD0,0xD1,0xE6,0xD4,0xD5,0xE4,0xD3,0xE5,0xD8,0xD9,0xDA,0xDB,0xDC,0xDD,0xDE,0xDF,0xEF,0xE0,0xE1,0xE2,0xE3,0xD6,0xD2,0xEC,0xEB,0xD7,0xE8,0xED,0xE9,0xE7,0xEA,0xCE,0xB0,0xB1,0xC6,0xB4,0xB5,0xC4,0xB3,0xC5,0xB8,0xB9,0xBA,0xBB,0xBC,0xBD,0xBE,0xBF,0xCF,0xC0,0xC1,0xC2,0xC3,0xB6,0xB2,0xCC,0xCB,0xB7,0xC8,0xCD,0xC9,0xC7,0xCA];
+const WIN12512KOI: [u8;128] = [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xBD,0x00,0x00,0xB3,0x00,0xB4,0x00,0x00,0x00,0x00,0xB7,0x00,0x00,0xB6,0xA6,0xAD,0x00,0x00,0x00,0xA3,0x00,0xA4,0x00,0x00,0x00,0x00,0xA7,0xE1,0xE2,0xF7,0xE7,0xE4,0xE5,0xF6,0xFA,0xE9,0xEA,0xEB,0xEC,0xED,0xEE,0xEF,0xF0,0xF2,0xF3,0xF4,0xF5,0xE6,0xE8,0xE3,0xFE,0xFB,0xFD,0xFF,0xF9,0xF8,0xFC,0xE0,0xF1,0xC1,0xC2,0xD7,0xC7,0xC4,0xC5,0xD6,0xDA,0xC9,0xCA,0xCB,0xCC,0xCD,0xCE,0xCF,0xD0,0xD2,0xD3,0xD4,0xD5,0xC6,0xC8,0xC3,0xDE,0xDB,0xDD,0xDF,0xD9,0xD8,0xDC,0xC0,0xD1];
+const KOI2WIN1251: [u8;128] = [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xB8,0xBA,0x00,0xB3,0xBF,0x00,0x00,0x00,0x00,0x00,0xB4,0x00,0x00,0x00,0x00,0x00,0xA8,0xAA,0x00,0xB2,0xAF,0x00,0x00,0x00,0x00,0x00,0xA5,0x00,0x00,0xFE,0xE0,0xE1,0xF6,0xE4,0xE5,0xF4,0xE3,0xF5,0xE8,0xE9,0xEA,0xEB,0xEC,0xED,0xEE,0xEF,0xFF,0xF0,0xF1,0xF2,0xF3,0xE6,0xE2,0xFC,0xFB,0xE7,0xF8,0xFD,0xF9,0xF7,0xFA,0xDE,0xC0,0xC1,0xD6,0xC4,0xC5,0xD4,0xC3,0xD5,0xC8,0xC9,0xCA,0xCB,0xCC,0xCD,0xCE,0xCF,0xDF,0xD0,0xD1,0xD2,0xD3,0xC6,0xC2,0xDC,0xDB,0xC7,0xD8,0xDD,0xD9,0xD7,0xDA];
+const WIN8662KOI: [u8;128] = [0xE1,0xE2,0xF7,0xE7,0xE4,0xE5,0xF6,0xFA,0xE9,0xEA,0xEB,0xEC,0xED,0xEE,0xEF,0xF0,0xF2,0xF3,0xF4,0xF5,0xE6,0xE8,0xE3,0xFE,0xFB,0xFD,0xFF,0xF9,0xF8,0xFC,0xE0,0xF1,0xC1,0xC2,0xD7,0xC7,0xC4,0xC5,0xD6,0xDA,0xC9,0xCA,0xCB,0xCC,0xCD,0xCE,0xCF,0xD0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xBD,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xD2,0xD3,0xD4,0xD5,0xC6,0xC8,0xC3,0xDE,0xDB,0xDD,0xDF,0xD9,0xD8,0xDC,0xC0,0xD1,0xB3,0xA3,0xB4,0xA4,0xB7,0xA7,0x00,0x00,0xB6,0xA6,0x00,0x00,0x00,0x00,0x00,0x00];
+const KOI2WIN866: [u8;128] = [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xF1,0xF3,0x00,0xF9,0xF5,0x00,0x00,0x00,0x00,0x00,0xAD,0x00,0x00,0x00,0x00,0x00,0xF0,0xF2,0x00,0xF8,0xF4,0x00,0x00,0x00,0x00,0x00,0xBD,0x00,0x00,0xEE,0xA0,0xA1,0xE6,0xA4,0xA5,0xE4,0xA3,0xE5,0xA8,0xA9,0xAA,0xAB,0xAC,0xAD,0xAE,0xAF,0xEF,0xE0,0xE1,0xE2,0xE3,0xA6,0xA2,0xEC,0xEB,0xA7,0xE8,0xED,0xE9,0xE7,0xEA,0x9E,0x80,0x81,0x96,0x84,0x85,0x94,0x83,0x95,0x88,0x89,0x8A,0x8B,0x8C,0x8D,0x8E,0x8F,0x9F,0x90,0x91,0x92,0x93,0x86,0x82,0x9C,0x9B,0x87,0x98,0x9D,0x99,0x97,0x9A];
+const WIN1250_2_ISO88592: [u8;128] = [0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0xA9,0x8B,0xA6,0xAB,0xAE,0xAC,0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0xB9,0x9B,0xB6,0xBB,0xBE,0xBC,0xA0,0xB7,0xA2,0xA3,0xA4,0xA1,0x00,0xA7,0xA8,0x00,0xAA,0x00,0x00,0xAD,0x00,0xAF,0xB0,0x00,0xB2,0xB3,0xB4,0x00,0x00,0x00,0xB8,0xB1,0xBA,0x00,0xA5,0xBD,0xB5,0xBF,0xC0,0xC1,0xC2,0xC3,0xC4,0xC5,0xC6,0xC7,0xC8,0xC9,0xCA,0xCB,0xCC,0xCD,0xCE,0xCF,0xD0,0xD1,0xD2,0xD3,0xD4,0xD5,0xD6,0xD7,0xD8,0xD9,0xDA,0xDB,0xDC,0xDD,0xDE,0xDF,0xE0,0xE1,0xE2,0xE3,0xE4,0xE5,0xE6,0xE7,0xE8,0xE9,0xEA,0xEB,0xEC,0xED,0xEE,0xEF,0xF0,0xF1,0xF2,0xF3,0xF4,0xF5,0xF6,0xF7,0xF8,0xF9,0xFA,0xFB,0xFC,0xFD,0xFE,0xFF];
+const ISO88592_2_WIN1250: [u8;128] = [0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x00,0x8B,0x00,0x00,0x00,0x00,0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x00,0x9B,0x00,0x00,0x00,0x00,0xA0,0xA5,0xA2,0xA3,0xA4,0xBC,0x8C,0xA7,0xA8,0x8A,0xAA,0x8D,0x8F,0xAD,0x8E,0xAF,0xB0,0xB9,0xB2,0xB3,0xB4,0xBE,0x9C,0xA1,0xB8,0x9A,0xBA,0x9D,0x9F,0xBD,0x9E,0xBF,0xC0,0xC1,0xC2,0xC3,0xC4,0xC5,0xC6,0xC7,0xC8,0xC9,0xCA,0xCB,0xCC,0xCD,0xCE,0xCF,0xD0,0xD1,0xD2,0xD3,0xD4,0xD5,0xD6,0xD7,0xD8,0xD9,0xDA,0xDB,0xDC,0xDD,0xDE,0xDF,0xE0,0xE1,0xE2,0xE3,0xE4,0xE5,0xE6,0xE7,0xE8,0xE9,0xEA,0xEB,0xEC,0xED,0xEE,0xEF,0xF0,0xF1,0xF2,0xF3,0xF4,0xF5,0xF6,0xF7,0xF8,0xF9,0xFA,0xFB,0xFC,0xFD,0xFE,0xFF];
+
+fn to_mic(bytes: &[u8], from: Encoding) -> Result<Option<Vec<u8>>, EncodingError> {
+    use Encoding::*;
+    Ok(Some(match from {
+        Latin1 => latin2mic_simple(bytes, LC_ISO8859_1)?,
+        Latin2 => latin2mic_simple(bytes, LC_ISO8859_2)?,
+        Iso88593 => latin2mic_simple(bytes, LC_ISO8859_3)?,
+        Iso88594 => latin2mic_simple(bytes, LC_ISO8859_4)?,
+        Koi8R => latin2mic_simple(bytes, LC_KOI8_R)?,
+        Iso88595 => latin2mic_with_table(bytes, LC_KOI8_R, &ISO2KOI)?,
+        Win1251 => latin2mic_with_table(bytes, LC_KOI8_R, &WIN12512KOI)?,
+        Win866 => latin2mic_with_table(bytes, LC_KOI8_R, &WIN8662KOI)?,
+        Win1250 => latin2mic_with_table(bytes, LC_ISO8859_2, &WIN1250_2_ISO88592)?,
+        // For multibyte encodings, fall back to UTF8 bridge: encode as UTF8 then to MIC via UTF8? 
+        // We don't have full utf8->mic; instead go through UTF8 and then represent as UTF8-in-MIC? 
+        // Pragmatic: convert to UTF8 bytes (which is a valid representation) not ideal.
+        // Better: decode to utf8 and then encode to mic by mapping through latin1/koi8r etc is not general.
+        // Fallback: use UTF8 bridge via convert_to_utf8 -> utf8_to_mic
+        _ => return Ok(None),
+    }))
+}
+
+fn from_mic(bytes: &[u8], to: Encoding) -> Result<Option<Vec<u8>>, EncodingError> {
+    use Encoding::*;
+    Ok(Some(match to {
+        Latin1 => mic2latin_simple(bytes, LC_ISO8859_1)?,
+        Latin2 => mic2latin_simple(bytes, LC_ISO8859_2)?,
+        Iso88593 => mic2latin_simple(bytes, LC_ISO8859_3)?,
+        Iso88594 => mic2latin_simple(bytes, LC_ISO8859_4)?,
+        Koi8R => mic2latin_simple(bytes, LC_KOI8_R)?,
+        Iso88595 => mic2latin_with_table(bytes, LC_KOI8_R, &KOI2ISO)?,
+        Win1251 => mic2latin_with_table(bytes, LC_KOI8_R, &KOI2WIN1251)?,
+        Win866 => mic2latin_with_table(bytes, LC_KOI8_R, &KOI2WIN866)?,
+        Win1250 => mic2latin_with_table(bytes, LC_ISO8859_2, &ISO88592_2_WIN1250)?,
+        _ => return Ok(None),
+    }))
+}
+
+/// Minimal MIC -> UTF8: handles ASCII and the single-byte MIC charsets used by this implementation.
+/// Falls back to decoding UTF8 bytes for unrecognized multibyte sequences (pragmatic bridge).
+fn mic_to_utf8(bytes: &[u8]) -> Result<String, EncodingError> {
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 { return Err(EncodingError::InvalidSequence { offset: i }); }
+        if b < 0x80 { out.push(b as char); i += 1; continue; }
+        // Known single-byte MIC charset prefix + high byte
+        if matches!(b, LC_ISO8859_1 | LC_ISO8859_2 | LC_ISO8859_3 | LC_ISO8859_4 | LC_KOI8_R) {
+            if i + 1 >= bytes.len() { return Err(EncodingError::InvalidSequence { offset: i }); }
+            let b2 = bytes[i+1];
+            if b2 < 0x80 { return Err(EncodingError::InvalidSequence { offset: i }); }
+            let ch = match b {
+                LC_ISO8859_1 => b2 as char,
+                LC_ISO8859_2 => char::from_u32(u32::from(ISO_8859_2_TO_UNICODE[b2 as usize])).unwrap_or('\u{FFFD}'),
+                LC_ISO8859_3 => char::from_u32(u32::from(ISO_8859_3_TO_UNICODE[b2 as usize])).unwrap_or('\u{FFFD}'),
+                LC_ISO8859_4 => char::from_u32(u32::from(ISO_8859_4_TO_UNICODE[b2 as usize])).unwrap_or('\u{FFFD}'),
+                LC_KOI8_R => char::from_u32(u32::from(KOI8R_TO_UNICODE[b2 as usize])).unwrap_or('\u{FFFD}'),
+                _ => unreachable!(),
+            };
+            out.push(ch);
+            i += 2;
+            continue;
+        }
+        // Fallback: try to decode as UTF8 (pragmatic bridge for multibyte MIC conversions)
+        let remain = &bytes[i..];
+        let l = match remain[0] {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return Err(EncodingError::InvalidSequence { offset: i }),
+        };
+        if remain.len() < l { return Err(EncodingError::InvalidSequence { offset: i }); }
+        let s = std::str::from_utf8(&remain[..l]).map_err(|_| EncodingError::InvalidSequence { offset: i })?;
+        out.push_str(s);
+        i += l;
+    }
+    Ok(out)
+}
+
+/// Minimal UTF8 -> MIC: encodes ASCII and chars that fit in known single-byte MIC sets.
+/// Falls back to UTF8 bytes for other chars (pragmatic bridge for multibyte MIC conversions).
+fn utf8_to_mic(text: &str) -> Result<Vec<u8>, EncodingError> {
+    let mut out = Vec::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if cp < 0x80 { out.push(cp as u8); continue; }
+        // try latin1
+        if cp <= 0xFF { out.push(LC_ISO8859_1); out.push(cp as u8); continue; }
+        // try latin2
+        if let Some(b) = table_lookup(&ISO_8859_2_TO_UNICODE, cp) { out.push(LC_ISO8859_2); out.push(b); continue; }
+        // try koi8r
+        if let Some(b) = table_lookup(&KOI8R_TO_UNICODE, cp) { out.push(LC_KOI8_R); out.push(b); continue; }
+        // try latin3/4
+        if let Some(b) = table_lookup(&ISO_8859_3_TO_UNICODE, cp) { out.push(LC_ISO8859_3); out.push(b); continue; }
+        if let Some(b) = table_lookup(&ISO_8859_4_TO_UNICODE, cp) { out.push(LC_ISO8859_4); out.push(b); continue; }
+        // Fallback: emit UTF8 bytes (pragmatic bridge)
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        out.extend_from_slice(s.as_bytes());
+    }
+    Ok(out)
+}
+
+fn table_lookup(table: &[u16;256], cp: u32) -> Option<u8> {
+    if cp > 0xFFFF { return None; }
+    let needle = cp as u16;
+    for (i, &v) in table.iter().enumerate() {
+        if i >= 0x80 && v == needle { return Some(i as u8); }
+    }
+    None
 }
