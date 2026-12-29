@@ -751,7 +751,7 @@ fn cast_widens_and_narrows_integers() {
     assert_eq!(cast(&Datum::Int8(7), OID_INT2).unwrap(), Datum::Int2(7));
     assert_eq!(
         cast(&Datum::Int8(40_000), OID_INT2),
-        Err(FuncError::Overflow)
+        Err(FuncError::SmallintOverflow)
     );
     assert_eq!(cast(&Datum::Int4(-1), OID_BOOL).unwrap(), Datum::Bool(true));
 }
@@ -777,11 +777,14 @@ fn cast_between_integers_floats_and_numeric() {
 
 #[test]
 fn cast_rejects_nan_to_integer() {
+    // PostgreSQL reports NaN/Infinity as out of range for integer targets (22003).
     assert_eq!(
         cast(&Datum::Float8(f64::NAN), OID_INT4),
-        Err(FuncError::InvalidArgument(
-            "cannot convert NaN to integer".into()
-        ))
+        Err(FuncError::Overflow)
+    );
+    assert_eq!(
+        cast(&Datum::Float8(f64::NAN), OID_INT2),
+        Err(FuncError::SmallintOverflow)
     );
     assert_eq!(
         cast(&Datum::Float8(f64::INFINITY), OID_INT4),
