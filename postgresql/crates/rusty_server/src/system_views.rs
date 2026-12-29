@@ -44,6 +44,7 @@ const PG_HBA_FILE_RULES_OID: u32 = 13_425;
 const PG_IDENT_FILE_MAPPINGS_OID: u32 = 13_426;
 const PG_REPLICATION_SLOTS_OID: u32 = 13_427;
 const PG_PUBLICATION_TABLES_OID: u32 = 13_428;
+const PG_TS_CONFIG_OID: u32 = 13_429;
 
 /// One column of a virtual catalog view.
 struct ViewColumn {
@@ -327,6 +328,14 @@ const PG_PUBLICATION_TABLES_COLUMNS: &[ViewColumn] = &[
     column("tablename", oid::OID_NAME),
 ];
 
+const PG_TS_CONFIG_COLUMNS: &[ViewColumn] = &[
+    column("oid", oid::OID_OID),
+    column("cfgname", oid::OID_NAME),
+    column("cfgnamespace", oid::OID_OID),
+    column("cfgowner", oid::OID_OID),
+    column("cfgparser", oid::OID_OID),
+];
+
 /// PostgreSQL 18's complete set of operator names, used to pick operator
 /// function definitions out of the built-in registry.
 const PG18_OPERATOR_NAMES: &[&str] = &[
@@ -457,6 +466,11 @@ const VIEW_RELATIONS: &[ViewRelation] = &[
         oid: PG_PUBLICATION_TABLES_OID,
         name: "pg_publication_tables",
         columns: PG_PUBLICATION_TABLES_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_TS_CONFIG_OID,
+        name: "pg_ts_config",
+        columns: PG_TS_CONFIG_COLUMNS,
     },
 ];
 
@@ -1808,6 +1822,21 @@ pub(crate) fn rows(
                     Datum::Text(entry.pubname),
                     Datum::Text(entry.schemaname),
                     Datum::Text(entry.tablename),
+                ]
+            })
+            .collect(),
+    );
+    out.insert(
+        PG_TS_CONFIG_OID,
+        rusty_funcs::all_configurations()
+            .into_iter()
+            .map(|configuration| {
+                vec![
+                    Datum::Oid(configuration.oid),
+                    Datum::Text(configuration.name),
+                    Datum::Oid(rusty_catalog::PG_CATALOG_NAMESPACE.value()),
+                    Datum::Oid(rusty_catalog::BOOTSTRAP_SUPERUSER.value()),
+                    Datum::Oid(configuration.parser),
                 ]
             })
             .collect(),

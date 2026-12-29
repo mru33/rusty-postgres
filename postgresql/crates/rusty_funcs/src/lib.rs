@@ -69,10 +69,9 @@
 //! first non-null element. `array_fill` is unsupported, `array_shuffle`
 //! deterministically reverses instead of shuffling, and `macaddr8` is
 //! unsupported. `quote_ident` uses a subset of PostgreSQL's keyword list, and
-//! `to_char` implements a basic template subset. Text-search configuration
-//! names are accepted but dictionaries and stopwords are not applied, and
-//! `ts_headline`, `xmlconcat`, `xpath` and `cash_words` report
-//! [`FuncError::Unsupported`]. XML content well-formedness is checked by
+//! `to_char` implements a basic template subset. `ts_headline`, `xmlconcat`,
+//! `xpath` and `cash_words` report [`FuncError::Unsupported`]. XML content
+//! well-formedness is checked by
 //! wrapping the text in a synthetic root element. Statistical aggregates
 //! accumulate in `f64`; `numeric` results are rendered to 16 fractional
 //! digits, and the percentile aggregates take `(value, fraction)` as two
@@ -203,9 +202,10 @@ pub use record::{RecordValue, record_fields};
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};
 pub use textsearch_state::{
     TextSearchCatalog, TextSearchConfiguration, TextSearchDictionary, TextSearchParser,
-    TextSearchProvider, TextSearchTemplate, configuration_by_oid, dictionary_by_oid,
-    normalized_name, parser_by_oid, resolve_configuration_name, resolve_dictionary_name,
-    resolve_parser_name, set_text_search_provider, text_search_catalog, token_type_id,
+    TextSearchProvider, TextSearchTemplate, all_configurations, configuration_by_oid,
+    dictionary_by_oid, normalized_name, parser_by_oid, resolve_configuration_name,
+    resolve_dictionary_name, resolve_parser_name, set_text_search_provider, text_search_catalog,
+    token_type_id,
 };
 pub use sequence::{SequenceProvider, set_sequence_provider};
 pub use session_context::{
