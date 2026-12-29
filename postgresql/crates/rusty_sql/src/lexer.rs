@@ -104,7 +104,33 @@ macro_rules! define_keywords {
             /// Looks a keyword up from its spelling, ignoring ASCII case.
             #[must_use]
             pub fn lookup(text: &str) -> Option<Self> {
-                Self::from_uppercase(&text.to_ascii_uppercase())
+                Self::from_ascii_case_insensitive(text)
+            }
+
+            /// Looks a keyword up without allocating for ASCII input.
+            #[must_use]
+            fn from_ascii_case_insensitive(text: &str) -> Option<Self> {
+                // Keywords are ASCII and at most 17 bytes (CURRENT_TIMESTAMP).
+                let bytes = text.as_bytes();
+                if bytes.is_empty() || bytes.len() > 17 {
+                    return None;
+                }
+                let mut buf = [0u8; 17];
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if !b.is_ascii() {
+                        return None;
+                    }
+                    buf[i] = b.to_ascii_uppercase();
+                    i += 1;
+                }
+                // ASCII uppercasing preserves UTF-8.
+                let upper = match std::str::from_utf8(&buf[..bytes.len()]) {
+                    Ok(value) => value,
+                    Err(_) => return None,
+                };
+                Self::from_uppercase(upper)
             }
         }
     };
@@ -614,16 +640,22 @@ impl<'a> Lexer<'a> {
         }
         let text = &self.input[start..self.pos];
         let span = Span::new(start, self.pos);
-        let upper = text.to_ascii_uppercase();
-        match Keyword::from_uppercase(&upper) {
-            Some(keyword) => Token {
+        if let Some(keyword) = Keyword::from_ascii_case_insensitive(text) {
+            Token {
                 kind: TokenKind::Keyword(keyword),
                 span,
-            },
-            None => Token {
-                kind: TokenKind::Ident(text.to_ascii_lowercase()),
+            }
+        } else {
+            // Unquoted identifiers fold to lower case in PostgreSQL.
+            let ident = if text.as_bytes().iter().any(|b| b.is_ascii_uppercase()) {
+                text.to_ascii_lowercase()
+            } else {
+                text.to_owned()
+            };
+            Token {
+                kind: TokenKind::Ident(ident),
                 span,
-            },
+            }
         }
     }
 
