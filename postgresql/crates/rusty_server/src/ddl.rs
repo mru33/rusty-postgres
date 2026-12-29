@@ -27,7 +27,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 14;
+const DDL_VERSION: u32 = 15;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -1167,7 +1167,7 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 let relocatable = reader.bool()?;
                 let ext_version = reader.string()?;
                 let mut config = Vec::new();
-                if version >= 14 {
+                if version >= 15 {
                     let count = reader.u32()? as usize;
                     for _ in 0..count {
                         config.push((reader.u32()?, reader.string()?));
@@ -1380,7 +1380,7 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                         let frequency = f64::from_bits(reader.u64()?);
                         common_values.push((value, frequency));
                     }
-                    let (avg_width, correlation) = if version >= 14 {
+                    let (avg_width, correlation) = if version >= 15 {
                         let avg_width = if reader.bool()? {
                             Some(reader.i32()?)
                         } else {
