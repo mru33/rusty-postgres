@@ -314,22 +314,16 @@ impl PageStore {
     /// Returns [`HeapError::Storage`] when the block is past the end of the
     /// relation, the read fails or every buffer is pinned.
     pub fn read(&self, block: u32) -> Result<Page, HeapError> {
-        let latch = self.block_latch(block);
-        let guard = latch
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let relation = &self.relation;
         let tag = BufferTag::new(self.rel_id, block);
-        let id = self.pool.read(tag, move |tag| {
-            let mut relation = lock(relation);
-            let mut page = Page::new();
-            relation.read_block(tag.block, &mut page)?;
-            logical_page(&page).map_err(|err| StorageError::Corrupt(err.to_string()))
-        })?;
-        let pin = PinGuard::new(self, id);
-        let page = self.pool.page(pin.id)?;
-        drop(guard);
-        Ok(page)
+        self.pool
+            .read_page(tag, move |tag| {
+                let mut relation = lock(relation);
+                let mut page = Page::new();
+                relation.read_block(tag.block, &mut page)?;
+                logical_page(&page).map_err(|err| StorageError::Corrupt(err.to_string()))
+            })
+            .map_err(HeapError::from)
     }
 
     /// Writes one block through the buffer pool and through to the relation
