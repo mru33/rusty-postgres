@@ -174,7 +174,7 @@ fn tsvector_update_trigger_treats_null_columns_as_empty() {
 
     let results = run(&mut client, "SELECT tsv::text FROM docs WHERE id = 2");
     let rendered = text(&results[0], 0, 0).expect("tsv text");
-    assert!(rendered.contains("body"), "unexpected tsvector: {rendered}");
+    assert!(rendered.contains("bodi"), "unexpected tsvector: {rendered}");
 
     client.close().expect("clean termination");
     handle.shutdown();

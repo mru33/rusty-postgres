@@ -803,7 +803,14 @@ fn pg_notification_queue_usage(_: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `get_current_ts_config()`: the default text search configuration.
 fn get_current_ts_config(_: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Text("english".to_owned()))
+    let configured = session_context()
+        .and_then(|context| {
+            context
+                .setting("default_text_search_config")
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "english".to_owned());
+    Ok(Datum::Text(configured))
 }
 
 /// `pg_current_xact_id_if_assigned()`: transaction IDs are server-owned.

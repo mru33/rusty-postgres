@@ -739,6 +739,14 @@ fn builtin_configurations() -> Vec<TextSearchConfiguration> {
     result
 }
 
+/// Returns all text search configurations: built-ins followed by user-created
+/// ones from the installed catalog provider.
+pub fn all_configurations() -> Vec<TextSearchConfiguration> {
+    let mut configurations = builtin_configurations();
+    configurations.extend(text_search_catalog().configurations);
+    configurations
+}
+
 /// Resolves a dictionary name using `catalog`.
 pub fn resolve_dictionary_name_with(catalog: &TextSearchCatalog, name: &str) -> Option<u32> {
     let name = normalized_name(name);

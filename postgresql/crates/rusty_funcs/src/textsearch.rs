@@ -4,22 +4,19 @@ use rusty_types::datum::Datum;
 use rusty_types::json::JsonValue;
 use rusty_types::oid::{
     OID_BOOL, OID_CHAR_ARRAY, OID_FLOAT4, OID_INT4, OID_JSON, OID_JSONB, OID_OID,
-    OID_REGDICTIONARY, OID_TEXT, OID_TSQUERY, OID_TSVECTOR,
+    OID_REGCONFIG, OID_REGDICTIONARY, OID_TEXT, OID_TSQUERY, OID_TSVECTOR,
 };
-use rusty_types::tsquery::{
-    TsQuery, TsQueryLexeme, phraseto_tsquery as phrase_query, plainto_tsquery as plain_query,
-    simple_words, to_tsquery as parse_query,
-};
-use rusty_types::tsvector::{TsLexeme, TsVector, Weight};
+use rusty_types::tsquery::{TsQuery, TsQueryLexeme, simple_words, to_tsquery as parse_query};
+use rusty_types::tsvector::{MAX_POSITION, TsLexeme, TsVector, Weight};
 
 use crate::compare::{cmp, eq, ge, gt, le, lt, ne, register_predicates};
 use crate::error::FuncError;
 use crate::oid_names::OID_TEXT_ARRAY;
 use crate::registry::{Registry, scalar};
 use crate::textsearch_state::{
-    DEFAULT_TOKEN_TYPES, configuration_by_oid_with, default_parser_tokens,
-    dictionary_by_oid_with, dictionary_name, lexize, lexize_oid_with, parser_by_oid_with,
-    resolve_configuration_name_with, resolve_dictionary_name_with,
+    DEFAULT_TOKEN_TYPES, TextSearchCatalog, TextSearchConfiguration, configuration_by_oid_with,
+    default_parser_tokens, dictionary_by_oid_with, dictionary_name, lexize, lexize_oid_with,
+    parser_by_oid_with, resolve_configuration_name_with, resolve_dictionary_name_with,
     resolve_parser_name_with, text_search_catalog, token_type,
 };
 
@@ -72,6 +69,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(
         registry,
         "to_tsvector",
+        &[OID_REGCONFIG, OID_TEXT],
+        OID_TSVECTOR,
+        true,
+        to_tsvector_config,
+    )?;
+    scalar(
+        registry,
+        "to_tsvector",
         &[OID_TEXT, OID_TEXT],
         OID_TSVECTOR,
         true,
@@ -84,6 +89,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_TSQUERY,
         true,
         to_tsquery,
+    )?;
+    scalar(
+        registry,
+        "to_tsquery",
+        &[OID_REGCONFIG, OID_TEXT],
+        OID_TSQUERY,
+        true,
+        to_tsquery_config,
     )?;
     scalar(
         registry,
@@ -104,6 +117,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(
         registry,
         "plainto_tsquery",
+        &[OID_REGCONFIG, OID_TEXT],
+        OID_TSQUERY,
+        true,
+        plainto_tsquery_config,
+    )?;
+    scalar(
+        registry,
+        "plainto_tsquery",
         &[OID_TEXT, OID_TEXT],
         OID_TSQUERY,
         true,
@@ -120,6 +141,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(
         registry,
         "websearch_to_tsquery",
+        &[OID_REGCONFIG, OID_TEXT],
+        OID_TSQUERY,
+        true,
+        websearch_to_tsquery_config,
+    )?;
+    scalar(
+        registry,
+        "websearch_to_tsquery",
         &[OID_TEXT, OID_TEXT],
         OID_TSQUERY,
         true,
@@ -132,6 +161,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_TSQUERY,
         true,
         phraseto_tsquery,
+    )?;
+    scalar(
+        registry,
+        "phraseto_tsquery",
+        &[OID_REGCONFIG, OID_TEXT],
+        OID_TSQUERY,
+        true,
+        phraseto_tsquery_config,
     )?;
     scalar(
         registry,
@@ -566,66 +603,587 @@ fn build_vector(words: &[String]) -> Result<TsVector, FuncError> {
     TsVector::parse(&literal).map_err(|error| FuncError::InvalidArgument(error.to_string()))
 }
 
-/// `to_tsvector(text)`.
-fn to_tsvector(args: &[Datum]) -> Result<Datum, FuncError> {
-    let words = simple_words(text_arg(args, 0)?, &[]);
-    Ok(Datum::TsVector(build_vector(&words)?))
+/// Resolves the configuration used by one-argument text search functions from
+/// `default_text_search_config`, falling back to `pg_catalog.simple`.
+fn default_configuration_oid() -> Result<u32, FuncError> {
+    let configured = crate::session_context::session_context()
+        .and_then(|context| {
+            context
+                .setting("default_text_search_config")
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "pg_catalog.simple".to_owned());
+    resolve_configuration_oid(&configured)
 }
 
-/// `to_tsvector(config, text)`; the configuration name is accepted but the
-/// default empty stopword list is used.
+/// Looks up a text search configuration by OID.
+fn configuration_from_oid(
+    catalog: &TextSearchCatalog,
+    oid: u32,
+) -> Result<TextSearchConfiguration, FuncError> {
+    configuration_by_oid_with(catalog, oid).ok_or_else(|| FuncError::Runtime {
+        sqlstate: "42704",
+        message: format!("text search configuration with OID {oid} does not exist"),
+    })
+}
+
+/// Lexizes one token through the dictionary chain mapped to its token type.
+///
+/// Returns `None` when the token type has no mapping or every dictionary
+/// rejects the token, and `Some(lexemes)` for the first dictionary that
+/// produces a result (including an empty lexeme list for a stopword).
+fn lexize_configuration_token(
+    catalog: &TextSearchCatalog,
+    configuration: &TextSearchConfiguration,
+    token_type_id: i32,
+    token: &str,
+) -> Result<Option<Vec<String>>, FuncError> {
+    let Some(dictionary_oids) = configuration.mappings.get(&token_type_id) else {
+        return Ok(None);
+    };
+    for dictionary_oid in dictionary_oids {
+        if let Some(lexemes) = lexize_oid_with(catalog, *dictionary_oid, token)? {
+            return Ok(Some(lexemes));
+        }
+    }
+    Ok(None)
+}
+
+/// Lexizes `document` with `configuration`'s parser and dictionary chains.
+///
+/// Returns the lexemes of each position-bearing token and the number of
+/// positions consumed, including trailing stopwords.
+fn lexize_document(
+    catalog: &TextSearchCatalog,
+    configuration: &TextSearchConfiguration,
+    document: &str,
+) -> Result<(Vec<(u32, Vec<String>)>, u32), FuncError> {
+    let mut tokens = Vec::new();
+    let mut position = 0u32;
+    for (token_type_id, token) in default_parser_tokens(document) {
+        let Some(lexemes) =
+            lexize_configuration_token(catalog, configuration, token_type_id, &token)?
+        else {
+            continue;
+        };
+        position += 1;
+        if !lexemes.is_empty() {
+            tokens.push((position, lexemes));
+        }
+    }
+    Ok((tokens, position))
+}
+
+/// Builds a tsvector from lexized tokens.
+fn vector_from_tokens(tokens: Vec<(u32, Vec<String>)>) -> TsVector {
+    let mut lexemes = Vec::new();
+    for (position, words) in tokens {
+        let position = u16::try_from(position)
+            .unwrap_or(MAX_POSITION)
+            .min(MAX_POSITION);
+        for word in words {
+            lexemes.push(TsLexeme {
+                word,
+                positions: vec![(position, Weight::D)],
+            });
+        }
+    }
+    TsVector::from_lexemes(lexemes)
+}
+
+/// Builds a tsvector for `document` using configuration `oid`.
+fn to_tsvector_with_oid(oid: u32, document: &str) -> Result<TsVector, FuncError> {
+    let catalog = text_search_catalog();
+    let configuration = configuration_from_oid(&catalog, oid)?;
+    let (tokens, _) = lexize_document(&catalog, &configuration, document)?;
+    Ok(vector_from_tokens(tokens))
+}
+
+/// `to_tsvector(text)`.
+fn to_tsvector(args: &[Datum]) -> Result<Datum, FuncError> {
+    let document = text_arg(args, 0)?;
+    let oid = default_configuration_oid()?;
+    Ok(Datum::TsVector(to_tsvector_with_oid(oid, document)?))
+}
+
+/// `to_tsvector(config, text)`.
 fn to_tsvector_config(args: &[Datum]) -> Result<Datum, FuncError> {
-    text_arg(args, 0)?;
-    to_tsvector(&args[1..])
+    let oid = configuration_arg(args, 0)?;
+    let document = text_arg(args, 1)?;
+    Ok(Datum::TsVector(to_tsvector_with_oid(oid, document)?))
+}
+
+/// Builds an AND query from lexized tokens.
+fn and_query_from_tokens(tokens: Vec<(u32, Vec<String>)>) -> TsQuery {
+    let mut query: Option<TsQuery> = None;
+    for (_, words) in tokens {
+        for word in words {
+            let lexeme = TsQuery::Lexeme(TsQueryLexeme::new(word));
+            query = Some(match query {
+                None => lexeme,
+                Some(left) => TsQuery::And(Box::new(left), Box::new(lexeme)),
+            });
+        }
+    }
+    query.unwrap_or(TsQuery::Empty)
+}
+
+/// Builds a phrase query from lexized tokens, preserving the distance left by
+/// stopwords.
+fn phrase_query_from_tokens(tokens: Vec<(u32, Vec<String>)>) -> TsQuery {
+    let mut query: Option<(u32, TsQuery)> = None;
+    for (position, words) in tokens {
+        if words.is_empty() {
+            continue;
+        }
+        let mut node: Option<TsQuery> = None;
+        for word in words {
+            let lexeme = TsQuery::Lexeme(TsQueryLexeme::new(word));
+            node = Some(match node {
+                None => lexeme,
+                Some(left) => TsQuery::And(Box::new(left), Box::new(lexeme)),
+            });
+        }
+        let Some(node) = node else {
+            continue;
+        };
+        query = Some(match query {
+            None => (position, node),
+            Some((previous_position, left)) => {
+                let distance = position.saturating_sub(previous_position).max(1);
+                let distance = u16::try_from(distance).unwrap_or(u16::MAX);
+                (
+                    position,
+                    TsQuery::Phrase {
+                        distance,
+                        left: Box::new(left),
+                        right: Box::new(node),
+                    },
+                )
+            }
+        });
+    }
+    query.map_or(TsQuery::Empty, |(_, query)| query)
+}
+
+/// Result of lexizing a tsquery subtree.
+struct MorphedQuery {
+    /// The rewritten query, or `None` when the subtree only held stopwords.
+    query: Option<TsQuery>,
+    /// Position slots before the first lexeme, or the total width when empty.
+    leading: u32,
+    /// Position slots after the last lexeme, or the total width when empty.
+    trailing: u32,
+}
+
+impl MorphedQuery {
+    /// A subtree made only of stopwords occupying `width` positions.
+    fn stopwords(width: u32) -> Self {
+        Self {
+            query: None,
+            leading: width,
+            trailing: width,
+        }
+    }
+}
+
+/// Lexizes one query lexeme into a query node, keeping its weights and prefix
+/// flag.
+fn lexeme_query_lexemes(lexeme: &TsQueryLexeme, words: &[String]) -> Option<TsQuery> {
+    let mut query: Option<TsQuery> = None;
+    for word in words {
+        let mut template = lexeme.clone();
+        template.word.clone_from(word);
+        let node = TsQuery::Lexeme(template);
+        query = Some(match query {
+            None => node,
+            Some(left) => TsQuery::And(Box::new(left), Box::new(node)),
+        });
+    }
+    query
+}
+
+/// Combines two morphed subtrees with a boolean operator, dropping stopword
+/// operands.
+fn combine_morphed(
+    left: MorphedQuery,
+    right: MorphedQuery,
+    combine: fn(TsQuery, TsQuery) -> TsQuery,
+) -> MorphedQuery {
+    match (left.query, right.query) {
+        (Some(left_query), Some(right_query)) => MorphedQuery {
+            query: Some(combine(left_query, right_query)),
+            leading: left.leading,
+            trailing: right.trailing,
+        },
+        (Some(query), None) => MorphedQuery {
+            query: Some(query),
+            leading: left.leading,
+            trailing: left.trailing,
+        },
+        (None, Some(query)) => MorphedQuery {
+            query: Some(query),
+            leading: right.leading,
+            trailing: right.trailing,
+        },
+        (None, None) => MorphedQuery::stopwords(left.leading.max(right.leading)),
+    }
+}
+
+/// Rewrites a parsed tsquery by lexizing every operand with `configuration`.
+fn morph_query(
+    catalog: &TextSearchCatalog,
+    configuration: &TextSearchConfiguration,
+    query: &TsQuery,
+) -> Result<MorphedQuery, FuncError> {
+    match query {
+        TsQuery::Empty => Ok(MorphedQuery::stopwords(0)),
+        TsQuery::Lexeme(lexeme) => {
+            let (tokens, consumed) = lexize_document(catalog, configuration, &lexeme.word)?;
+            if tokens.is_empty() {
+                return Ok(MorphedQuery::stopwords(consumed.max(1)));
+            }
+            let first = tokens.first().map_or(1, |(position, _)| *position);
+            let last = tokens.last().map_or(first, |(position, _)| *position);
+            let mut combined: Option<(u32, TsQuery)> = None;
+            for (position, words) in tokens {
+                let Some(node) = lexeme_query_lexemes(lexeme, &words) else {
+                    continue;
+                };
+                combined = Some(match combined {
+                    None => (position, node),
+                    Some((previous_position, left)) => {
+                        let distance = position.saturating_sub(previous_position).max(1);
+                        let distance = u16::try_from(distance).unwrap_or(u16::MAX);
+                        (
+                            position,
+                            TsQuery::Phrase {
+                                distance,
+                                left: Box::new(left),
+                                right: Box::new(node),
+                            },
+                        )
+                    }
+                });
+            }
+            Ok(MorphedQuery {
+                query: combined.map(|(_, query)| query),
+                leading: first.saturating_sub(1),
+                trailing: consumed.saturating_sub(last),
+            })
+        }
+        TsQuery::And(left, right) => {
+            let left = morph_query(catalog, configuration, left)?;
+            let right = morph_query(catalog, configuration, right)?;
+            Ok(combine_morphed(left, right, |left, right| {
+                TsQuery::And(Box::new(left), Box::new(right))
+            }))
+        }
+        TsQuery::Or(left, right) => {
+            let left = morph_query(catalog, configuration, left)?;
+            let right = morph_query(catalog, configuration, right)?;
+            Ok(combine_morphed(left, right, |left, right| {
+                TsQuery::Or(Box::new(left), Box::new(right))
+            }))
+        }
+        TsQuery::Not(operand) => {
+            let operand = morph_query(catalog, configuration, operand)?;
+            Ok(MorphedQuery {
+                query: operand.query.map(|query| TsQuery::Not(Box::new(query))),
+                leading: operand.leading,
+                trailing: operand.trailing,
+            })
+        }
+        TsQuery::Phrase {
+            distance,
+            left,
+            right,
+        } => {
+            let left = morph_query(catalog, configuration, left)?;
+            let right = morph_query(catalog, configuration, right)?;
+            let distance = u32::from(*distance);
+            match (left.query, right.query) {
+                (Some(left_query), Some(right_query)) => {
+                    let total = left.trailing.saturating_add(distance).saturating_add(right.leading);
+                    let total = total.max(1);
+                    Ok(MorphedQuery {
+                        query: Some(TsQuery::Phrase {
+                            distance: u16::try_from(total).unwrap_or(u16::MAX),
+                            left: Box::new(left_query),
+                            right: Box::new(right_query),
+                        }),
+                        leading: left.leading,
+                        trailing: right.trailing,
+                    })
+                }
+                (Some(left_query), None) => Ok(MorphedQuery {
+                    query: Some(left_query),
+                    leading: left.leading,
+                    trailing: left
+                        .trailing
+                        .saturating_add(distance)
+                        .saturating_add(right.leading.saturating_sub(1)),
+                }),
+                (None, Some(right_query)) => Ok(MorphedQuery {
+                    query: Some(right_query),
+                    leading: right
+                        .leading
+                        .saturating_add(distance)
+                        .saturating_add(left.leading.saturating_sub(1)),
+                    trailing: right.trailing,
+                }),
+                (None, None) => {
+                    let width = left
+                        .leading
+                        .saturating_add(distance)
+                        .saturating_add(right.leading.saturating_sub(1))
+                        .max(1);
+                    Ok(MorphedQuery::stopwords(width))
+                }
+            }
+        }
+    }
+}
+
+/// Builds a tsquery for `text` using configuration `oid`.
+fn to_tsquery_with_oid(oid: u32, text: &str) -> Result<TsQuery, FuncError> {
+    let catalog = text_search_catalog();
+    let configuration = configuration_from_oid(&catalog, oid)?;
+    let has_operators = text.chars().any(|character| {
+        matches!(
+            character,
+            '&' | '|' | '!' | '<' | '>' | '(' | ')' | ':' | '*'
+        )
+    });
+    if !has_operators {
+        let (tokens, _) = lexize_document(&catalog, &configuration, text)?;
+        return Ok(and_query_from_tokens(tokens));
+    }
+    let parsed =
+        TsQuery::parse(text).map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    let morphed = morph_query(&catalog, &configuration, &parsed)?;
+    Ok(morphed.query.unwrap_or(TsQuery::Empty))
 }
 
 /// `to_tsquery(text)`.
 fn to_tsquery(args: &[Datum]) -> Result<Datum, FuncError> {
-    parse_query(text_arg(args, 0)?)
-        .map(Datum::TsQuery)
-        .map_err(|error| FuncError::InvalidArgument(error.to_string()))
+    let text = text_arg(args, 0)?;
+    let oid = default_configuration_oid()?;
+    Ok(Datum::TsQuery(to_tsquery_with_oid(oid, text)?))
 }
 
 /// `to_tsquery(config, text)`.
 fn to_tsquery_config(args: &[Datum]) -> Result<Datum, FuncError> {
-    text_arg(args, 0)?;
-    to_tsquery(&args[1..])
+    let oid = configuration_arg(args, 0)?;
+    let text = text_arg(args, 1)?;
+    Ok(Datum::TsQuery(to_tsquery_with_oid(oid, text)?))
+}
+
+/// Builds an AND tsquery for `text` using configuration `oid`.
+fn plainto_tsquery_with_oid(oid: u32, text: &str) -> Result<TsQuery, FuncError> {
+    let catalog = text_search_catalog();
+    let configuration = configuration_from_oid(&catalog, oid)?;
+    let (tokens, _) = lexize_document(&catalog, &configuration, text)?;
+    Ok(and_query_from_tokens(tokens))
 }
 
 /// `plainto_tsquery(text)`.
 fn plainto_tsquery(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::TsQuery(plain_query(text_arg(args, 0)?)))
+    let text = text_arg(args, 0)?;
+    let oid = default_configuration_oid()?;
+    Ok(Datum::TsQuery(plainto_tsquery_with_oid(oid, text)?))
 }
 
 /// `plainto_tsquery(config, text)`.
 fn plainto_tsquery_config(args: &[Datum]) -> Result<Datum, FuncError> {
-    text_arg(args, 0)?;
-    plainto_tsquery(&args[1..])
+    let oid = configuration_arg(args, 0)?;
+    let text = text_arg(args, 1)?;
+    Ok(Datum::TsQuery(plainto_tsquery_with_oid(oid, text)?))
 }
 
-/// `websearch_to_tsquery(text)`.
-///
-/// Web-search syntax is approximated by the plain-text conversion, which
-/// yields the same lexemes for bare words.
-fn websearch_to_tsquery(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::TsQuery(plain_query(text_arg(args, 0)?)))
-}
-
-/// `websearch_to_tsquery(config, text)`.
-fn websearch_to_tsquery_config(args: &[Datum]) -> Result<Datum, FuncError> {
-    text_arg(args, 0)?;
-    websearch_to_tsquery(&args[1..])
+/// Builds a phrase tsquery for `text` using configuration `oid`.
+fn phraseto_tsquery_with_oid(oid: u32, text: &str) -> Result<TsQuery, FuncError> {
+    let catalog = text_search_catalog();
+    let configuration = configuration_from_oid(&catalog, oid)?;
+    let (tokens, _) = lexize_document(&catalog, &configuration, text)?;
+    Ok(phrase_query_from_tokens(tokens))
 }
 
 /// `phraseto_tsquery(text)`.
 fn phraseto_tsquery(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::TsQuery(phrase_query(text_arg(args, 0)?)))
+    let text = text_arg(args, 0)?;
+    let oid = default_configuration_oid()?;
+    Ok(Datum::TsQuery(phraseto_tsquery_with_oid(oid, text)?))
 }
 
 /// `phraseto_tsquery(config, text)`.
 fn phraseto_tsquery_config(args: &[Datum]) -> Result<Datum, FuncError> {
-    text_arg(args, 0)?;
-    phraseto_tsquery(&args[1..])
+    let oid = configuration_arg(args, 0)?;
+    let text = text_arg(args, 1)?;
+    Ok(Datum::TsQuery(phraseto_tsquery_with_oid(oid, text)?))
+}
+
+/// One item recognized by the web-search query parser.
+enum WebSearchItem {
+    /// A plain word or quoted phrase.
+    Term {
+        /// Whether the term was prefixed with `-`.
+        negated: bool,
+        /// Tokens to lexize with the configuration.
+        text: String,
+    },
+    /// The `or` keyword.
+    Or,
+}
+
+/// Splits web-search input into terms and `or` operators.
+fn scan_websearch(text: &str) -> Vec<WebSearchItem> {
+    let characters: Vec<char> = text.chars().collect();
+    let mut items = Vec::new();
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if character.is_whitespace() {
+            index += 1;
+            continue;
+        }
+        if character == '"' {
+            let start = index + 1;
+            let mut end = start;
+            while end < characters.len() && characters[end] != '"' {
+                end += 1;
+            }
+            let content: String = characters[start..end].iter().collect();
+            if !content.trim().is_empty() {
+                items.push(WebSearchItem::Term {
+                    negated: false,
+                    text: content,
+                });
+            }
+            index = if end < characters.len() { end + 1 } else { end };
+            continue;
+        }
+        if character == '-' {
+            let next = index + 1;
+            if next < characters.len() && !characters[next].is_whitespace() {
+                if characters[next] == '"' {
+                    let start = next + 1;
+                    let mut end = start;
+                    while end < characters.len() && characters[end] != '"' {
+                        end += 1;
+                    }
+                    let content: String = characters[start..end].iter().collect();
+                    if !content.trim().is_empty() {
+                        items.push(WebSearchItem::Term {
+                            negated: true,
+                            text: content,
+                        });
+                    }
+                    index = if end < characters.len() { end + 1 } else { end };
+                    continue;
+                }
+                let start = next;
+                let mut end = start;
+                while end < characters.len()
+                    && (characters[end].is_alphanumeric() || characters[end] == '_')
+                {
+                    end += 1;
+                }
+                if end > start {
+                    let word: String = characters[start..end].iter().collect();
+                    items.push(WebSearchItem::Term {
+                        negated: true,
+                        text: word,
+                    });
+                    index = end;
+                    continue;
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if character.is_alphanumeric() || character == '_' {
+            let start = index;
+            let mut end = start;
+            while end < characters.len()
+                && (characters[end].is_alphanumeric() || characters[end] == '_')
+            {
+                end += 1;
+            }
+            let word: String = characters[start..end].iter().collect();
+            if word.eq_ignore_ascii_case("or") {
+                items.push(WebSearchItem::Or);
+            } else {
+                items.push(WebSearchItem::Term {
+                    negated: false,
+                    text: word,
+                });
+            }
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    items
+}
+
+/// Builds a web-search tsquery for `text` using configuration `oid`.
+fn websearch_to_tsquery_with_oid(oid: u32, text: &str) -> Result<TsQuery, FuncError> {
+    let catalog = text_search_catalog();
+    let configuration = configuration_from_oid(&catalog, oid)?;
+    let mut result: Option<TsQuery> = None;
+    let mut clause: Option<TsQuery> = None;
+    let items = scan_websearch(text);
+    for item in items {
+        match item {
+            WebSearchItem::Or => {
+                if let Some(current) = clause.take() {
+                    result = Some(match result {
+                        None => current,
+                        Some(left) => TsQuery::Or(Box::new(left), Box::new(current)),
+                    });
+                }
+            }
+            WebSearchItem::Term { negated, text } => {
+                let (tokens, _) = lexize_document(&catalog, &configuration, &text)?;
+                let mut term = phrase_query_from_tokens(tokens);
+                if negated {
+                    if matches!(term, TsQuery::Empty) {
+                        continue;
+                    }
+                    term = TsQuery::Not(Box::new(term));
+                }
+                if matches!(term, TsQuery::Empty) {
+                    continue;
+                }
+                clause = Some(match clause {
+                    None => term,
+                    Some(left) => TsQuery::And(Box::new(left), Box::new(term)),
+                });
+            }
+        }
+    }
+    if let Some(current) = clause {
+        result = Some(match result {
+            None => current,
+            Some(left) => TsQuery::Or(Box::new(left), Box::new(current)),
+        });
+    }
+    Ok(result.unwrap_or(TsQuery::Empty))
+}
+
+/// `websearch_to_tsquery(text)`.
+fn websearch_to_tsquery(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let oid = default_configuration_oid()?;
+    Ok(Datum::TsQuery(websearch_to_tsquery_with_oid(oid, text)?))
+}
+
+/// `websearch_to_tsquery(config, text)`.
+fn websearch_to_tsquery_config(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = configuration_arg(args, 0)?;
+    let text = text_arg(args, 1)?;
+    Ok(Datum::TsQuery(websearch_to_tsquery_with_oid(oid, text)?))
 }
 
 /// `tsvector @@ tsquery`.
@@ -1400,6 +1958,9 @@ fn parser_arg(args: &[Datum], index: usize) -> Result<u32, FuncError> {
 
 /// Resolves a configuration name to its OID.
 fn resolve_configuration_oid(name: &str) -> Result<u32, FuncError> {
+    if let Ok(oid) = name.trim().parse::<u32>() {
+        return Ok(oid);
+    }
     let catalog = text_search_catalog();
     resolve_configuration_name_with(&catalog, name).ok_or_else(|| FuncError::Runtime {
         sqlstate: "42704",
@@ -1486,30 +2047,10 @@ fn ts_debug(args: &[Datum]) -> Result<Datum, FuncError> {
     let (configuration_oid, document) = if args.len() >= 2 {
         (configuration_arg(args, 0)?, text_arg(args, 1)?)
     } else {
-        let document = text_arg(args, 0)?;
-        let configured = crate::session_context::session_context()
-            .and_then(|context| {
-                context
-                    .setting("default_text_search_config")
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "simple".to_owned());
-        let oid = resolve_configuration_name_with(&text_search_catalog(), &configured)
-            .ok_or_else(|| FuncError::Runtime {
-                sqlstate: "42704",
-                message: format!("text search configuration \"{configured}\" does not exist"),
-            })?;
-        (oid, document)
+        (default_configuration_oid()?, text_arg(args, 0)?)
     };
     let catalog = text_search_catalog();
-    let configuration = configuration_by_oid_with(&catalog, configuration_oid).ok_or_else(|| {
-        FuncError::Runtime {
-            sqlstate: "42704",
-            message: format!(
-                "cache lookup failed for text search configuration {configuration_oid}"
-            ),
-        }
-    })?;
+    let configuration = configuration_from_oid(&catalog, configuration_oid)?;
     let tokens = default_parser_tokens(document);
     let mut rows = Vec::with_capacity(tokens.len());
     for (tokid, token) in tokens {
@@ -1675,9 +2216,37 @@ fn collect_json_words(value: &JsonValue, filter: JsonFilter, words: &mut Vec<Str
     }
 }
 
+/// Lexizes pre-split words while keeping a continuous position counter.
+fn lexize_words(
+    catalog: &TextSearchCatalog,
+    configuration: &TextSearchConfiguration,
+    words: &[String],
+) -> Result<Vec<(u32, Vec<String>)>, FuncError> {
+    let mut tokens = Vec::new();
+    let mut position = 0u32;
+    for word in words {
+        for (token_type_id, token) in default_parser_tokens(word) {
+            let Some(lexemes) =
+                lexize_configuration_token(catalog, configuration, token_type_id, &token)?
+            else {
+                continue;
+            };
+            position += 1;
+            if !lexemes.is_empty() {
+                tokens.push((position, lexemes));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
 /// Shared implementation of the `json_to_tsvector`/`jsonb_to_tsvector`
 /// overloads.
-fn json_to_tsvector_value(value: &Datum, filter: JsonFilter) -> Result<Datum, FuncError> {
+fn json_to_tsvector_value(
+    oid: u32,
+    value: &Datum,
+    filter: JsonFilter,
+) -> Result<Datum, FuncError> {
     let text = match value {
         Datum::Json(text) | Datum::Jsonb(text) => text,
         other => return Err(wrong_type("json", Some(other))),
@@ -1686,21 +2255,25 @@ fn json_to_tsvector_value(value: &Datum, filter: JsonFilter) -> Result<Datum, Fu
         JsonValue::parse(text).map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
     let mut words = Vec::new();
     collect_json_words(&parsed, filter, &mut words);
-    Ok(Datum::TsVector(build_vector(&words)?))
+    let catalog = text_search_catalog();
+    let configuration = configuration_from_oid(&catalog, oid)?;
+    let tokens = lexize_words(&catalog, &configuration, &words)?;
+    Ok(Datum::TsVector(vector_from_tokens(tokens)))
 }
 
 /// `json_to_tsvector(document)` and `jsonb_to_tsvector(document)`.
 fn json_to_tsvector_default(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = args.first().ok_or_else(|| wrong_type("json", None))?;
-    json_to_tsvector_value(value, JsonFilter::ALL)
+    let oid = default_configuration_oid()?;
+    json_to_tsvector_value(oid, value, JsonFilter::ALL)
 }
 
 /// `json_to_tsvector(config, document)` and `jsonb_to_tsvector(config,
 /// document)`.
 fn json_to_tsvector_config(args: &[Datum]) -> Result<Datum, FuncError> {
-    text_arg(args, 0)?;
+    let oid = configuration_arg(args, 0)?;
     let value = args.get(1).ok_or_else(|| wrong_type("json", None))?;
-    json_to_tsvector_value(value, JsonFilter::ALL)
+    json_to_tsvector_value(oid, value, JsonFilter::ALL)
 }
 
 /// `json_to_tsvector(document, filter)` and `jsonb_to_tsvector(document,
@@ -1708,14 +2281,15 @@ fn json_to_tsvector_config(args: &[Datum]) -> Result<Datum, FuncError> {
 fn json_to_tsvector_filter(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = args.first().ok_or_else(|| wrong_type("json", None))?;
     let filter = args.get(1).ok_or_else(|| wrong_type("text[]", None))?;
-    json_to_tsvector_value(value, JsonFilter::parse(filter)?)
+    let oid = default_configuration_oid()?;
+    json_to_tsvector_value(oid, value, JsonFilter::parse(filter)?)
 }
 
 /// `json_to_tsvector(config, document, filter)` and
 /// `jsonb_to_tsvector(config, document, filter)`.
 fn json_to_tsvector_config_filter(args: &[Datum]) -> Result<Datum, FuncError> {
-    text_arg(args, 0)?;
+    let oid = configuration_arg(args, 0)?;
     let value = args.get(1).ok_or_else(|| wrong_type("json", None))?;
     let filter = args.get(2).ok_or_else(|| wrong_type("text[]", None))?;
-    json_to_tsvector_value(value, JsonFilter::parse(filter)?)
+    json_to_tsvector_value(oid, value, JsonFilter::parse(filter)?)
 }
