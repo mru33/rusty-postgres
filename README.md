@@ -104,13 +104,13 @@ Measured reference run (2026-12-29, same harness, local Docker image `postgres:1
 
 | Workload | PostgreSQL (docker, 16-alpine) | rusty-postgres (debug) | Gap |
 |---|---:|---:|---:|
-| Startup to ready | 9 ms* | 424 ms | readiness wait* |
-| Insert batch (200 rows) | 5.52 ms (36,246 rows/s) | 174.29 ms (1,148 rows/s) | rusty 31.6x slower |
-| Point selects by PK (50) | 0.46 ms avg (2,185 q/s) | 212.93 ms avg (4.7 q/s) | rusty 465.4x slower |
-| Seq scan aggregate (200 rows) | 0.48 ms avg (2,105 q/s) | 140.37 ms avg (7.1 q/s) | rusty 295.5x slower |
-| Join aggregate (200 rows) | 0.63 ms avg (1,596 q/s) | 160.47 ms avg (6.2 q/s) | rusty 256.1x slower |
-| Update (PK range) | 3.24 ms avg (309 q/s) | 167.81 ms avg (6.0 q/s) | rusty 51.8x slower |
-| Delete (200 rows) | 2.51 ms (79,733 rows/s) | 185.66 ms (1,077 rows/s) | rusty 74.0x slower |
+| Startup to ready | 9 ms* | 325 ms | readiness wait* |
+| Insert batch (200 rows) | 2.16 ms (92,719 rows/s) | 132.24 ms (1,512 rows/s) | rusty 61.3x slower |
+| Point selects by PK (50) | 0.40 ms avg (2,508 q/s) | 145.75 ms avg (6.9 q/s) | rusty 365.6x slower |
+| Seq scan aggregate (200 rows) | 0.33 ms avg (3,042 q/s) | 67.19 ms avg (14.9 q/s) | rusty 204.4x slower |
+| Join aggregate (200 rows) | 0.43 ms avg (2,322 q/s) | 67.20 ms avg (14.9 q/s) | rusty 156.1x slower |
+| Update (PK range) | 1.49 ms avg (669 q/s) | 88.11 ms avg (11.3 q/s) | rusty 58.9x slower |
+| Delete (200 rows) | 1.34 ms (149,143 rows/s) | 123.53 ms (1,619 rows/s) | rusty 92.1x slower |
 
 \*PostgreSQL startup row is readiness-wait time against an already-running container (not a cold start). Use `postgres:latest`/`postgres:18` for an apples-to-apples reference run.
 
