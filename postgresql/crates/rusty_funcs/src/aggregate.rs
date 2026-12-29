@@ -786,6 +786,8 @@ pub(crate) enum RangeAccumulator {
     Date(rusty_types::range::DateMultirange),
     /// `tsmultirange`.
     Timestamp(rusty_types::range::TimestampMultirange),
+    /// `tstzmultirange`.
+    TimestampTz(rusty_types::range::TimestampTzMultirange),
 }
 
 /// A numeric accumulator that widens as needed.
@@ -1265,6 +1267,9 @@ impl AggregateState {
                 }
                 Some(RangeAccumulator::Timestamp(ranges)) => Datum::Multirange(Box::new(
                     rusty_types::range::MultirangeDatum::Timestamp(ranges),
+                )),
+                Some(RangeAccumulator::TimestampTz(ranges)) => Datum::Multirange(Box::new(
+                    rusty_types::range::MultirangeDatum::TimestampTz(ranges),
                 )),
             }),
             State::RangeIntersect(value) => Ok(value.unwrap_or(Datum::Null)),

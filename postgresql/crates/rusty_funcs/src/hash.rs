@@ -1122,6 +1122,16 @@ fn hash_multirange_datum_32(multirange: &MultirangeDatum) -> Result<u32, FuncErr
                     .wrapping_add(range_hash);
             }
         }
+        MultirangeDatum::TimestampTz(mr) => {
+            for range in mr.ranges() {
+                let range_hash =
+                    hash_range_generic(range, &|value| hash_int8_folded(value.micros()));
+                result = result
+                    .wrapping_shl(5)
+                    .wrapping_sub(result)
+                    .wrapping_add(range_hash);
+            }
+        }
     }
     Ok(result)
 }
@@ -1173,6 +1183,17 @@ fn hash_multirange_datum_64(multirange: &MultirangeDatum, seed: u64) -> Result<u
             }
         }
         MultirangeDatum::Timestamp(mr) => {
+            for range in mr.ranges() {
+                let range_hash = hash_range_generic_extended(range, seed, &|value, seed| {
+                    hash_int8_extended_folded(value.micros(), seed)
+                });
+                result = result
+                    .wrapping_shl(5)
+                    .wrapping_sub(result)
+                    .wrapping_add(range_hash);
+            }
+        }
+        MultirangeDatum::TimestampTz(mr) => {
             for range in mr.ranges() {
                 let range_hash = hash_range_generic_extended(range, seed, &|value, seed| {
                     hash_int8_extended_folded(value.micros(), seed)

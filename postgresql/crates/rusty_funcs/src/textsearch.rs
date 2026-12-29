@@ -206,13 +206,30 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "tsquery_and",
+        &[OID_TSQUERY, OID_TSQUERY],
+        OID_TSQUERY,
+        true,
+        query_and,
+    )?;
+    scalar(
+        registry,
         "||",
         &[OID_TSQUERY, OID_TSQUERY],
         OID_TSQUERY,
         true,
         query_or,
     )?;
+    scalar(
+        registry,
+        "tsquery_or",
+        &[OID_TSQUERY, OID_TSQUERY],
+        OID_TSQUERY,
+        true,
+        query_or,
+    )?;
     scalar(registry, "!!", &[OID_TSQUERY], OID_TSQUERY, true, query_not)?;
+    scalar(registry, "tsquery_not", &[OID_TSQUERY], OID_TSQUERY, true, query_not)?;
     scalar(
         registry,
         "||",

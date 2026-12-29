@@ -15,6 +15,9 @@ use crate::registry::{Registry, scalar};
 
 /// Registers money arithmetic, comparisons and the `cash_words` stub.
 pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
+    scalar(registry, "money", &[OID_NUMERIC], OID_MONEY, true, numeric_to_money)?;
+    scalar(registry, "money", &[OID_INT4], OID_MONEY, true, int4_to_money)?;
+    scalar(registry, "money", &[OID_INT8], OID_MONEY, true, int8_to_money)?;
     let money_pair = &[OID_MONEY, OID_MONEY];
     scalar(
         registry,
@@ -286,6 +289,32 @@ fn float_arg(args: &[Datum], index: usize) -> Result<f64, FuncError> {
         Some(Datum::Int4(value)) => Ok(f64::from(*value)),
         other => Err(wrong_type("double precision", other)),
     }
+}
+
+/// `money(numeric)`.
+fn numeric_to_money(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = numeric_arg(args, 0)?;
+    Ok(Datum::Money(
+        Money::from_numeric(&value).map_err(|e| FuncError::InvalidArgument(e.to_string()))?,
+    ))
+}
+
+/// `money(int4)`.
+fn int4_to_money(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = int_arg(args, 0)? as i64;
+    let cents = value
+        .checked_mul(100)
+        .ok_or(FuncError::InvalidArgument("money out of range".into()))?;
+    Ok(Datum::Money(Money::from_cents(cents)))
+}
+
+/// `money(int8)`.
+fn int8_to_money(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = int8_arg(args, 0)?;
+    let cents = value
+        .checked_mul(100)
+        .ok_or(FuncError::InvalidArgument("money out of range".into()))?;
+    Ok(Datum::Money(Money::from_cents(cents)))
 }
 
 /// Builds an error for an argument of an unexpected type.
