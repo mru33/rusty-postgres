@@ -20,23 +20,24 @@ impl ExecNode for ProjectNode {
     }
 
     fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
-        let batch = match self.input.next_batch()? {
+        let mut batch = match self.input.next_batch()? {
             Ok(batch) => batch,
             Err(error) => return Some(Err(error)),
         };
-        let columns = self
-            .expressions
-            .iter()
-            .map(|expression| expression.eval(&batch))
-            .collect::<Result<Vec<_>, _>>();
-        match columns.and_then(|columns| Batch::try_new_with_len(columns, batch.len())) {
-            Ok(projected) => {
-                let projected = match batch.tids() {
-                    Some(tids) => projected.with_tids(tids.to_vec()),
-                    None => projected,
-                };
-                Some(Ok(projected))
+        let tids = batch.take_tids();
+        let row_count = batch.len();
+        let mut columns = Vec::with_capacity(self.expressions.len());
+        for expression in &self.expressions {
+            match expression.eval(&batch) {
+                Ok(column) => columns.push(column),
+                Err(error) => return Some(Err(error)),
             }
+        }
+        match Batch::try_new_with_len(columns, row_count) {
+            Ok(projected) => Some(Ok(match tids {
+                Some(tids) => projected.with_tids(tids),
+                None => projected,
+            })),
             Err(error) => Some(Err(error)),
         }
     }

@@ -1652,10 +1652,14 @@ impl HeapTable {
         counters.prefetch_hits += prefetch_hits;
         page.validate()?;
         let meta = RedirectMeta::collect(&page)?;
-        let hidden = self.hidden_chain_versions(&page, block)?;
+        let hidden = if meta.targets.is_empty() && meta.history.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.hidden_chain_versions(&page, block)?
+        };
         let count = page.item_count();
         let mut prune: Vec<(usize, Vec<u8>, u8)> = Vec::new();
-        let mut tuples = Vec::new();
+        let mut tuples = Vec::with_capacity(count);
         for index in 0..count {
             let id = page.item_id(index)?;
             if id.is_unused() || meta.history.contains(&index) || hidden.contains(&index) {
