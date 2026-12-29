@@ -386,9 +386,9 @@ fn parse_bool(text: &str) -> Option<bool> {
         b'y' if matches("yes") => Some(true),
         b'n' if matches("no") => Some(false),
         b'o' => {
-            if matches("on") {
+            if matches("on") && !matches("off") {
                 Some(true)
-            } else if matches("off") {
+            } else if matches("off") && !matches("on") {
                 Some(false)
             } else {
                 None
@@ -410,10 +410,10 @@ fn to_integer(value: &Datum, target: u32, min: i128, max: i128) -> Result<Datum,
         Datum::Int4(value) => i128::from(*value),
         Datum::Int8(value) => i128::from(*value),
         Datum::Oid(value) => i128::from(*value),
-        Datum::Float4(value) => round_float(f64::from(*value))?,
-        Datum::Float8(value) => round_float(*value)?,
-        Datum::Numeric(value) => round_numeric(value)?,
-        Datum::Money(value) => round_numeric(&value.to_numeric())?,
+        Datum::Float4(value) => round_float(f64::from(*value)).map_err(|e| map_int_overflow(e, target))?,
+        Datum::Float8(value) => round_float(*value).map_err(|e| map_int_overflow(e, target))?,
+        Datum::Numeric(value) => round_numeric(value).map_err(|e| map_int_overflow(e, target))?,
+        Datum::Money(value) => round_numeric(&value.to_numeric()).map_err(|e| map_int_overflow(e, target))?,
         Datum::Bool(value) => i128::from(*value),
         Datum::Bit(bits) | Datum::VarBit(bits) => bits
             .to_i64()
@@ -425,13 +425,13 @@ fn to_integer(value: &Datum, target: u32, min: i128, max: i128) -> Result<Datum,
             };
             let numeric = Numeric::parse(&number)
                 .map_err(|_| FuncError::InvalidTextRepresentation(number.clone()))?;
-            round_numeric(&numeric)?
+            round_numeric(&numeric).map_err(|e| map_int_overflow(e, target))?
         }
         Datum::Text(text) => parse_integer_text(text, target)?,
         other => return Err(undefined_cast(other, target)),
     };
     if rounded < min || rounded > max {
-        return Err(FuncError::Overflow);
+        return Err(out_of_range_for(target));
     }
     Ok(match target {
         OID_INT2 => Datum::Int2(rounded as i16),
@@ -473,12 +473,9 @@ fn bytea_to_integer(bytes: &[u8], target: u32) -> Result<Datum, FuncError> {
 
 /// Rounds a float to an integer using PostgreSQL's round-half-to-even.
 fn round_float(value: f64) -> Result<i128, FuncError> {
-    if value.is_nan() {
-        return Err(FuncError::InvalidArgument(
-            "cannot convert NaN to integer".into(),
-        ));
-    }
-    if value.is_infinite() {
+    if value.is_nan() || value.is_infinite() {
+        // PostgreSQL reports NaN/Infinity integer casts as out of range
+        // (SQLSTATE 22003), not as a generic invalid-argument error.
         return Err(FuncError::Overflow);
     }
     let rounded = value.round_ties_even();
@@ -506,13 +503,43 @@ fn round_numeric(value: &Numeric) -> Result<i128, FuncError> {
     Ok(rounded)
 }
 
+/// Returns the type-specific out-of-range error for an integer target.
+fn out_of_range_for(target: u32) -> FuncError {
+    match target {
+        OID_INT2 => FuncError::SmallintOverflow,
+        OID_INT8 => FuncError::BigintOverflow,
+        _ => FuncError::Overflow,
+    }
+}
+
+/// Maps a generic integer overflow to the target type's overflow error.
+fn map_int_overflow(err: FuncError, target: u32) -> FuncError {
+    match err {
+        FuncError::Overflow => out_of_range_for(target),
+        other => other,
+    }
+}
+
 /// Parses an integer literal in PostgreSQL's integer input syntax.
 fn parse_integer_text(text: &str, target: u32) -> Result<i128, FuncError> {
     let trimmed = text.trim();
-    let parsed: i128 = trimmed
-        .parse()
-        .map_err(|_| invalid_text(type_name(target), text))?;
-    Ok(parsed)
+    match trimmed.parse::<i128>() {
+        Ok(parsed) => Ok(parsed),
+        Err(_) => {
+            // A syntactically valid integer that does not fit i128 is out of
+            // range for every PostgreSQL integer type (SQLSTATE 22003), not an
+            // invalid-text-syntax error.
+            let digits = trimmed
+                .strip_prefix('+')
+                .or_else(|| trimmed.strip_prefix('-'))
+                .unwrap_or(trimmed);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                Err(out_of_range_for(target))
+            } else {
+                Err(invalid_text(integer_type_name(target), text))
+            }
+        }
+    }
 }
 
 /// Converts a value to `numeric`.
