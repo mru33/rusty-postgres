@@ -25,7 +25,13 @@ use crate::error::HeapError;
 use crate::toast::Compression;
 
 /// Default number of buffers in a [`PageStore`].
-pub const DEFAULT_BUFFERS: usize = 1024;
+///
+/// Each relation owns its own pool (a heap table has both a main and a toast
+/// store), so this is kept modest: 64 pages is 512 KiB per store, and pages
+/// beyond the pool are evicted to the relation file and served by the OS page
+/// cache. A large per-relation pool multiplies memory by the number of open
+/// relations.
+pub const DEFAULT_BUFFERS: usize = 64;
 
 /// Magic number at the start of a compressed heap page (`b"RCHP"`).
 pub const COMPRESSED_PAGE_MAGIC: u32 = 0x5048_4352;
