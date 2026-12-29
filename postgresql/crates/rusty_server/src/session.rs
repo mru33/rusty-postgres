@@ -35,11 +35,11 @@ use rusty_tls::{ServerConfig, TlsAcceptor};
 use rusty_pgwire::{
     CopyFormat, FieldDescription, FrontendMessage, PROTOCOL_VERSION_3_0, PgWireError,
     StartupRequest, StatementTarget, TransactionStatus, authentication_ok, backend_key_data,
-    bind_complete, close_complete, command_complete, copy_both_response,
-    copy_in_response, copy_out_response, data_row, empty_query_response, error_response,
+    bind_complete, close_complete, command_complete, command_complete_into, copy_both_response,
+    copy_in_response, copy_out_response, data_row, data_row_into, empty_query_response, error_response,
     negotiate_protocol_version, no_data, notification_response, parameter_description,
     parameter_status, parse_complete, portal_suspended, read_frontend_message, read_startup,
-    ready_for_query, row_description,
+    ready_for_query, row_description, row_description_into,
 };
 use rusty_funcs::{
     CursorInfo, PreparedStatementInfo, SessionContext, SettingDetail,
@@ -2447,10 +2447,11 @@ impl Session {
         } else {
             rows.len()
         };
-        let fields = portal.fields.clone();
-        let result_formats = portal.result_formats.clone();
+        let fields = portal.fields.as_deref();
+        let result_formats = portal.result_formats.as_slice();
+        let mut scratch = String::new();
         for row in &rows[start..end] {
-            encode_data_row(out, row, fields.as_deref(), &result_formats)?;
+            encode_data_row(out, row, fields, result_formats, &mut scratch)?;
         }
         if end < rows.len() {
             portal.position = end;
@@ -4113,18 +4114,19 @@ fn copy_done() -> Vec<u8> {
 /// the extended path (without it: `Describe` already sent the shape).
 fn encode_result(out: &mut Vec<u8>, result: &QueryResult, include_row_description: bool) {
     if include_row_description && !result.fields.is_empty() {
-        out.extend(row_description(&result.fields));
+        row_description_into(out, &result.fields);
     }
+    let mut scratch = String::new();
     for row in &result.rows {
         // Simple-query and non-portal paths use text format.
-        if let Err(error) = encode_data_row(out, row, Some(&result.fields), &[]) {
+        if let Err(error) = encode_data_row(out, row, Some(&result.fields), &[], &mut scratch) {
             // This should not happen for text encoding; fall back to an empty row.
             let _ = error;
-            out.extend(data_row(&[]));
+            data_row_into(out, &[]);
         }
     }
     if !result.tag.is_empty() {
-        out.extend(command_complete(&result.tag));
+        command_complete_into(out, &result.tag);
     }
 }
 
@@ -4158,14 +4160,48 @@ fn encode_data_row(
     row: &[Datum],
     fields: Option<&[FieldDescription]>,
     result_formats: &[i16],
+    scratch: &mut String,
 ) -> Result<(), DbError> {
-    let mut columns: Vec<Option<Vec<u8>>> = Vec::with_capacity(row.len());
-    for (index, datum) in row.iter().enumerate() {
+    let count = row.len().min(i16::MAX as usize);
+    let uniform_format = match result_formats.len() {
+        0 => Some(0i16),
+        1 => Some(result_formats[0]),
+        _ => None,
+    };
+    let all_text = uniform_format == Some(0);
+
+    if all_text {
+        // Fast path: text-only rows are infallible and avoid per-row temp vectors.
+        let start = out.len();
+        out.push(b'D');
+        out.extend_from_slice(&0i32.to_be_bytes()); // length placeholder
+        out.extend_from_slice(&(count as i16).to_be_bytes());
+        for datum in row.iter().take(count) {
+            if datum.is_null() {
+                out.extend_from_slice(&(-1i32).to_be_bytes());
+                continue;
+            }
+            scratch.clear();
+            let _ = std::fmt::Write::write_fmt(scratch, format_args!("{datum}"));
+            let bytes = scratch.as_bytes();
+            let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&bytes[..len as usize]);
+        }
+        let msg_len = i32::try_from(out.len() - start - 1).unwrap_or(i32::MAX);
+        out[start + 1..start + 5].copy_from_slice(&msg_len.to_be_bytes());
+        return Ok(());
+    }
+
+    // Binary/mixed formats: pre-encode so we don't emit a partial DataRow on error.
+    let mut columns: Vec<Option<Vec<u8>>> = Vec::with_capacity(count);
+    for index in 0..count {
+        let datum = &row[index];
         if datum.is_null() {
             columns.push(None);
             continue;
         }
-        let format = result_format_for(result_formats, index);
+        let format = uniform_format.unwrap_or_else(|| result_formats.get(index).copied().unwrap_or(0));
         if format == 1 {
             let oid = fields
                 .and_then(|f| f.get(index))
@@ -4182,11 +4218,13 @@ fn encode_data_row(
             })?;
             columns.push(Some(bytes));
         } else {
-            columns.push(Some(datum.to_string().into_bytes()));
+            scratch.clear();
+            let _ = std::fmt::Write::write_fmt(scratch, format_args!("{datum}"));
+            columns.push(Some(scratch.as_bytes().to_vec()));
         }
     }
     let refs: Vec<Option<&[u8]>> = columns.iter().map(|value| value.as_deref()).collect();
-    out.extend(data_row(&refs));
+    data_row_into(out, &refs);
     Ok(())
 }
 

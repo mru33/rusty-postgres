@@ -367,23 +367,72 @@ pub fn notification_response(process_id: i32, channel: &str, payload: &str) -> V
     frame(b'A', &body)
 }
 
+/// Appends a `RowDescription` (`'T'`) message to `out`.
+///
+/// At most [`i16::MAX`] fields are encoded.
+pub fn row_description_into(out: &mut Vec<u8>, fields: &[FieldDescription]) {
+    let count = fields.len().min(i16::MAX as usize);
+    let body_len: usize = 2 + fields[..count]
+        .iter()
+        .map(|field| {
+            let name_len = field.name.as_bytes().iter().position(|&b| b == 0).unwrap_or(field.name.len());
+            name_len + 1 + 4 + 2 + 4 + 2 + 4 + 2
+        })
+        .sum::<usize>();
+    out.reserve(1 + 4 + body_len);
+    let start = out.len();
+    out.push(b'T');
+    out.extend_from_slice(&0i32.to_be_bytes()); // length placeholder
+    out.extend_from_slice(&(count as i16).to_be_bytes());
+    for field in &fields[..count] {
+        push_cstr(out, &field.name);
+        out.extend_from_slice(&field.table_oid.to_be_bytes());
+        out.extend_from_slice(&field.column_attribute.to_be_bytes());
+        out.extend_from_slice(&field.type_oid.to_be_bytes());
+        out.extend_from_slice(&field.type_size.to_be_bytes());
+        out.extend_from_slice(&field.type_modifier.to_be_bytes());
+        out.extend_from_slice(&field.format_code.to_be_bytes());
+    }
+    let msg_len = i32::try_from(out.len() - start - 1).unwrap_or(i32::MAX);
+    out[start + 1..start + 5].copy_from_slice(&msg_len.to_be_bytes());
+}
+
 /// Builds `RowDescription` (`'T'`) for the given fields.
 ///
 /// At most [`i16::MAX`] fields are encoded.
 pub fn row_description(fields: &[FieldDescription]) -> Vec<u8> {
-    let count = fields.len().min(i16::MAX as usize);
-    let mut payload = Vec::with_capacity(2 + count * 18);
-    payload.extend_from_slice(&(count as i16).to_be_bytes());
-    for field in &fields[..count] {
-        push_cstr(&mut payload, &field.name);
-        payload.extend_from_slice(&field.table_oid.to_be_bytes());
-        payload.extend_from_slice(&field.column_attribute.to_be_bytes());
-        payload.extend_from_slice(&field.type_oid.to_be_bytes());
-        payload.extend_from_slice(&field.type_size.to_be_bytes());
-        payload.extend_from_slice(&field.type_modifier.to_be_bytes());
-        payload.extend_from_slice(&field.format_code.to_be_bytes());
+    let mut out = Vec::new();
+    row_description_into(&mut out, fields);
+    out
+}
+
+/// Appends a `DataRow` (`'D'`) message to `out`.
+///
+/// `None` encodes a SQL `NULL`. At most [`i16::MAX`] columns are encoded, and a
+/// value longer than [`i32::MAX`] bytes is truncated.
+pub fn data_row_into(out: &mut Vec<u8>, columns: &[Option<&[u8]>]) {
+    let count = columns.len().min(i16::MAX as usize);
+    let data_len: usize = columns[..count]
+        .iter()
+        .map(|c| 4 + c.map_or(0, |b| b.len().min(i32::MAX as usize)))
+        .sum();
+    out.reserve(1 + 4 + 2 + data_len);
+    let start = out.len();
+    out.push(b'D');
+    out.extend_from_slice(&0i32.to_be_bytes()); // length placeholder
+    out.extend_from_slice(&(count as i16).to_be_bytes());
+    for column in &columns[..count] {
+        match column {
+            Some(bytes) => {
+                let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+                out.extend_from_slice(&len.to_be_bytes());
+                out.extend_from_slice(&bytes[..len as usize]);
+            }
+            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+        }
     }
-    frame(b'T', &payload)
+    let msg_len = i32::try_from(out.len() - start - 1).unwrap_or(i32::MAX);
+    out[start + 1..start + 5].copy_from_slice(&msg_len.to_be_bytes());
 }
 
 /// Builds `DataRow` (`'D'`) from column values.
@@ -391,27 +440,28 @@ pub fn row_description(fields: &[FieldDescription]) -> Vec<u8> {
 /// `None` encodes a SQL `NULL`. At most [`i16::MAX`] columns are encoded, and a
 /// value longer than [`i32::MAX`] bytes is truncated.
 pub fn data_row(columns: &[Option<&[u8]>]) -> Vec<u8> {
-    let count = columns.len().min(i16::MAX as usize);
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&(count as i16).to_be_bytes());
-    for column in &columns[..count] {
-        match column {
-            Some(bytes) => {
-                let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
-                payload.extend_from_slice(&len.to_be_bytes());
-                payload.extend_from_slice(&bytes[..len as usize]);
-            }
-            None => payload.extend_from_slice(&(-1i32).to_be_bytes()),
-        }
-    }
-    frame(b'D', &payload)
+    let mut out = Vec::new();
+    data_row_into(&mut out, columns);
+    out
+}
+
+/// Appends a `CommandComplete` (`'C'`) message to `out`.
+pub fn command_complete_into(out: &mut Vec<u8>, tag: &str) {
+    let tag_len = tag.as_bytes().iter().position(|&b| b == 0).unwrap_or(tag.len());
+    out.reserve(1 + 4 + tag_len + 1);
+    let start = out.len();
+    out.push(b'C');
+    out.extend_from_slice(&0i32.to_be_bytes()); // length placeholder
+    push_cstr(out, tag);
+    let msg_len = i32::try_from(out.len() - start - 1).unwrap_or(i32::MAX);
+    out[start + 1..start + 5].copy_from_slice(&msg_len.to_be_bytes());
 }
 
 /// Builds `CommandComplete` (`'C'`) with a command tag such as `SELECT 1`.
 pub fn command_complete(tag: &str) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(tag.len() + 1);
-    push_cstr(&mut payload, tag);
-    frame(b'C', &payload)
+    let mut out = Vec::new();
+    command_complete_into(&mut out, tag);
+    out
 }
 
 /// Builds `ErrorResponse` (`'E'`) from `fields`.
