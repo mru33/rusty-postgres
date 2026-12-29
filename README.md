@@ -48,6 +48,34 @@ Measured on 2026-12-29 (debug build, fresh `initdb` data dir, `scripts/behaviora
 
 Scope: curated smoke cases (rows/columns/tags/SQLSTATEs). Not the full PostgreSQL regression suite and not proof of full semantic equivalence.
 
+## PG regress compatibility (subset)
+
+`scripts/pg_regress_parity.py` runs a small tracked PostgreSQL-style regress subset against a freshly initialized rusty-postgres server and reports pass/fail/skip per test.
+
+Command:
+
+```sh
+CARGO_TARGET_DIR="$HOME/rusty_postgres/verify-target" CARGO_INCREMENTAL=0 \
+  flock /tmp/opencode/build.lock cargo build -p rusty_server -p rusty_initdb --bins
+python3 scripts/pg_regress_parity.py
+```
+
+Measured on 2026-12-29 (debug build, fresh `initdb`, `scripts/pg_regress_subset/`):
+
+| Test | Statements | Result |
+|---|---:|---|
+| aggregates | 9 | pass |
+| boolean | 9 | pass |
+| errors (SQLSTATE) | 3 | pass |
+| int4 | 9 | pass |
+| joins | 8 | pass |
+| nulls | 7 | pass |
+| strings | 7 | pass |
+| txns | 11 | pass |
+| **Total** | **63** | **8/8 pass** |
+
+Scope: curated subset only (not the full PG regress suite, not a live differential run).
+
 ## Performance comparison
 
 Performance parity is a goal, not current reality. Current numbers are from debug/unoptimized builds.
