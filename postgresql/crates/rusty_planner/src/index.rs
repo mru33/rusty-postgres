@@ -49,6 +49,8 @@ pub struct IndexDescriptor {
     pub name: String,
     /// Indexed relation OID.
     pub relation_oid: Oid,
+    /// Index access method OID (`pg_class.relam`).
+    pub access_method: Oid,
     /// Indexed columns, in index order.
     pub columns: Vec<IndexColumn>,
     /// Whether the index is unique.
@@ -111,6 +113,7 @@ impl IndexDescriptor {
             oid: entry.oid,
             name: entry.name.clone(),
             relation_oid: entry.relation,
+            access_method: entry.access_method,
             columns,
             unique: entry.unique,
             primary: entry.primary,
@@ -122,6 +125,24 @@ impl IndexDescriptor {
             // visible, matching PostgreSQL's fresh-table assumption.
             all_visible_fraction: 0.9,
         })
+    }
+
+    /// Returns `true` when the index uses the BRIN access method.
+    #[must_use]
+    pub fn is_brin(&self) -> bool {
+        self.access_method == rusty_catalog::BRIN_AM
+    }
+
+    /// Returns `true` when the index can produce ordered output.
+    #[must_use]
+    pub fn supports_ordering(&self) -> bool {
+        !self.is_brin()
+    }
+
+    /// Returns `true` when the index can answer a query without heap fetches.
+    #[must_use]
+    pub fn supports_index_only(&self) -> bool {
+        !self.is_brin()
     }
 
     /// Sets the index/heap correlation.
@@ -336,6 +357,7 @@ mod tests {
             oid: Oid::new(16_384),
             name: "t_idx".to_owned(),
             relation_oid: Oid::new(16_000),
+            access_method: rusty_catalog::BTREE_AM,
             columns: vec![
                 IndexColumn {
                     attnum: 1,

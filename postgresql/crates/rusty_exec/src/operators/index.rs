@@ -153,6 +153,7 @@ fn condition_column(condition: &Expr) -> Option<&Expr> {
                 None
             }
         }
+        Expr::Between { expr, .. } => Some(expr),
         Expr::InList { expr, .. } => Some(expr),
         _ => None,
     }
@@ -208,6 +209,29 @@ fn key_range(compiler: &Compiler, conditions: &[Expr]) -> Result<KeyRange, ExecE
                     }
                     _ => {}
                 }
+            }
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+                symmetric,
+            } if is_var(expr) && is_constant(low) && is_constant(high) => {
+                let low_value = eval_constant(compiler, low)?;
+                let high_value = eval_constant(compiler, high)?;
+                if low_value.is_null() || high_value.is_null() {
+                    range.equal = Some(Vec::new());
+                    continue;
+                }
+                let (low_value, high_value) = if *symmetric
+                    && compare_values(&registry, &low_value, &high_value)? == Ordering::Greater
+                {
+                    (high_value, low_value)
+                } else {
+                    (low_value, high_value)
+                };
+                tighten_lower(&mut range, KeyBound::inclusive(low_value), &registry)?;
+                tighten_upper(&mut range, KeyBound::inclusive(high_value), &registry)?;
             }
             Expr::InList {
                 expr,

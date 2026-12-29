@@ -64,7 +64,10 @@ use rusty_funcs::{
     PrivilegeUser, Registry, SessionContext, cast, set_catalog_introspect_provider,
 };
 use rusty_heap::{HEAP_RMID, HeapPageImageRedo, HeapRedo, HeapTable, Tid};
-use rusty_index::{BTreeIndex, OrdComparator};
+use rusty_index::{
+    BTreeIndex, BrinIndex, BrinRange, BrinRecheck, DEFAULT_PAGES_PER_RANGE, MAX_KEY_SIZE,
+    OrdComparator,
+};
 use rusty_initdb::{CatalogSnapshot, read_snapshot, write_snapshot};
 use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus};
 use rusty_planner::plan::{Plan, PlanColumn, Project};
@@ -1191,14 +1194,10 @@ impl Engine {
                 Ok(_) => {}
             }
             let path = index_path(&data_dir, entry.oid.value());
-            let btree = if path.exists() {
-                BTreeIndex::open(&path).map_err(index_error)?
-            } else {
-                BTreeIndex::create(&path, entry.unique).map_err(index_error)?
-            };
+            let backing = open_index_backing(&entry, &path)?;
             indexes.insert(
                 entry.oid.value(),
-                IndexStorage::from_entry(entry, btree, &catalog),
+                IndexStorage::from_entry(entry, backing, &catalog),
             );
         }
 
@@ -2086,13 +2085,20 @@ enum IndexKeySpec {
     Expression { text: String },
 }
 
-/// A catalog index plus its B-tree and in-memory key image.
+/// On-disk access-method state of one index.
+enum IndexBacking {
+    BTree(BTreeIndex<OrdComparator>),
+    Brin(BrinIndex),
+}
+
+/// A catalog index plus its access-method state and in-memory key image.
 struct IndexStorage {
     entry: IndexEntry,
-    btree: BTreeIndex<OrdComparator>,
+    backing: IndexBacking,
     rows: Vec<IndexRow>,
     key_specs: Vec<IndexKeySpec>,
     column_names: Vec<String>,
+    is_columnar: bool,
 }
 
 impl IndexStorage {
@@ -2100,19 +2106,59 @@ impl IndexStorage {
         encode_index_key(key)
     }
 
+    fn is_brin(&self) -> bool {
+        matches!(self.backing, IndexBacking::Brin(_))
+    }
+
+    fn pages_per_range(&self) -> u32 {
+        match &self.backing {
+            IndexBacking::Brin(brin) => brin.pages_per_range(),
+            IndexBacking::BTree(_) => DEFAULT_PAGES_PER_RANGE,
+        }
+    }
+
+    fn heap_block_for_tid(&self, raw: u64) -> u32 {
+        if self.is_columnar {
+            raw as u32
+        } else {
+            heap_block_from_raw_tid(raw)
+        }
+    }
+
     fn insert(&mut self, key: Vec<Datum>, tid: u64, xmin: TransactionId) -> Result<(), DbError> {
-        self.btree
-            .insert(&Self::key_bytes(&key), rusty_index::Tid::new(tid))
-            .map_err(index_error)?;
+        match &mut self.backing {
+            IndexBacking::BTree(btree) => {
+                btree
+                    .insert(&Self::key_bytes(&key), rusty_index::Tid::new(tid))
+                    .map_err(index_error)?;
+            }
+            IndexBacking::Brin(brin) => {
+                let heap_block = if self.is_columnar {
+                    tid as u32
+                } else {
+                    heap_block_from_raw_tid(tid)
+                };
+                if key.first().is_none_or(|value| value.is_null()) {
+                    brin.insert_null(heap_block).map_err(index_error)?;
+                } else {
+                    let bytes =
+                        encode_brin_key(&key).unwrap_or_else(|| encode_index_key(&key));
+                    brin.insert_value(heap_block, &bytes)
+                        .map_err(index_error)?;
+                }
+            }
+        }
         self.rows.push(IndexRow { key, tid, xmin });
         Ok(())
     }
 
     fn delete(&mut self, key: &[Datum], tid: u64) -> Result<(), DbError> {
-        let bytes = Self::key_bytes(key);
-        self.btree
-            .delete(&bytes, rusty_index::Tid::new(tid))
-            .map_err(index_error)?;
+        if let IndexBacking::BTree(btree) = &mut self.backing {
+            let bytes = Self::key_bytes(key);
+            btree
+                .delete(&bytes, rusty_index::Tid::new(tid))
+                .map_err(index_error)?;
+        }
         if let Some(position) = self
             .rows
             .iter()
@@ -2124,8 +2170,11 @@ impl IndexStorage {
     }
 
     /// Builds a storage entry for `entry` against the current catalog.
-    fn from_entry(entry: IndexEntry, btree: BTreeIndex<OrdComparator>, catalog: &Catalog) -> Self {
+    fn from_entry(entry: IndexEntry, backing: IndexBacking, catalog: &Catalog) -> Self {
         let relation = catalog.relation_by_oid(entry.relation).ok();
+        let is_columnar = relation.is_some_and(|relation| {
+            AccessMethod::from_name(&relation.options.access_method) == AccessMethod::Columnar
+        });
         let column_names: Vec<String> = relation
             .map(|relation| {
                 relation
@@ -2158,12 +2207,71 @@ impl IndexStorage {
         }
         Self {
             entry,
-            btree,
+            backing,
             rows: Vec::new(),
             key_specs,
             column_names,
+            is_columnar,
         }
     }
+}
+
+/// Returns whether an index uses the BRIN access method.
+fn index_is_brin(entry: &IndexEntry) -> bool {
+    entry.access_method == rusty_catalog::BRIN_AM
+}
+
+/// Opens an existing index backing, creating a fresh one when the file is
+/// missing.
+fn open_index_backing(entry: &IndexEntry, path: &Path) -> Result<IndexBacking, DbError> {
+    if index_is_brin(entry) {
+        let brin = if path.exists() {
+            BrinIndex::open(path).map_err(index_error)?
+        } else {
+            BrinIndex::create(path).map_err(index_error)?
+        };
+        Ok(IndexBacking::Brin(brin))
+    } else {
+        let btree = if path.exists() {
+            BTreeIndex::open(path).map_err(index_error)?
+        } else {
+            BTreeIndex::create(path, entry.unique).map_err(index_error)?
+        };
+        Ok(IndexBacking::BTree(btree))
+    }
+}
+
+/// Creates a fresh index backing at `path`.
+fn create_index_backing(
+    entry: &IndexEntry,
+    path: &Path,
+    pages_per_range: u32,
+) -> Result<IndexBacking, DbError> {
+    if index_is_brin(entry) {
+        let brin = BrinIndex::create_with_pages_per_range(path, pages_per_range)
+            .map_err(index_error)?;
+        Ok(IndexBacking::Brin(brin))
+    } else {
+        let btree = BTreeIndex::create(path, entry.unique).map_err(index_error)?;
+        Ok(IndexBacking::BTree(btree))
+    }
+}
+
+/// Reads the pages-per-range setting of an existing BRIN index, or the
+/// default when no usable index file exists.
+fn existing_pages_per_range(path: &Path) -> u32 {
+    if path.exists() {
+        if let Ok(brin) = BrinIndex::open(path) {
+            return brin.pages_per_range();
+        }
+    }
+    DEFAULT_PAGES_PER_RANGE
+}
+
+/// Maps an executor tuple identifier to the BRIN heap block it belongs to.
+fn heap_block_from_raw_tid(raw: u64) -> u32 {
+    let tid = BrinIndex::make_tid((raw >> 16) as u32, (raw & 0xffff) as u16);
+    BrinIndex::heap_block(tid)
 }
 
 /// A generated column evaluated for each modified row.
@@ -3899,23 +4007,52 @@ impl IndexProvider for ServerIndexProvider {
         range: KeyRange,
         snapshot: &Snapshot,
     ) -> Result<Vec<ExecTid>, ExecError> {
-        let store = self.store.borrow();
-        let index = store
+        let mut store = self.store.borrow_mut();
+        let table_oid = store
             .indexes
             .get(&self.oid.value())
-            .ok_or_else(|| ExecError::Plan(format!("index {} is not open", self.oid.value())))?;
+            .ok_or_else(|| ExecError::Plan(format!("index {} is not open", self.oid.value())))?
+            .entry
+            .relation
+            .value();
         let registry = Registry::bootstrap();
-        let table_oid = index.entry.relation.value();
+        let pruning = {
+            let index = store
+                .indexes
+                .get_mut(&self.oid.value())
+                .ok_or_else(|| ExecError::Plan(format!("index {} is not open", self.oid.value())))?;
+            brin_pruning(index, &range, &registry)?
+        };
         let mut tids = Vec::new();
-        for row in &index.rows {
-            if row.xmin != store.xid && snapshot.xid_in_progress(row.xmin) {
-                continue;
-            }
-            if store.clog.get_status(row.xmin) == TransactionStatus::Aborted {
-                continue;
-            }
-            if key_range_matches(&range, &row.key, &registry)? {
-                tids.push(ExecTid::new(row.tid));
+        {
+            let index = store
+                .indexes
+                .get(&self.oid.value())
+                .ok_or_else(|| ExecError::Plan(format!("index {} is not open", self.oid.value())))?;
+            for row in &index.rows {
+                if row.xmin != store.xid && snapshot.xid_in_progress(row.xmin) {
+                    continue;
+                }
+                if store.clog.get_status(row.xmin) == TransactionStatus::Aborted {
+                    continue;
+                }
+                if let Some(pruning) = &pruning {
+                    let candidate = match encode_brin_key(&row.key) {
+                        Some(bytes) => {
+                            let block = index.heap_block_for_tid(row.tid);
+                            pruning.ranges.iter().any(|range| {
+                                block >= range.start_block && block <= range.end_block
+                            }) && pruning.recheck.matches(&bytes)
+                        }
+                        None => true,
+                    };
+                    if !candidate {
+                        continue;
+                    }
+                }
+                if key_range_matches(&range, &row.key, &registry)? {
+                    tids.push(ExecTid::new(row.tid));
+                }
             }
         }
         store
@@ -3943,6 +4080,99 @@ impl IndexProvider for ServerIndexProvider {
         }
         Ok(bitmap)
     }
+}
+
+/// Candidate block ranges and recheck predicate for a BRIN index scan.
+struct BrinPruning {
+    ranges: Vec<BrinRange>,
+    recheck: BrinRecheck,
+}
+
+/// Computes the candidate heap block ranges for a BRIN index scan.
+///
+/// Returns `None` when the index cannot be used for pruning (a non-BRIN index,
+/// a multi-column index, an unbounded key range or a key type without an
+/// order-preserving encoding); callers then scan the exact row image.
+fn brin_pruning(
+    index: &mut IndexStorage,
+    range: &KeyRange,
+    registry: &Registry,
+) -> Result<Option<BrinPruning>, ExecError> {
+    if !index.is_brin() || index.key_specs.len() != 1 {
+        return Ok(None);
+    }
+    let Some((start, end)) = brin_scan_bounds(range, registry)? else {
+        return Ok(None);
+    };
+    let IndexBacking::Brin(brin) = &mut index.backing else {
+        return Ok(None);
+    };
+    let scan = brin
+        .range_scan(&start, &end)
+        .map_err(|error| ExecError::Plan(format!("index error: {error}")))?;
+    Ok(Some(BrinPruning {
+        ranges: scan.ranges().to_vec(),
+        recheck: scan.recheck().clone(),
+    }))
+}
+
+/// Returns the inclusive byte-key interval for a [`KeyRange`], or `None` when
+/// the range has no usable bound.
+fn brin_scan_bounds(
+    range: &KeyRange,
+    registry: &Registry,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, ExecError> {
+    let mut lower: Option<Datum> = None;
+    let mut upper: Option<Datum> = None;
+    if let Some(values) = &range.equal {
+        let mut non_null = values.iter().filter(|value| !value.is_null());
+        let Some(first) = non_null.next() else {
+            return Ok(None);
+        };
+        let mut min = first.clone();
+        let mut max = first.clone();
+        for value in non_null {
+            if compare_values(registry, value, &min)? == std::cmp::Ordering::Less {
+                min = value.clone();
+            }
+            if compare_values(registry, value, &max)? == std::cmp::Ordering::Greater {
+                max = value.clone();
+            }
+        }
+        lower = Some(min);
+        upper = Some(max);
+    } else {
+        if let Some(bound) = &range.lower {
+            if bound.value.is_null() {
+                return Ok(None);
+            }
+            lower = Some(bound.value.clone());
+        }
+        if let Some(bound) = &range.upper {
+            if bound.value.is_null() {
+                return Ok(None);
+            }
+            upper = Some(bound.value.clone());
+        }
+    }
+    if lower.is_none() && upper.is_none() {
+        return Ok(None);
+    }
+    let start = match &lower {
+        Some(value) => match encode_brin_key(std::slice::from_ref(value)) {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        },
+        None => Vec::new(),
+    };
+    let end = match &upper {
+        Some(value) => match encode_brin_key(std::slice::from_ref(value)) {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        },
+        None => vec![0xff; MAX_KEY_SIZE],
+    };
+    Ok(Some((start, end)))
 }
 
 fn compare_values(
@@ -5220,10 +5450,15 @@ impl EngineInner {
         self.indexes.clear();
         for entry in &entries {
             let path = index_path(&self.data_dir, entry.oid.value());
-            let btree = BTreeIndex::create(&path, entry.unique).map_err(index_error)?;
+            let pages_per_range = if index_is_brin(entry) {
+                existing_pages_per_range(&path)
+            } else {
+                DEFAULT_PAGES_PER_RANGE
+            };
+            let backing = create_index_backing(entry, &path, pages_per_range)?;
             self.indexes.insert(
                 entry.oid.value(),
-                IndexStorage::from_entry(entry.clone(), btree, &self.catalog),
+                IndexStorage::from_entry(entry.clone(), backing, &self.catalog),
             );
         }
         let relation_oids: BTreeSet<u32> =
@@ -10213,11 +10448,23 @@ impl EngineInner {
         let access_method = match method.as_str() {
             "btree" => rusty_catalog::BTREE_AM,
             "hash" => Oid::new(405),
+            "brin" => rusty_catalog::BRIN_AM,
             _ => {
                 return Err(DbError::feature_not_supported(&format!(
                     "index method {method}"
                 )));
             }
+        };
+        if access_method == rusty_catalog::BRIN_AM && create.unique {
+            return Err(DbError::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "access method \"brin\" does not support unique indexes",
+            ));
+        }
+        let pages_per_range = if access_method == rusty_catalog::BRIN_AM {
+            brin_pages_per_range(&create.storage_parameters)?
+        } else {
+            DEFAULT_PAGES_PER_RANGE
         };
 
         let relation_oid = self.relation_oid(&create.table)?;
@@ -10312,8 +10559,8 @@ impl EngineInner {
 
         let path = index_path(&self.data_dir, index_oid.value());
         self.journal_path(&path, Some(index_oid.value()), false, false)?;
-        let btree = BTreeIndex::create(&path, create.unique).map_err(index_error)?;
-        let mut storage = IndexStorage::from_entry(entry, btree, &self.catalog);
+        let backing = create_index_backing(&entry, &path, pages_per_range)?;
+        let mut storage = IndexStorage::from_entry(entry, backing, &self.catalog);
 
         let rows = self.relation_rows_for_index(relation_oid, snapshot, xid)?;
         for (values, tid, xmin) in rows {
@@ -10754,8 +11001,10 @@ impl EngineInner {
             if let Some(index) = self.indexes.get_mut(&index_oid) {
                 index.rows.clear();
                 let path = index_path(&self.data_dir, index_oid);
-                let btree = BTreeIndex::create(&path, index.entry.unique).map_err(index_error)?;
-                index.btree = btree;
+                let _ = fs::remove_file(&path);
+                let pages_per_range = index.pages_per_range();
+                index.backing =
+                    create_index_backing(&index.entry, &path, pages_per_range)?;
             }
         }
 
@@ -14015,7 +14264,9 @@ impl EngineInner {
             }
         };
         self.relations.insert(oid.value(), storage);
-        self.rebuild_indexes_for_relation(oid, snapshot, xid)?;
+        let rebuilt_snapshot =
+            self.snapshot(CommandId::from_u32(command_id.as_u32().saturating_add(1)));
+        self.rebuild_indexes_for_relation(oid, &rebuilt_snapshot, xid)?;
         self.update_class_row(oid, snapshot, xid, command_id)?;
         Ok(())
     }
@@ -14113,7 +14364,9 @@ impl EngineInner {
             }
         };
         self.relations.insert(oid.value(), storage);
-        self.rebuild_indexes_for_relation(oid, snapshot, xid)?;
+        let rebuilt_snapshot =
+            self.snapshot(CommandId::from_u32(command_id.as_u32().saturating_add(1)));
+        self.rebuild_indexes_for_relation(oid, &rebuilt_snapshot, xid)?;
         Ok(())
     }
 
@@ -14138,7 +14391,9 @@ impl EngineInner {
             let path = index_path(&self.data_dir, index_oid);
             self.backup_index_file(index_oid)?;
             let _ = fs::remove_file(&path);
-            let mut btree = BTreeIndex::create(&path, index.entry.unique).map_err(index_error)?;
+            let pages_per_range = index.pages_per_range();
+            index.backing =
+                create_index_backing(&index.entry, &path, pages_per_range)?;
             index.rows.clear();
             for (values, tid, xmin) in &rows {
                 if !index_row_matches(&index, values)? {
@@ -14153,16 +14408,8 @@ impl EngineInner {
                 {
                     return Err(unique_violation(&index.entry.name));
                 }
-                btree
-                    .insert(&IndexStorage::key_bytes(&key), rusty_index::Tid::new(*tid))
-                    .map_err(index_error)?;
-                index.rows.push(IndexRow {
-                    key,
-                    tid: *tid,
-                    xmin: *xmin,
-                });
+                index.insert(key, *tid, *xmin)?;
             }
-            index.btree = btree;
             self.indexes.insert(index_oid, index);
         }
         Ok(())
@@ -22133,6 +22380,28 @@ impl EngineInner {
                 });
             }
             index.rows = rebuilt;
+            if matches!(index.backing, IndexBacking::Brin(_)) {
+                let mut brin_entries: Vec<(u32, Option<Vec<u8>>)> = index
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let encoded =
+                            if row.key.first().is_none_or(|value| value.is_null()) {
+                                None
+                            } else {
+                                Some(
+                                    encode_brin_key(&row.key)
+                                        .unwrap_or_else(|| IndexStorage::key_bytes(&row.key)),
+                                )
+                            };
+                        (index.heap_block_for_tid(row.tid), encoded)
+                    })
+                    .collect();
+                brin_entries.sort_by_key(|(block, _)| *block);
+                if let IndexBacking::Brin(brin) = &mut index.backing {
+                    brin.summarize(&brin_entries).map_err(index_error)?;
+                }
+            }
         }
         Ok(())
     }
@@ -22276,7 +22545,9 @@ impl EngineInner {
             let path = index_path(&self.data_dir, oid);
             self.backup_index_file(oid)?;
             let _ = fs::remove_file(&path);
-            let mut btree = BTreeIndex::create(&path, index.entry.unique).map_err(index_error)?;
+            let pages_per_range = index.pages_per_range();
+            index.backing =
+                create_index_backing(&index.entry, &path, pages_per_range)?;
             let rows = self.relation_rows_for_index(index.entry.relation, snapshot, xid)?;
             index.rows.clear();
             for (values, tid, xmin) in rows {
@@ -22292,12 +22563,8 @@ impl EngineInner {
                 {
                     return Err(unique_violation(&index.entry.name));
                 }
-                btree
-                    .insert(&IndexStorage::key_bytes(&key), rusty_index::Tid::new(tid))
-                    .map_err(index_error)?;
-                index.rows.push(IndexRow { key, tid, xmin });
+                index.insert(key, tid, xmin)?;
             }
-            index.btree = btree;
             self.indexes.insert(oid, index);
         }
         Ok(QueryResult::command("REINDEX"))
@@ -28533,6 +28800,33 @@ fn eval_constant_expr(text: &str) -> Result<Datum, DbError> {
     crate::exec::eval_expr(&state, expr).map(|value| value.datum)
 }
 
+/// Parses the `CREATE INDEX ... USING brin WITH (...)` options.
+fn brin_pages_per_range(parameters: &[StorageParameter]) -> Result<u32, DbError> {
+    let mut pages_per_range = DEFAULT_PAGES_PER_RANGE;
+    for parameter in parameters {
+        match parameter.name.value.as_str() {
+            "pages_per_range" => {
+                let value = storage_parameter_i64(parameter)?;
+                if value <= 0 || value > i64::from(u32::MAX) {
+                    return Err(DbError::new(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        format!("value {value} out of bounds for option \"pages_per_range\""),
+                    ));
+                }
+                pages_per_range = value as u32;
+            }
+            "autosummarize" => {}
+            other => {
+                return Err(DbError::new(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    format!("unrecognized parameter \"{other}\""),
+                ));
+            }
+        }
+    }
+    Ok(pages_per_range)
+}
+
 /// Evaluates the integer value of one storage parameter, reporting invalid
 /// values with `invalid_parameter_value`.
 fn storage_parameter_i64(parameter: &StorageParameter) -> Result<i64, DbError> {
@@ -32365,6 +32659,76 @@ fn evaluate_check_expression(
             ),
         )),
     }
+}
+
+/// Encodes one key value for BRIN min/max summaries in an order-preserving
+/// byte representation.
+///
+/// Returns `None` when the value cannot be ordered safely; those indexes
+/// still store rows but range scans fall back to exact matching.
+fn encode_brin_key(key: &[Datum]) -> Option<Vec<u8>> {
+    let value = key.first()?;
+    let mut bytes = Vec::new();
+    match value {
+        Datum::Null => return None,
+        Datum::Bool(value) => {
+            bytes.push(0x01);
+            bytes.push(u8::from(*value));
+        }
+        Datum::Int2(value) => {
+            bytes.push(0x02);
+            bytes.extend_from_slice(&((i64::from(*value) as u64) ^ (1u64 << 63)).to_be_bytes());
+        }
+        Datum::Int4(value) => {
+            bytes.push(0x02);
+            bytes.extend_from_slice(&((i64::from(*value) as u64) ^ (1u64 << 63)).to_be_bytes());
+        }
+        Datum::Int8(value) => {
+            bytes.push(0x02);
+            bytes.extend_from_slice(&((*value as u64) ^ (1u64 << 63)).to_be_bytes());
+        }
+        Datum::Oid(value) => {
+            bytes.push(0x02);
+            bytes.extend_from_slice(&((i64::from(*value) as u64) ^ (1u64 << 63)).to_be_bytes());
+        }
+        Datum::Float4(value) => {
+            bytes.push(0x03);
+            bytes.extend_from_slice(&encode_ordered_f64(f64::from(*value))?.to_be_bytes());
+        }
+        Datum::Float8(value) => {
+            bytes.push(0x03);
+            bytes.extend_from_slice(&encode_ordered_f64(*value)?.to_be_bytes());
+        }
+        Datum::Numeric(value) => {
+            let number = value.to_string().parse::<f64>().ok()?;
+            bytes.push(0x03);
+            bytes.extend_from_slice(&encode_ordered_f64(number)?.to_be_bytes());
+        }
+        Datum::Text(value) | Datum::Json(value) | Datum::Jsonb(value) => {
+            bytes.push(0x04);
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        Datum::Bytea(value) => {
+            bytes.push(0x05);
+            bytes.extend_from_slice(value);
+        }
+        _ => return None,
+    }
+    Some(bytes)
+}
+
+/// Maps an `f64` to an unsigned bit pattern that sorts in numeric order.
+fn encode_ordered_f64(value: f64) -> Option<u64> {
+    if value.is_nan() {
+        return None;
+    }
+    let value = if value == 0.0 { 0.0 } else { value };
+    let bits = value.to_bits();
+    Some(if bits & (1u64 << 63) != 0 {
+        !bits
+    } else {
+        bits | (1u64 << 63)
+    })
 }
 
 /// Encodes index key values as a self-describing byte string for the B-tree.
