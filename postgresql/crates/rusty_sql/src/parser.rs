@@ -281,12 +281,25 @@ impl<'a> Parser<'a> {
     }
 
     fn advance(&mut self) -> Token {
-        let token = self.peek().clone();
+        let idx = self.index.min(self.tokens.len() - 1);
+        let dummy = Token {
+            kind: TokenKind::Eof,
+            span: Span::empty(self.prev_end),
+        };
+        let token = std::mem::replace(&mut self.tokens[idx], dummy);
         self.prev_end = token.span.end;
         if self.index + 1 < self.tokens.len() {
             self.index += 1;
         }
         token
+    }
+
+    fn bump(&mut self) {
+        let idx = self.index.min(self.tokens.len() - 1);
+        self.prev_end = self.tokens[idx].span.end;
+        if self.index + 1 < self.tokens.len() {
+            self.index += 1;
+        }
     }
 
     fn span_from(&self, start: usize) -> Span {
@@ -306,7 +319,7 @@ impl<'a> Parser<'a> {
 
     fn eat_keyword(&mut self, keyword: Keyword) -> bool {
         if self.check_keyword(keyword) {
-            self.advance();
+            self.bump();
             true
         } else {
             false
@@ -333,13 +346,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn word_eq_at(&self, offset: usize, word: &str) -> bool {
+        match &self.token_at(offset).kind {
+            TokenKind::Ident(value) => value == word,
+            TokenKind::Keyword(keyword) => keyword.as_str().eq_ignore_ascii_case(word),
+            _ => false,
+        }
+    }
+
     fn check_word(&self, word: &str) -> bool {
-        self.peek_word().as_deref() == Some(word)
+        self.word_eq_at(0, word)
     }
 
     fn eat_word(&mut self, word: &str) -> bool {
         if self.check_word(word) {
-            self.advance();
+            self.bump();
             true
         } else {
             false
@@ -360,7 +381,7 @@ impl<'a> Parser<'a> {
 
     fn eat_punct(&mut self, punct: Punct) -> bool {
         if self.check_punct(punct) {
-            self.advance();
+            self.bump();
             true
         } else {
             false
@@ -388,7 +409,7 @@ impl<'a> Parser<'a> {
 
     fn eat_operator(&mut self, text: &str) -> bool {
         if self.check_operator(text) {
-            self.advance();
+            self.bump();
             true
         } else {
             false
@@ -417,7 +438,7 @@ impl<'a> Parser<'a> {
         let token = self.peek().clone();
         match token.kind {
             TokenKind::Ident(value) => {
-                self.advance();
+                self.bump();
                 Ok(Ident {
                     value,
                     quoted: false,
@@ -425,7 +446,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::QuotedIdent(value) => {
-                self.advance();
+                self.bump();
                 Ok(Ident {
                     value,
                     quoted: true,
@@ -441,7 +462,7 @@ impl<'a> Parser<'a> {
         let token = self.peek().clone();
         match token.kind {
             TokenKind::Ident(value) => {
-                self.advance();
+                self.bump();
                 Ok(Ident {
                     value,
                     quoted: false,
@@ -449,7 +470,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::QuotedIdent(value) => {
-                self.advance();
+                self.bump();
                 Ok(Ident {
                     value,
                     quoted: true,
@@ -457,7 +478,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Keyword(keyword) => {
-                self.advance();
+                self.bump();
                 Ok(Ident {
                     value: keyword.as_str().to_ascii_lowercase(),
                     quoted: false,
@@ -522,7 +543,7 @@ impl<'a> Parser<'a> {
         let token = self.peek().clone();
         match token.kind {
             TokenKind::String(value) => {
-                self.advance();
+                self.bump();
                 Ok(value)
             }
             _ => Err(self.syntax_error()),
@@ -541,11 +562,11 @@ impl<'a> Parser<'a> {
             | TokenKind::Ident(value)
             | TokenKind::QuotedIdent(value)
             | TokenKind::Number(value) => {
-                self.advance();
+                self.bump();
                 Ok(value)
             }
             TokenKind::Keyword(keyword) => {
-                self.advance();
+                self.bump();
                 Ok(keyword.as_str().to_ascii_lowercase())
             }
             _ => Err(self.syntax_error()),
@@ -597,7 +618,7 @@ impl<'a> Parser<'a> {
     fn parse_sort_operator(&mut self) -> Result<String, ParseError> {
         match self.peek_operator() {
             Some(text) => {
-                self.advance();
+                self.bump();
                 Ok(text)
             }
             None => Err(self.syntax_error()),
@@ -679,11 +700,11 @@ impl<'a> Parser<'a> {
     fn recover_statement(&mut self) {
         while !matches!(self.peek().kind, TokenKind::Eof) {
             if self.check_punct(Punct::Semicolon) {
-                self.advance();
+                self.bump();
                 return;
             }
             if self.check_punct(Punct::RightParen) {
-                self.advance();
+                self.bump();
                 break;
             }
             if matches!(
@@ -696,13 +717,13 @@ impl<'a> Parser<'a> {
                         | Keyword::Join
                 )
             ) {
-                self.advance();
+                self.bump();
                 break;
             }
-            self.advance();
+            self.bump();
         }
         if self.check_punct(Punct::Semicolon) {
-            self.advance();
+            self.bump();
         }
     }
 
@@ -732,7 +753,7 @@ impl<'a> Parser<'a> {
             ) {
                 return;
             }
-            self.advance();
+            self.bump();
         }
     }
 
@@ -747,7 +768,7 @@ impl<'a> Parser<'a> {
         if matches!(
             self.peek_keyword(),
             Some(Keyword::Commit | Keyword::Rollback)
-        ) && self.word_at(1).as_deref() == Some("prepared")
+        ) && self.word_eq_at(1, "prepared")
         {
             let commit = self.peek_keyword() == Some(Keyword::Commit);
             let stmt = self.parse_two_phase()?;
@@ -758,14 +779,14 @@ impl<'a> Parser<'a> {
             });
         }
         if self.check_word("create")
-            && (self.word_at(1).as_deref() == Some("rule")
-                || (self.word_at(1).as_deref() == Some("or")
-                    && self.word_at(2).as_deref() == Some("replace")
-                    && self.word_at(3).as_deref() == Some("rule")))
+            && (self.word_eq_at(1, "rule")
+                || (self.word_eq_at(1, "or")
+                    && self.word_eq_at(2, "replace")
+                    && self.word_eq_at(3, "rule")))
         {
             return Ok(Statement::Utility(self.parse_utility("CREATE RULE")?));
         }
-        if self.check_word("drop") && self.word_at(1).as_deref() == Some("owned") {
+        if self.check_word("drop") && self.word_eq_at(1, "owned") {
             return Ok(Statement::Utility(self.parse_utility("DROP OWNED")?));
         }
 
@@ -793,8 +814,8 @@ impl<'a> Parser<'a> {
             return Ok(Statement::Call(self.parse_call()?));
         }
         if self.check_word("refresh")
-            && self.word_at(1).as_deref() == Some("materialized")
-            && self.word_at(2).as_deref() == Some("view")
+            && self.word_eq_at(1, "materialized")
+            && self.word_eq_at(2, "view")
         {
             return Ok(Statement::RefreshMaterializedView(
                 self.parse_refresh_materialized_view(start)?,
@@ -834,7 +855,7 @@ impl<'a> Parser<'a> {
                 Some("domain") => Ok(Statement::AlterDomain(self.parse_alter_domain(start)?)),
                 Some("role") => Ok(Statement::AlterRole(self.parse_alter_role(start)?)),
                 Some("group") => Ok(Statement::Utility(self.parse_utility("ALTER GROUP")?)),
-                Some("default") if self.word_at(2).as_deref() == Some("privileges") => Ok(
+                Some("default") if self.word_eq_at(2, "privileges") => Ok(
                     Statement::AlterDefaultPrivileges(self.parse_alter_default_privileges(start)?),
                 ),
                 Some("default") => Ok(Statement::Utility(
@@ -844,10 +865,10 @@ impl<'a> Parser<'a> {
                     "function" | "procedure" | "aggregate" | "routine" | "conversion"
                     | "trigger" | "large",
                 ) => Ok(Statement::Utility(self.parse_utility("ALTER")?)),
-                Some("foreign") if self.word_at(2).as_deref() == Some("data") => {
+                Some("foreign") if self.word_eq_at(2, "data") => {
                     Ok(Statement::Utility(self.parse_utility("ALTER")?))
                 }
-                Some("user") if self.word_at(2).as_deref() == Some("mapping") => Ok(
+                Some("user") if self.word_eq_at(2, "mapping") => Ok(
                     Statement::AlterUserMapping(self.parse_alter_user_mapping(start)?),
                 ),
                 Some("user") => Ok(Statement::AlterRole(self.parse_alter_role(start)?)),
@@ -897,7 +918,7 @@ impl<'a> Parser<'a> {
             Some(Keyword::Show) => Ok(Statement::Show(self.parse_show()?)),
             Some(Keyword::Explain) => Ok(Statement::Explain(self.parse_explain()?)),
             Some(Keyword::Copy) => Ok(Statement::Copy(self.parse_copy()?)),
-            Some(Keyword::Prepare) if self.word_at(1).as_deref() == Some("transaction") => Ok(
+            Some(Keyword::Prepare) if self.word_eq_at(1, "transaction") => Ok(
                 Statement::PrepareTransaction(self.parse_prepare_transaction()?),
             ),
             Some(Keyword::Prepare) => Ok(Statement::Prepare(self.parse_prepare()?)),
@@ -960,7 +981,7 @@ impl<'a> Parser<'a> {
                 let _ = self.eat_keyword(Keyword::Row) || self.eat_keyword(Keyword::Rows);
             } else if self.check_keyword(Keyword::Fetch) {
                 let fetch_start = self.peek().span.start;
-                self.advance();
+                self.bump();
                 fetch = Some(Box::new(self.parse_fetch_clause(fetch_start)?));
             } else {
                 break;
@@ -1142,7 +1163,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let start = left.span().start;
-            self.advance();
+            self.bump();
             let all = self.eat_keyword(Keyword::All);
             let right = self.parse_select_body(precedence + 1)?;
             left = SelectBody::SetOp(Box::new(SetOperation {
@@ -1164,7 +1185,7 @@ impl<'a> Parser<'a> {
         }
         if self.check_keyword(Keyword::Table) {
             let start = self.peek().span.start;
-            self.advance();
+            self.bump();
             let name = self.parse_object_name()?;
             let table_span = self.span_from(start);
             return Ok(SelectBody::Simple(Box::new(SimpleSelect {
@@ -1222,7 +1243,7 @@ impl<'a> Parser<'a> {
         let mut distinct = None;
         if self.check_keyword(Keyword::Distinct) {
             let dstart = self.peek().span.start;
-            self.advance();
+            self.bump();
             let mut on = None;
             if self.eat_keyword(Keyword::On) {
                 self.expect_punct(Punct::LeftParen)?;
@@ -1241,7 +1262,7 @@ impl<'a> Parser<'a> {
         };
         let into = if self.check_keyword(Keyword::Into) {
             let into_start = self.peek().span.start;
-            self.advance();
+            self.bump();
             let temporary = self.eat_keyword(Keyword::Temp) || self.eat_keyword(Keyword::Temporary);
             let _ = self.eat_keyword(Keyword::Table);
             let table = self.parse_word_object_name()?;
@@ -1325,8 +1346,8 @@ impl<'a> Parser<'a> {
         } else if self.check_punct(Punct::LeftParen)
             && matches!(self.token_at(1).kind, TokenKind::Punct(Punct::RightParen))
         {
-            self.advance();
-            self.advance();
+            self.bump();
+            self.bump();
             GroupByItemKind::Empty
         } else {
             GroupByItemKind::Expr(self.parse_expr()?)
@@ -1436,7 +1457,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Ident(_) | TokenKind::QuotedIdent(_)
             )
         {
-            self.advance();
+            self.bump();
             parts.push(self.parse_ident()?);
         }
         self.expect_punct(Punct::Dot)?;
@@ -1458,8 +1479,8 @@ impl<'a> Parser<'a> {
         if self.is_ident_like(0) {
             // `ABSENT ON NULL` after a JSON_ARRAY subquery belongs to the
             // JSON constructor, not to the subquery's select list.
-            if self.word_at(0).as_deref() == Some("absent")
-                && self.word_at(1).as_deref() == Some("on")
+            if self.word_eq_at(0, "absent")
+                && self.word_eq_at(1, "on")
             {
                 return Ok(None);
             }
@@ -1583,9 +1604,9 @@ impl<'a> Parser<'a> {
 
     fn parse_from_relation(&mut self) -> Result<FromRelation, ParseError> {
         let lateral = self.eat_keyword(Keyword::Lateral);
-        if self.check_word("rows") && self.word_at(1).as_deref() == Some("from") {
-            self.advance();
-            self.advance();
+        if self.check_word("rows") && self.word_eq_at(1, "from") {
+            self.bump();
+            self.bump();
             self.expect_punct(Punct::LeftParen)?;
             let mut functions = Vec::new();
             if !self.check_punct(Punct::RightParen) {
@@ -1796,7 +1817,7 @@ impl<'a> Parser<'a> {
     fn parse_not(&mut self) -> Result<Expr, ParseError> {
         if self.check_keyword(Keyword::Not) {
             let start = self.peek().span.start;
-            self.advance();
+            self.bump();
             let operand = self.parse_not()?;
             return Ok(Expr {
                 kind: ExprKind::Unary {
@@ -1934,7 +1955,7 @@ impl<'a> Parser<'a> {
     /// keyword of `expr IS [NOT] [NFC|NFD|NFKC|NFKD] NORMALIZED`.
     fn parse_normalization_form(&mut self) -> Option<Option<Ident>> {
         if self.check_word("normalized") {
-            self.advance();
+            self.bump();
             return Some(None);
         }
         let word = self.peek_word()?;
@@ -1945,7 +1966,7 @@ impl<'a> Parser<'a> {
             return None;
         }
         let form = self.parse_word_ident().ok()?;
-        self.advance();
+        self.bump();
         Some(Some(form))
     }
 
@@ -1980,7 +2001,7 @@ impl<'a> Parser<'a> {
         loop {
             if self.check_word("overlaps") {
                 let start = expr.span.start;
-                self.advance();
+                self.bump();
                 let right = self.parse_like_level()?;
                 let (ExprKind::Row(mut left_items), ExprKind::Row(right_items)) =
                     (expr.kind, right.kind)
@@ -2012,7 +2033,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             let start = expr.span.start;
-            self.advance();
+            self.bump();
             if let Some(quantifier) = self.parse_quantifier() {
                 let right = self.parse_any_all_right()?;
                 expr = Expr {
@@ -2039,7 +2060,7 @@ impl<'a> Parser<'a> {
             Some(Keyword::Some) => Quantifier::Some,
             _ => return None,
         };
-        self.advance();
+        self.bump();
         Some(quantifier)
     }
 
@@ -2069,7 +2090,7 @@ impl<'a> Parser<'a> {
                             | Keyword::Similar
                     )
                 ) {
-                self.advance();
+                self.bump();
                 true
             } else {
                 false
@@ -2194,7 +2215,7 @@ impl<'a> Parser<'a> {
                 _ => BinaryOp::Other(text),
             };
             let start = expr.span.start;
-            self.advance();
+            self.bump();
             if let Some(quantifier) = self.parse_quantifier() {
                 let right = self.parse_any_all_right()?;
                 expr = Expr {
@@ -2298,7 +2319,7 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = op {
             let start = self.peek().span.start;
-            self.advance();
+            self.bump();
             let operand = self.parse_unary()?;
             return Ok(Expr {
                 kind: ExprKind::Unary {
@@ -2381,7 +2402,7 @@ impl<'a> Parser<'a> {
             } else if self.check_word("at")
                 && matches!(self.word_at(1).as_deref(), Some("time" | "local"))
             {
-                self.advance();
+                self.bump();
                 if self.eat_word("local") {
                     let zone = Self::system_function(
                         "current_setting",
@@ -2415,81 +2436,81 @@ impl<'a> Parser<'a> {
         match token.kind {
             TokenKind::Punct(Punct::LeftParen) => self.parse_parenthesized_expr(),
             TokenKind::Number(text) => {
-                self.advance();
+                self.bump();
                 Ok(Expr {
                     kind: ExprKind::Literal(Literal::Number(text)),
                     span: token.span,
                 })
             }
             TokenKind::String(value) => {
-                self.advance();
+                self.bump();
                 Ok(Expr {
                     kind: ExprKind::Literal(Literal::String(value)),
                     span: token.span,
                 })
             }
             TokenKind::Parameter(index) => {
-                self.advance();
+                self.bump();
                 Ok(Expr {
                     kind: ExprKind::Parameter(index),
                     span: token.span,
                 })
             }
             TokenKind::UnicodeString(raw) => {
-                self.advance();
+                self.bump();
                 self.parse_unicode_string(raw, token.span)
             }
             TokenKind::BitString(value) => {
-                self.advance();
+                self.bump();
                 Ok(Expr {
                     kind: ExprKind::Literal(Literal::BitString(value)),
                     span: token.span,
                 })
             }
             TokenKind::HexString(value) => {
-                self.advance();
+                self.bump();
                 Ok(Expr {
                     kind: ExprKind::Literal(Literal::HexString(value)),
                     span: token.span,
                 })
             }
             TokenKind::Keyword(Keyword::True) => {
-                self.advance();
+                self.bump();
                 Ok(Expr {
                     kind: ExprKind::Literal(Literal::Boolean(true)),
                     span: token.span,
                 })
             }
             TokenKind::Keyword(Keyword::False) => {
-                self.advance();
+                self.bump();
                 Ok(Expr {
                     kind: ExprKind::Literal(Literal::Boolean(false)),
                     span: token.span,
                 })
             }
             TokenKind::Keyword(Keyword::Null) => {
-                self.advance();
+                self.bump();
                 Ok(Expr {
                     kind: ExprKind::Literal(Literal::Null),
                     span: token.span,
                 })
             }
             TokenKind::Keyword(Keyword::Default) => {
-                self.advance();
+                self.bump();
                 Ok(Expr {
                     kind: ExprKind::Default,
                     span: token.span,
                 })
             }
             TokenKind::Keyword(Keyword::CurrentDate) => {
-                self.advance();
+                self.bump();
                 Ok(Expr {
                     kind: ExprKind::CurrentDate,
                     span: self.span_from(start),
                 })
             }
             TokenKind::Keyword(Keyword::CurrentTime) => {
-                self.advance();
+                self.bump();
                 let precision = self.parse_datetime_precision()?;
                 Ok(Expr {
                     kind: ExprKind::CurrentTime(precision),
@@ -2497,7 +2518,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Keyword(Keyword::CurrentTimestamp) => {
-                self.advance();
+                self.bump();
                 let precision = self.parse_datetime_precision()?;
                 Ok(Expr {
                     kind: ExprKind::CurrentTimestamp(precision),
@@ -2505,7 +2526,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Keyword(Keyword::LocalTime) => {
-                self.advance();
+                self.bump();
                 let precision = self.parse_datetime_precision()?;
                 Ok(Expr {
                     kind: ExprKind::LocalTime(precision),
@@ -2513,7 +2534,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Keyword(Keyword::LocalTimestamp) => {
-                self.advance();
+                self.bump();
                 let precision = self.parse_datetime_precision()?;
                 Ok(Expr {
                     kind: ExprKind::LocalTimestamp(precision),
@@ -2522,7 +2543,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword(Keyword::Case) => self.parse_case(),
             TokenKind::Keyword(Keyword::Cast) => {
-                self.advance();
+                self.bump();
                 self.expect_punct(Punct::LeftParen)?;
                 let expr = self.parse_expr()?;
                 self.expect_keyword(Keyword::As)?;
@@ -2553,7 +2574,7 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Keyword(Keyword::Coalesce) => {
-                self.advance();
+                self.bump();
                 let args = self.parse_parenthesized_expr_list()?;
                 Ok(Expr {
                     kind: ExprKind::Coalesce(args),
@@ -2561,7 +2582,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Keyword(Keyword::NullIf) => {
-                self.advance();
+                self.bump();
                 let args = self.parse_parenthesized_expr_list()?;
                 let mut iter = args.into_iter();
                 match (iter.next(), iter.next()) {
@@ -2576,7 +2597,7 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Keyword(Keyword::Greatest) => {
-                self.advance();
+                self.bump();
                 let args = self.parse_parenthesized_expr_list()?;
                 Ok(Expr {
                     kind: ExprKind::Greatest(args),
@@ -2584,7 +2605,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Keyword(Keyword::Grouping) => {
-                self.advance();
+                self.bump();
                 let args = self.parse_parenthesized_expr_list()?;
                 Ok(Expr {
                     kind: ExprKind::Grouping(args),
@@ -2592,7 +2613,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Keyword(Keyword::Least) => {
-                self.advance();
+                self.bump();
                 let args = self.parse_parenthesized_expr_list()?;
                 Ok(Expr {
                     kind: ExprKind::Least(args),
@@ -2603,8 +2624,8 @@ impl<'a> Parser<'a> {
                 if word == "collation"
                     && matches!(self.token_at(1).kind, TokenKind::Keyword(Keyword::For)) =>
             {
-                self.advance();
-                self.advance();
+                self.bump();
+                self.bump();
                 self.expect_punct(Punct::LeftParen)?;
                 let expr = self.parse_expr()?;
                 self.expect_punct(Punct::RightParen)?;
@@ -2616,7 +2637,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword(Keyword::Array) => self.parse_array_constructor(),
             TokenKind::Keyword(Keyword::Row) => {
-                self.advance();
+                self.bump();
                 let items = self.parse_parenthesized_expr_list()?;
                 Ok(Expr {
                     kind: ExprKind::Row(items),
@@ -2624,7 +2645,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Keyword(Keyword::Exists) => {
-                self.advance();
+                self.bump();
                 self.expect_punct(Punct::LeftParen)?;
                 let query = self.parse_select_stmt()?;
                 self.expect_punct(Punct::RightParen)?;
@@ -2673,7 +2694,7 @@ impl<'a> Parser<'a> {
                 token.describe(),
             ));
         }
-        self.advance();
+        self.bump();
         self.expect_punct(Punct::RightParen)?;
         Ok(Some(precision))
     }
@@ -2684,7 +2705,7 @@ impl<'a> Parser<'a> {
         let start = self.peek().span.start;
         let mut parts = vec![self.parse_word_ident()?];
         while self.check_punct(Punct::Dot) {
-            self.advance();
+            self.bump();
             parts.push(self.parse_word_ident()?);
         }
         let name_span = self.span_from(start);
@@ -2711,7 +2732,7 @@ impl<'a> Parser<'a> {
 
     fn parse_interval_literal(&mut self) -> Result<Expr, ParseError> {
         let start = self.peek().span.start;
-        self.advance();
+        self.bump();
         let mut precision = if self.eat_punct(Punct::LeftParen) {
             let precision = self.parse_expr()?;
             self.expect_punct(Punct::RightParen)?;
@@ -2725,11 +2746,11 @@ impl<'a> Parser<'a> {
             match self.peek().kind {
                 TokenKind::Ident(ref word) if is_interval_field(word) => {
                     fields.push(word.to_ascii_uppercase());
-                    self.advance();
+                    self.bump();
                 }
                 TokenKind::Keyword(Keyword::To) => {
                     fields.push("TO".to_string());
-                    self.advance();
+                    self.bump();
                 }
                 _ => break,
             }
@@ -2818,7 +2839,7 @@ impl<'a> Parser<'a> {
 
     fn parse_unicode_string(&mut self, raw: String, span: Span) -> Result<Expr, ParseError> {
         let escape = if matches!(&self.peek().kind, TokenKind::Ident(word) if word == "uescape") {
-            self.advance();
+            self.bump();
             let text = self.parse_string()?;
             let mut chars = text.chars();
             match (chars.next(), chars.next()) {
@@ -2949,7 +2970,7 @@ impl<'a> Parser<'a> {
         let start = self.peek().span.start;
         let mut parts = vec![self.parse_ident()?];
         while self.check_punct(Punct::Dot) && self.is_ident_like(1) {
-            self.advance();
+            self.bump();
             parts.push(self.parse_ident()?);
         }
         let name_span = self.span_from(start);
@@ -3030,7 +3051,7 @@ impl<'a> Parser<'a> {
         if self.check_operator("*")
             && matches!(self.token_at(1).kind, TokenKind::Punct(Punct::RightParen))
         {
-            self.advance();
+            self.bump();
             star = true;
         } else if !self.check_punct(Punct::RightParen) {
             loop {
@@ -3270,7 +3291,7 @@ impl<'a> Parser<'a> {
     /// constructor.
     fn check_json_on_null_clause(&self) -> bool {
         (self.check_word("null") || self.check_word("absent"))
-            && self.word_at(1).as_deref() == Some("on")
+            && self.word_eq_at(1, "on")
     }
 
     /// Returns whether the next tokens begin a `UNIQUE KEYS` clause of a
@@ -3548,7 +3569,7 @@ impl<'a> Parser<'a> {
                     || self.check_word("leading")
                     || self.check_word("trailing")
                 {
-                    self.advance();
+                    self.bump();
                 }
                 let mut args = Vec::new();
                 if !self.check_keyword(Keyword::From) && !self.check_punct(Punct::RightParen) {
@@ -3600,7 +3621,7 @@ impl<'a> Parser<'a> {
             }
             "xmlelement" => {
                 if self.check_word("name") {
-                    self.advance();
+                    self.bump();
                 }
                 let name = self.parse_word_ident()?;
                 let name_span = name.span;
@@ -3650,7 +3671,7 @@ impl<'a> Parser<'a> {
             }
             "xmlpi" => {
                 if self.check_word("name") {
-                    self.advance();
+                    self.bump();
                 }
                 let name = self.parse_word_ident()?;
                 let name_span = name.span;
@@ -3737,7 +3758,7 @@ impl<'a> Parser<'a> {
     /// Parses `XMLATTRIBUTES (expr [AS name], ...)` inside `XMLELEMENT`.
     fn parse_xml_attributes(&mut self) -> Result<Expr, ParseError> {
         let start = self.peek().span.start;
-        self.advance();
+        self.bump();
         self.expect_punct(Punct::LeftParen)?;
         let mut args = Vec::new();
         if !self.check_punct(Punct::RightParen) {
@@ -3959,7 +3980,7 @@ impl<'a> Parser<'a> {
         let word = match self.peek().kind {
             TokenKind::Ident(_) | TokenKind::QuotedIdent(_) => self.parse_ident()?.value,
             TokenKind::Keyword(keyword) => {
-                self.advance();
+                self.bump();
                 keyword.as_str().to_ascii_lowercase()
             }
             _ => return Err(self.syntax_error()),
@@ -4122,7 +4143,7 @@ impl<'a> Parser<'a> {
     fn parse_array_element(&mut self) -> Result<Expr, ParseError> {
         if self.check_punct(Punct::LeftBracket) {
             let start = self.peek().span.start;
-            self.advance();
+            self.bump();
             let mut elements = Vec::new();
             if !self.check_punct(Punct::RightBracket) {
                 loop {
@@ -4153,7 +4174,7 @@ impl<'a> Parser<'a> {
         let mut whens = Vec::new();
         while self.check_keyword(Keyword::When) {
             let when_start = self.peek().span.start;
-            self.advance();
+            self.bump();
             let condition = self.parse_expr()?;
             self.expect_keyword(Keyword::Then)?;
             let result = self.parse_expr()?;
@@ -4206,7 +4227,7 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(keyword) => keyword.as_str().to_ascii_lowercase(),
             _ => return Err(self.syntax_error()),
         };
-        self.advance();
+        self.bump();
         while self.eat_punct(Punct::Dot) {
             let part = self.parse_word_ident()?;
             word.push('.');
@@ -4242,7 +4263,7 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(self.syntax_error()),
         }
-        self.advance();
+        self.bump();
         while self.eat_punct(Punct::Dot) {
             let part = self.parse_word_ident()?;
             if let Some(last) = words.last_mut() {
@@ -4260,7 +4281,7 @@ impl<'a> Parser<'a> {
             if self.check_word("array")
                 && matches!(self.token_at(1).kind, TokenKind::Punct(Punct::LeftBracket))
             {
-                self.advance();
+                self.bump();
                 self.parse_type_array_dims(&mut array_dims)?;
                 continue;
             }
@@ -4270,7 +4291,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     words.push(value.clone());
-                    self.advance();
+                    self.bump();
                 }
                 TokenKind::Keyword(
                     Keyword::With | Keyword::Without | Keyword::Zone | Keyword::To,
@@ -4280,7 +4301,7 @@ impl<'a> Parser<'a> {
                     if stop(&text) {
                         break;
                     }
-                    self.advance();
+                    self.bump();
                     words.push(text);
                 }
                 _ => break,
@@ -4341,7 +4362,7 @@ impl<'a> Parser<'a> {
         let columns = if self.check_punct(Punct::LeftParen)
             && !matches!(self.token_at(1).kind, TokenKind::Keyword(Keyword::Select))
         {
-            self.advance();
+            self.bump();
             let mut columns = Vec::new();
             loop {
                 let mut column = self.parse_word_ident()?;
@@ -4412,7 +4433,7 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         let start = self.peek().span.start;
-        self.advance();
+        self.bump();
         self.expect_keyword(Keyword::Conflict)?;
         let target = if self.eat_punct(Punct::LeftParen) {
             let mut expressions = Vec::new();
@@ -4614,9 +4635,9 @@ impl<'a> Parser<'a> {
         if !self.eat_keyword(Keyword::Where) {
             return Ok(None);
         }
-        if self.check_keyword(Keyword::Current) && self.word_at(1).as_deref() == Some("of") {
+        if self.check_keyword(Keyword::Current) && self.word_eq_at(1, "of") {
             let start = self.peek().span.start;
-            self.advance();
+            self.bump();
             self.expect_keyword(Keyword::Of)?;
             let cursor = self.parse_word_ident()?;
             let cursor_span = cursor.span;
@@ -4858,11 +4879,11 @@ impl<'a> Parser<'a> {
             ))
         } else if self.eat_word("role") {
             Ok(Statement::CreateRole(self.parse_create_role(start)?))
-        } else if (self.check_word("user") && self.word_at(1).as_deref() != Some("mapping"))
+        } else if (self.check_word("user") && !self.word_eq_at(1, "mapping"))
             || self.check_word("group")
         {
             let login = self.check_word("user");
-            self.advance();
+            self.bump();
             let mut create = self.parse_create_role(start)?;
             let has_login = create
                 .options
@@ -4938,7 +4959,7 @@ impl<'a> Parser<'a> {
         } else if self.eat_word("server") {
             Ok(Statement::CreateServer(self.parse_create_server(start)?))
         } else if self.check_word("user") {
-            self.advance();
+            self.bump();
             self.expect_word("mapping")?;
             Ok(Statement::CreateUserMapping(
                 self.parse_create_user_mapping(start)?,
@@ -4953,7 +4974,7 @@ impl<'a> Parser<'a> {
                 self.parse_create_collation(start)?,
             ))
         } else if self.check_word("default") {
-            self.advance();
+            self.bump();
             self.expect_word("conversion")?;
             Ok(Statement::CreateConversion(
                 self.parse_create_conversion(start, true)?,
@@ -5169,8 +5190,8 @@ impl<'a> Parser<'a> {
         if self.check_keyword(Keyword::With)
             && matches!(self.token_at(1).kind, TokenKind::Punct(Punct::LeftParen))
         {
-            self.advance();
-            self.advance();
+            self.bump();
+            self.bump();
             let mut depth = 1usize;
             while depth > 0 && !matches!(self.peek().kind, TokenKind::Eof) {
                 if self.eat_punct(Punct::LeftParen) {
@@ -5178,7 +5199,7 @@ impl<'a> Parser<'a> {
                 } else if self.eat_punct(Punct::RightParen) {
                     depth -= 1;
                 } else {
-                    self.advance();
+                    self.bump();
                 }
             }
         }
@@ -5258,22 +5279,22 @@ impl<'a> Parser<'a> {
         if revoke {
             loop {
                 if self.check_word("grant") {
-                    self.advance();
+                    self.bump();
                     self.expect_word("option")?;
                     self.expect_keyword(Keyword::For)?;
                     grant_option = true;
                 } else if self.check_word("admin") {
-                    self.advance();
+                    self.bump();
                     self.expect_word("option")?;
                     self.expect_keyword(Keyword::For)?;
                     admin_option = true;
                 } else if self.check_word("inherit") {
-                    self.advance();
+                    self.bump();
                     self.expect_word("option")?;
                     self.expect_keyword(Keyword::For)?;
                     inherit_option = Some(false);
                 } else if self.check_word("set") {
-                    self.advance();
+                    self.bump();
                     self.expect_word("option")?;
                     self.expect_keyword(Keyword::For)?;
                     set_option = Some(false);
@@ -5294,7 +5315,7 @@ impl<'a> Parser<'a> {
                     let _ = self.eat_word("privileges");
                 }
                 let columns = if self.check_punct(Punct::LeftParen) {
-                    self.advance();
+                    self.bump();
                     let columns = self.parse_ident_list()?;
                     self.expect_punct(Punct::RightParen)?;
                     columns
@@ -5326,12 +5347,12 @@ impl<'a> Parser<'a> {
         let mut cascade = false;
         loop {
             if revoke && self.check_word("cascade") {
-                self.advance();
+                self.bump();
                 cascade = true;
             } else if revoke && self.check_word("restrict") {
-                self.advance();
+                self.bump();
             } else if !revoke && self.check_word("with") {
-                self.advance();
+                self.bump();
                 if self.eat_word("grant") {
                     self.expect_word("option")?;
                     grant_option = true;
@@ -5346,7 +5367,7 @@ impl<'a> Parser<'a> {
                     return Err(self.syntax_error());
                 }
             } else if self.check_word("granted") {
-                self.advance();
+                self.bump();
                 self.expect_keyword(Keyword::By)?;
                 let _ = self.parse_role_spec()?;
             } else {
@@ -5393,9 +5414,9 @@ impl<'a> Parser<'a> {
             false
         };
         let mut grant_option = false;
-        if revoke && self.check_word("grant") && self.word_at(1).as_deref() == Some("option") {
-            self.advance();
-            self.advance();
+        if revoke && self.check_word("grant") && self.word_eq_at(1, "option") {
+            self.bump();
+            self.bump();
             self.expect_keyword(Keyword::For)?;
             grant_option = true;
         }
@@ -5517,7 +5538,7 @@ impl<'a> Parser<'a> {
         }
         if self.check_word("function") || self.check_word("procedure") || self.check_word("routine")
         {
-            self.advance();
+            self.bump();
             return Ok(GrantObjects::Functions(self.parse_grant_name_list()?));
         }
         if self.eat_word("type") || self.eat_word("domain") {
@@ -5549,7 +5570,7 @@ impl<'a> Parser<'a> {
                 } else if matches!(self.peek().kind, TokenKind::Eof) {
                     return Err(self.syntax_error());
                 }
-                self.advance();
+                self.bump();
                 if depth == 0 {
                     break;
                 }
@@ -5673,7 +5694,7 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(value) => value.clone(),
             _ => return None,
         };
-        self.advance();
+        self.bump();
         Some(value)
     }
 
@@ -5714,7 +5735,7 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(keyword) => keyword.as_str().to_ascii_lowercase(),
             _ => return Err(self.syntax_error()),
         };
-        self.advance();
+        self.bump();
         Ok(value)
     }
 
@@ -5868,7 +5889,7 @@ impl<'a> Parser<'a> {
             if self.eat_word("language") {
                 language = Some(match self.peek().kind.clone() {
                     TokenKind::String(value) => {
-                        self.advance();
+                        self.bump();
                         Ident {
                             value,
                             quoted: false,
@@ -5891,7 +5912,7 @@ impl<'a> Parser<'a> {
                 && !matches!(self.token_at(1).kind, TokenKind::Punct(Punct::LeftParen))
             {
                 let value_start = self.token_at(1).span.start;
-                self.advance();
+                self.bump();
                 let _ = self.parse_setting_name()?;
                 if !self.eat_keyword(Keyword::To) && !self.eat_operator("=") {
                     return Err(self.syntax_error());
@@ -5908,9 +5929,9 @@ impl<'a> Parser<'a> {
                     value: Some(value),
                     span: self.span_from(option_start),
                 });
-            } else if self.check_word("begin") && self.word_at(1).as_deref() == Some("atomic") {
-                self.advance();
-                self.advance();
+            } else if self.check_word("begin") && self.word_eq_at(1, "atomic") {
+                self.bump();
+                self.bump();
                 loop {
                     if self.check_keyword(Keyword::End) {
                         break;
@@ -6281,7 +6302,7 @@ impl<'a> Parser<'a> {
         self.expect_punct(Punct::LeftParen)?;
         let mut ordered_set = false;
         let (args, options, legacy) = if self.check_operator("*") {
-            self.advance();
+            self.bump();
             self.expect_punct(Punct::RightParen)?;
             (Vec::new(), self.parse_raw_options()?, false)
         } else if self.aggregate_has_options() {
@@ -7100,7 +7121,7 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(keyword) => keyword.as_str().to_ascii_lowercase(),
             _ => return None,
         };
-        self.advance();
+        self.bump();
         Some(value)
     }
 
@@ -7149,7 +7170,7 @@ impl<'a> Parser<'a> {
             } else if matches!(self.peek().kind, TokenKind::Eof) {
                 return Err(self.syntax_error());
             } else {
-                self.advance();
+                self.bump();
             }
         }
         Ok(())
@@ -7166,7 +7187,7 @@ impl<'a> Parser<'a> {
             } else if matches!(self.peek().kind, TokenKind::Eof) {
                 return Err(self.syntax_error());
             } else {
-                self.advance();
+                self.bump();
             }
         }
         Ok(())
@@ -7207,8 +7228,8 @@ impl<'a> Parser<'a> {
             && matches!(self.token_at(1).kind, TokenKind::Keyword(Keyword::Of))
         {
             let partition_start = self.peek().span.start;
-            self.advance();
-            self.advance();
+            self.bump();
+            self.bump();
             let parent = self.parse_object_name()?;
             if self.check_punct(Punct::LeftParen) {
                 self.skip_balanced_parens()?;
@@ -7248,8 +7269,8 @@ impl<'a> Parser<'a> {
                 } else if self.check_keyword(Keyword::With)
                     && matches!(self.token_at(1).kind, TokenKind::Punct(Punct::LeftParen))
                 {
-                    self.advance();
-                    self.advance();
+                    self.bump();
+                    self.bump();
                     if !self.check_punct(Punct::RightParen) {
                         loop {
                             storage_parameters.push(self.parse_storage_parameter()?);
@@ -7364,8 +7385,8 @@ impl<'a> Parser<'a> {
             } else if self.check_keyword(Keyword::With)
                 && matches!(self.token_at(1).kind, TokenKind::Punct(Punct::LeftParen))
             {
-                self.advance();
-                self.advance();
+                self.bump();
+                self.bump();
                 if !self.check_punct(Punct::RightParen) {
                     loop {
                         storage_parameters.push(self.parse_storage_parameter()?);
@@ -7588,7 +7609,7 @@ impl<'a> Parser<'a> {
             None
         };
         let kind = if self.check_word("generated") {
-            self.advance();
+            self.bump();
             let always = if self.eat_word("always") {
                 true
             } else {
@@ -7652,16 +7673,16 @@ impl<'a> Parser<'a> {
             if self.eat_keyword(Keyword::Deferrable) {
                 continue;
             }
-            if self.check_keyword(Keyword::No) && self.word_at(1).as_deref() == Some("inherit") {
-                self.advance();
-                self.advance();
+            if self.check_keyword(Keyword::No) && self.word_eq_at(1, "inherit") {
+                self.bump();
+                self.bump();
                 continue;
             }
             if self.check_keyword(Keyword::Not) {
                 let next = self.word_at(1);
                 if matches!(next.as_deref(), Some("deferrable" | "valid" | "enforced")) {
-                    self.advance();
-                    self.advance();
+                    self.bump();
+                    self.bump();
                     continue;
                 }
                 break;
@@ -7758,10 +7779,10 @@ impl<'a> Parser<'a> {
         loop {
             columns.push(self.parse_name_ident()?);
             if self.check_keyword(Keyword::Without)
-                && self.word_at(1).as_deref() == Some("overlaps")
+                && self.word_eq_at(1, "overlaps")
             {
-                self.advance();
-                self.advance();
+                self.bump();
+                self.bump();
             }
             if !self.eat_punct(Punct::Comma) {
                 break;
@@ -7816,7 +7837,7 @@ impl<'a> Parser<'a> {
             }
         } else if self.check_keyword(Keyword::Exclude) {
             let kind_start = self.peek().span.start;
-            self.advance();
+            self.bump();
             self.expect_keyword(Keyword::Using)?;
             let _ = self.parse_word_ident()?;
             self.expect_punct(Punct::LeftParen)?;
@@ -7824,7 +7845,7 @@ impl<'a> Parser<'a> {
                 let _ = self.parse_expr()?;
                 self.expect_keyword(Keyword::With)?;
                 if self.peek_operator().is_some() {
-                    self.advance();
+                    self.bump();
                 } else {
                     return Err(self.syntax_error());
                 }
@@ -8004,7 +8025,7 @@ impl<'a> Parser<'a> {
         self.expect_punct(Punct::LeftParen)?;
         let mut parameters = Vec::new();
         if self.check_punct(Punct::RightParen) {
-            self.advance();
+            self.bump();
             return Ok(parameters);
         }
         loop {
@@ -8064,7 +8085,7 @@ impl<'a> Parser<'a> {
                 Keyword::Function => DropObjectType::Function,
                 Keyword::Group => DropObjectType::Role,
                 Keyword::Operator => {
-                    self.advance();
+                    self.bump();
                     if self.eat_word("class") {
                         DropObjectType::OperatorClass
                     } else if self.eat_word("family") {
@@ -8077,7 +8098,7 @@ impl<'a> Parser<'a> {
                 _ => return Err(self.syntax_error()),
             };
             if keyword != Keyword::Operator {
-                self.advance();
+                self.bump();
             }
             object_type
         } else if self.eat_word("publication") {
@@ -8109,7 +8130,7 @@ impl<'a> Parser<'a> {
         } else if self.eat_word("server") {
             DropObjectType::Server
         } else if self.check_word("user") {
-            self.advance();
+            self.bump();
             if self.eat_word("mapping") {
                 DropObjectType::UserMapping
             } else {
@@ -8363,10 +8384,10 @@ impl<'a> Parser<'a> {
             } else if self.eat_word("inherit") {
                 AlterTableAction::Inherit(self.parse_object_name()?)
             } else if self.check_keyword(Keyword::No)
-                && self.word_at(1).as_deref() == Some("inherit")
+                && self.word_eq_at(1, "inherit")
             {
-                self.advance();
-                self.advance();
+                self.bump();
+                self.bump();
                 AlterTableAction::NoInherit(self.parse_object_name()?)
             } else if self.eat_word("attach") {
                 self.expect_keyword(Keyword::Partition)?;
@@ -9242,16 +9263,16 @@ impl<'a> Parser<'a> {
         let mode = self.peek_lock_table_mode().ok_or_else(|| self.syntax_error())?;
         match mode {
             LockTableMode::AccessShare | LockTableMode::AccessExclusive | LockTableMode::RowShare | LockTableMode::RowExclusive => {
-                self.advance();
-                self.advance();
+                self.bump();
+                self.bump();
             }
             LockTableMode::ShareUpdateExclusive | LockTableMode::ShareRowExclusive => {
-                self.advance();
-                self.advance();
-                self.advance();
+                self.bump();
+                self.bump();
+                self.bump();
             }
             LockTableMode::Share | LockTableMode::Exclusive => {
-                self.advance();
+                self.bump();
             }
         }
         Ok(mode)
@@ -9262,7 +9283,7 @@ impl<'a> Parser<'a> {
     fn parse_transaction(&mut self) -> Result<TransactionStmt, ParseError> {
         let start = self.peek().span.start;
         if self.check_word("abort") {
-            self.advance();
+            self.bump();
             let _ = self.eat_keyword(Keyword::Work) || self.eat_keyword(Keyword::Transaction);
             return Ok(TransactionStmt {
                 kind: TransactionKind::Rollback,
@@ -9272,7 +9293,7 @@ impl<'a> Parser<'a> {
             });
         }
         if self.check_word("start") {
-            self.advance();
+            self.bump();
             let _ = self.eat_keyword(Keyword::Work) || self.eat_keyword(Keyword::Transaction);
             let mut modes = Vec::new();
             loop {
@@ -9308,7 +9329,7 @@ impl<'a> Parser<'a> {
         let Some(keyword) = self.peek_keyword() else {
             return Err(self.syntax_error());
         };
-        self.advance();
+        self.bump();
         let mut modes = Vec::new();
         let mut savepoint = None;
         let kind = match keyword {
@@ -9402,7 +9423,7 @@ impl<'a> Parser<'a> {
         }
         if matches!(&self.peek().kind, TokenKind::Ident(word) if word.eq_ignore_ascii_case("characteristics"))
         {
-            self.advance();
+            self.bump();
             self.expect_keyword(Keyword::As)?;
             self.expect_keyword(Keyword::Transaction)?;
             return self.parse_transaction_modes(start, local);
@@ -9467,7 +9488,7 @@ impl<'a> Parser<'a> {
                     ) {
                         break;
                     }
-                    self.advance();
+                    self.bump();
                     words.push(word);
                 }
                 if words.is_empty() {
@@ -9607,7 +9628,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 TokenKind::Punct(Punct::Dot) => {
-                    self.advance();
+                    self.bump();
                 }
                 _ => break,
             }
@@ -9679,7 +9700,7 @@ impl<'a> Parser<'a> {
                         parts.push(self.parse_word_ident()?);
                     }
                     TokenKind::Punct(Punct::Dot) => {
-                        self.advance();
+                        self.bump();
                     }
                     _ => break,
                 }
@@ -9754,7 +9775,7 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(keyword) => keyword.as_str().to_string(),
             _ => return Err(self.syntax_error()),
         };
-        self.advance();
+        self.bump();
         Ok((name, token.span))
     }
 
@@ -9765,12 +9786,12 @@ impl<'a> Parser<'a> {
             TokenKind::String(value) => value.clone(),
             TokenKind::Number(value) => value.clone(),
             TokenKind::Operator(op) if op == "=" => {
-                self.advance();
+                self.bump();
                 return self.parse_option_value();
             }
             _ => return None,
         };
-        self.advance();
+        self.bump();
         Some(value)
     }
 
@@ -9792,7 +9813,7 @@ impl<'a> Parser<'a> {
                     TokenKind::String(_) | TokenKind::Number(_)
                 ) {
                     let value_start = self.peek().span.start;
-                    self.advance();
+                    self.bump();
                     Some(
                         self.source
                             .get(value_start..self.prev_end)
@@ -9828,14 +9849,14 @@ impl<'a> Parser<'a> {
                 TokenKind::Punct(Punct::RightParen) if depth == 0 => break,
                 TokenKind::Punct(Punct::LeftParen) => {
                     depth += 1;
-                    self.advance();
+                    self.bump();
                 }
                 TokenKind::Punct(Punct::RightParen) => {
                     depth = depth.saturating_sub(1);
-                    self.advance();
+                    self.bump();
                 }
                 _ => {
-                    self.advance();
+                    self.bump();
                 }
             }
         }
@@ -9861,7 +9882,7 @@ impl<'a> Parser<'a> {
 
     fn parse_operator_name(&mut self) -> Result<String, ParseError> {
         if let Some(text) = self.peek_operator() {
-            self.advance();
+            self.bump();
             return Ok(text);
         }
         Ok(self.parse_word_ident()?.value)
@@ -9871,7 +9892,7 @@ impl<'a> Parser<'a> {
         let token = self.peek().clone();
         match token.kind {
             TokenKind::Number(text) => {
-                self.advance();
+                self.bump();
                 Ok(Expr {
                     kind: ExprKind::Literal(Literal::Number(text)),
                     span: token.span,
@@ -9978,7 +9999,7 @@ impl<'a> Parser<'a> {
 
     fn parse_copy_option_value(&mut self, allow_word: bool) -> Option<CopyOptionValue> {
         if self.check_punct(Punct::LeftParen) {
-            self.advance();
+            self.bump();
             let columns = self.parse_ident_list().ok()?;
             if !self.eat_punct(Punct::RightParen) {
                 return None;
@@ -9995,7 +10016,7 @@ impl<'a> Parser<'a> {
             }
             _ => return None,
         };
-        self.advance();
+        self.bump();
         Some(value)
     }
 
@@ -10014,7 +10035,7 @@ impl<'a> Parser<'a> {
     /// Parses `COMMIT PREPARED 'gid'` or `ROLLBACK PREPARED 'gid'`.
     fn parse_two_phase(&mut self) -> Result<TwoPhaseStmt, ParseError> {
         let start = self.peek().span.start;
-        self.advance();
+        self.bump();
         self.expect_word("prepared")?;
         let gid = self.parse_string()?;
         Ok(TwoPhaseStmt {
@@ -10142,7 +10163,7 @@ impl<'a> Parser<'a> {
         let start = self.peek().span.start;
         self.expect_keyword(Keyword::Unlisten)?;
         let target = if self.check_operator("*") {
-            self.advance();
+            self.bump();
             UnlistenTarget::All
         } else if self.eat_keyword(Keyword::All) {
             UnlistenTarget::All
@@ -10420,7 +10441,7 @@ impl<'a> Parser<'a> {
             } else if self.check_punct(Punct::RightParen) {
                 depth = depth.saturating_sub(1);
             }
-            self.advance();
+            self.bump();
         }
         let text = self
             .source
@@ -10528,7 +10549,7 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek().kind.clone() {
                 TokenKind::Number(text) => {
-                    self.advance();
+                    self.bump();
                     direction.push(text);
                 }
                 TokenKind::Keyword(keyword) => {
@@ -10545,7 +10566,7 @@ impl<'a> Parser<'a> {
                             | "forward"
                             | "backward"
                     ) {
-                        self.advance();
+                        self.bump();
                         direction.push(word.to_ascii_uppercase());
                     } else {
                         break;
@@ -10588,7 +10609,7 @@ impl<'a> Parser<'a> {
             Some(match self.peek().kind.clone() {
                 TokenKind::String(value) => {
                     let span = self.peek().span;
-                    self.advance();
+                    self.bump();
                     Ident {
                         value,
                         quoted: false,
@@ -10610,7 +10631,7 @@ impl<'a> Parser<'a> {
             if let Some(word) = self.peek_word() {
                 type_words.push(word.to_ascii_uppercase());
             }
-            self.advance();
+            self.bump();
         }
         let object_type = type_words.join(" ");
         let object_start = self.peek().span.start;
@@ -10626,7 +10647,7 @@ impl<'a> Parser<'a> {
             if !self.check_punct(Punct::RightParen) {
                 loop {
                     if self.check_operator("*") {
-                        self.advance();
+                        self.bump();
                     } else {
                         let _ = self.parse_type_name()?;
                     }
@@ -10705,7 +10726,7 @@ impl<'a> Parser<'a> {
             if let Some(word) = self.peek_word() {
                 type_words.push(word.to_ascii_uppercase());
             }
-            self.advance();
+            self.bump();
         }
         let object_type = type_words.join(" ");
         let object_start = self.peek().span.start;
@@ -10731,7 +10752,7 @@ impl<'a> Parser<'a> {
             if !self.check_punct(Punct::RightParen) {
                 loop {
                     if self.check_operator("*") {
-                        self.advance();
+                        self.bump();
                     } else {
                         types.push(self.parse_type_name()?);
                     }
