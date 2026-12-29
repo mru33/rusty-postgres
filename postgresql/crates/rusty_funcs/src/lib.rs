@@ -109,6 +109,8 @@ mod arg_names;
 mod arithmetic;
 mod array;
 mod bitstring;
+mod brin;
+mod btree;
 mod builtins;
 mod cast;
 mod catalog;

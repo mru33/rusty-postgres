@@ -7,6 +7,8 @@ use crate::aggregate;
 use crate::arithmetic;
 use crate::array;
 use crate::bitstring;
+use crate::brin;
+use crate::btree;
 use crate::catalog;
 use crate::compare;
 use crate::datetime;
@@ -53,6 +55,8 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     file_funcs::register(registry)?;
     pattern::register(registry)?;
     compare::register(registry)?;
+    btree::register(registry)?;
+    brin::register(registry)?;
     datetime::register(registry)?;
     math::register(registry)?;
     catalog::register(registry)?;
