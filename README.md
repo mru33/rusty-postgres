@@ -160,7 +160,7 @@ Performance parity is tracked separately from functional parity. `rusty-postgres
 | Storage / WAL | Heap and columnar storage, heap WAL replay, columnar WAL snapshots, buffer pool, checkpoints, MVCC vacuum. | Not tuned to PostgreSQL page/buffer/WAL behavior; write amplification and recovery/perf not benchmarked at PostgreSQL scale. |
 | Indexes | B-tree, hash, GIN, and BRIN access methods are implemented with maintenance/restart coverage. | No GiST/SP-GiST/bloom/opclass breadth, no index-only scan/skip-scan parity, limited optimizer integration. |
 | Concurrency | MVCC, row locks, shared lock manager, background autovacuum, basic stats. | Lock/SSI coverage and contention behavior are not PostgreSQL-equivalent; no performance validation under concurrent workloads. |
-| Benchmarks | `rusty_bench` and `scripts/perf_bench.py` provide reproducible local micro-benchmarks; `no_rust/` is the stock PostgreSQL reference environment. | No published side-by-side PostgreSQL 18 vs rusty-postgres benchmark suite/results yet (numbers below are rusty-only). |
+| Benchmarks | `rusty_bench`, `scripts/perf_bench.py` (rusty-only), and `scripts/perf_compare.py` (side-by-side) provide reproducible local micro-benchmarks; `no_rust/` is the stock PostgreSQL reference environment. | No published release/profiled PostgreSQL 18 vs rusty-postgres benchmark suite yet; numbers below are local debug-build measurements. |
 
 ### Reproducible local baseline (rusty-postgres only)
 
@@ -183,4 +183,75 @@ Measured on 2026-12-29 (local dev machine, debug/unoptimized `postgres`+`initdb`
 | Seq scan aggregate (`count(*)`, `sum(v)` over 1,000 rows, 5 iters) | 99.9 ms avg (10.0 q/s) |
 | Join aggregate (`bench_items` ⋈ `bench_groups`, 1,000 rows, 5 iters) | 100.5 ms avg (9.9 q/s) |
 
-These numbers are a reproducible rusty-postgres baseline, not a PostgreSQL comparison. They were taken with an unoptimized debug build; release/profiled numbers and a side-by-side PostgreSQL 18 run belong in a future benchmark report.
+These numbers are a reproducible rusty-postgres baseline, not a PostgreSQL comparison. They were taken with an unoptimized debug build; release/profiled numbers belong in a future benchmark report.
+
+### Docker PostgreSQL baseline (side-by-side)
+
+`no_rust/` is gitignored and holds local Docker baseline state only. Create `no_rust/docker-compose.yml` (not committed) for a stock PostgreSQL reference:
+
+```yaml
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:latest}
+    container_name: rusty-perf-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_DB: postgres
+    ports:
+      - "55432:5432"
+    volumes:
+      - ./pgdata:/var/lib/postgresql  # keep data under no_rust/; easy to delete
+```
+
+Run the same workload against rusty-postgres and PostgreSQL:
+
+```sh
+# Rusty-only (no Docker required)
+CARGO_TARGET_DIR="$HOME/rusty_postgres/verify-target" python3 scripts/perf_compare.py --mode rusty --rows 1000 --point-selects 200
+
+# Start stock PostgreSQL via Docker and compare both (requires Docker Desktop/daemon)
+POSTGRES_IMAGE=postgres:latest python3 scripts/perf_compare.py --mode both --rows 1000 --point-selects 200
+
+# Compare against an already-running PostgreSQL
+python3 scripts/perf_compare.py --mode both --no-docker-start --pg-host 127.0.0.1 --pg-port 55432
+
+# JSON output for automation
+python3 scripts/perf_compare.py --mode rusty --rows 1000 --point-selects 200 --json
+
+# Stop baseline and remove volumes/data when done (avoid disk bloat)
+docker compose -f no_rust/docker-compose.yml down -v
+rm -rf no_rust/pgdata
+```
+
+The comparison script runs the same SQL workload (insert batch, point selects by PK, seq scan aggregate, join aggregate, update, delete) with a minimal stdlib PG client and reports side-by-side timings/throughput.
+
+Measured on 2026-12-29 (local dev machine, Docker Desktop, `postgres:16-alpine` local image, debug/unoptimized rusty `postgres`+`initdb`, single client, fresh data dirs, small 200-row/50-select run):
+
+| Workload | rusty-postgres (debug) | PostgreSQL 16-alpine (docker) | ratio (rusty/pg) |
+|---|---:|---:|---:|
+| Insert batch (200 rows) | 201.10 ms (995 rows/s) | 3.53 ms (56,595 rows/s) | 56.91x |
+| Point selects (50 by PK) | 192.33 ms avg (5 q/s) | 0.43 ms avg (2,314 q/s) | 445.09x |
+| Seq scan aggregate (200 rows) | 122.31 ms avg (8.2 q/s) | 0.41 ms avg (2,462 q/s) | 301.11x |
+| Join aggregate (200 rows) | 122.43 ms avg (8.2 q/s) | 0.49 ms avg (2,057 q/s) | 251.89x |
+| Update (PK range, 20 rows) | 153.18 ms avg (6.5 q/s) | 1.54 ms avg (651 q/s) | 99.66x |
+| Delete (200 rows) | 190.71 ms (1,049 rows/s) | 1.42 ms (141,025 rows/s) | 134.47x |
+
+These are honest local baseline numbers, not a PostgreSQL 18 performance claim. The rusty side was an unoptimized debug build; PostgreSQL was a stock Docker image. Use release/profiled builds, the same PG major version, larger/warmed workloads, and fixed CPU/disk settings before drawing conclusions.
+
+### Docker image for rusty-postgres
+
+A multi-stage `Dockerfile` is provided for building a small runnable rusty-postgres image (useful for local/manual comparison in Docker Desktop). The `.dockerignore` excludes `target/`, `tmp/`, `no_rust/`, and other large directories to keep build context small.
+
+```sh
+# Build image (can take a while; does not use your local cargo target)
+docker build -t rusty-postgres:local .
+
+# Run (ephemeral; remove volume when done)
+docker run --rm -p 55433:5432 -v rusty-pgdata:/data rusty-postgres:local
+
+# Cleanup
+docker volume rm rusty-pgdata
+```
+
+Do not run `docker system prune` / broad cleanup on unrelated Docker resources; only remove the containers/volumes created for this benchmark.
