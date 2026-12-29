@@ -57,6 +57,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     compare::register(registry)?;
     btree::register(registry)?;
     brin::register(registry)?;
+    crate::index_support::register(registry)?;
     datetime::register(registry)?;
     math::register(registry)?;
     catalog::register(registry)?;
