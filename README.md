@@ -88,15 +88,15 @@ with signals). The roadmap and open work live in `tmp/TODO.md`; architecture dec
 
 Current measured result (2026-12-29):
 
-**In plain terms:** rusty-postgres implements **2578 of 2782** PostgreSQL 18 built-in function names (**92.7%**), plus **131** extra registered names (68 of which are PostgreSQL operators — **68 of 74** PG18 operator names, **91.9%**), and handles **94 of 95** SQL statement types modeled by its parser (**98.9%**).
+**In plain terms:** rusty-postgres implements **2782 of 2782** PostgreSQL 18 built-in function names (**100.0%**), plus **131** extra registered names (68 of which are PostgreSQL operators — **68 of 74** PG18 operator names, **91.9%**), and handles **94 of 95** SQL statement types modeled by its parser (**98.9%**).
 
 | Area | rusty-postgres | PostgreSQL 18 reference | Parity |
 | --- | ---: | ---: | ---: |
-| Built-in functions (`pg_proc` names matched) | 2578 | 2782 distinct `proname` values (3397 entries including overloads) | 92.7% |
+| Built-in functions (`pg_proc` names matched) | 2782 | 2782 distinct `proname` values (3397 entries including overloads) | 100.0% |
 | Registered names not in PG18 `pg_proc` | 131 | n/a (operators and aliases) | n/a |
 | — operator names matched | 68 | 74 distinct `pg_operator` names | 91.9% |
 | SQL statement types handled by server | 94 / 95 | 95 statement types currently modeled in our AST | 98.9% |
-| Server end-to-end tests (`#[test]`) | 779 | PostgreSQL-shaped behavior checks (command tags, SQLSTATEs, results) where covered | n/a |
+| Server end-to-end tests (`#[test]`) | 781 | PostgreSQL-shaped behavior checks (command tags, SQLSTATEs, results) where covered | n/a |
 | Utility/DDL command e2e tests | 72 | Command-surface smoke/behavior checks | n/a |
 
 PostgreSQL reference numbers come from the official PostgreSQL 18 catalog sources (`pg_proc.dat` and `pg_operator.dat`, `REL_18_0`); the extracted name lists are checked in under `scripts/reference/`.
@@ -106,7 +106,7 @@ Recent parity additions: GIN/GiST/SP-GiST/BRIN index opclass/support function na
 ### What this means
 
 - **This is functional surface parity, not full PostgreSQL equivalence.** A handled statement or passing test means the covered case matches expected PostgreSQL behavior.
-- **Function parity is measured by registered name surface.** It does not yet measure full overload/signature, collation, type-coercion, or edge-case compatibility.
+- **Function parity is measured by registered name surface.** All PG18 `pg_proc` names are registered, but this does not prove full overload/signature, collation, type-coercion, or edge-case compatibility. Many internal support/opclass/handler/pseudo-type functions are registered with correct signatures and safe sentinel behavior, while user-visible SQL functions are implemented with real behavior where covered by tests.
 - **Extra registered names** (such as syntax operators and compatibility aliases) are shown separately instead of being counted as PostgreSQL matches.
 - **Direct comparison is test-backed.** Where we claim behavior, it is backed by e2e tests; gaps remain in catalog completeness, planner/executor semantics, SQLSTATE/detail parity, protocol edge cases, and real-client/pg_dump coverage.
 
