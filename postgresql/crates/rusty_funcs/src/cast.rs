@@ -269,9 +269,9 @@ fn to_oid(value: &Datum) -> Result<Datum, FuncError> {
         Datum::Int2(value) => i128::from(*value),
         Datum::Int4(value) => i128::from(*value),
         Datum::Int8(value) => i128::from(*value),
-        Datum::Float4(value) => round_float(f64::from(*value))?,
-        Datum::Float8(value) => round_float(*value)?,
-        Datum::Numeric(value) => round_numeric(value)?,
+        Datum::Float4(value) => round_float(f64::from(*value)).map_err(map_oid_overflow)?,
+        Datum::Float8(value) => round_float(*value).map_err(map_oid_overflow)?,
+        Datum::Numeric(value) => round_numeric(value).map_err(map_oid_overflow)?,
         Datum::Bool(value) => i128::from(*value),
         Datum::Text(text) => {
             let trimmed = text.trim();
@@ -281,7 +281,18 @@ fn to_oid(value: &Datum) -> Result<Datum, FuncError> {
                     // PostgreSQL accepts unsigned 32-bit input for oid.
                     match trimmed.parse::<u32>() {
                         Ok(parsed) => i128::from(parsed),
-                        Err(_) => return Err(invalid_text("oid", text)),
+                        Err(_) => {
+                            let digits = trimmed
+                                .strip_prefix('+')
+                                .or_else(|| trimmed.strip_prefix('-'))
+                                .unwrap_or(trimmed);
+                            if !digits.is_empty()
+                                && digits.bytes().all(|b| b.is_ascii_digit())
+                            {
+                                return Err(oid_out_of_range());
+                            }
+                            return Err(invalid_text("oid", text));
+                        }
                     }
                 }
             }
@@ -289,9 +300,22 @@ fn to_oid(value: &Datum) -> Result<Datum, FuncError> {
         other => return Err(undefined_cast(other, OID_OID)),
     };
     if !(0..=i128::from(u32::MAX)).contains(&parsed) {
-        return Err(FuncError::Overflow);
+        return Err(oid_out_of_range());
     }
     Ok(Datum::Oid(parsed as u32))
+}
+
+/// Returns PostgreSQL's OID out-of-range error.
+fn oid_out_of_range() -> FuncError {
+    FuncError::OutOfRange("oid out of range".into())
+}
+
+/// Maps generic numeric overflow to OID out-of-range.
+fn map_oid_overflow(err: FuncError) -> FuncError {
+    match err {
+        FuncError::Overflow => oid_out_of_range(),
+        other => other,
+    }
 }
 
 /// Converts a value to one of the `reg*` object-reference types.
@@ -838,7 +862,9 @@ fn to_jsonpath(value: &Datum) -> Result<Datum, FuncError> {
 
 /// Builds PostgreSQL's invalid-JSON-input error.
 fn invalid_json(value: &Datum) -> FuncError {
-    FuncError::InvalidArgument(format!("invalid input syntax for type json: \"{value}\""))
+    FuncError::InvalidTextRepresentation(format!(
+        "invalid input syntax for type json: \"{value}\""
+    ))
 }
 
 /// Converts a value to an array type: an existing array or a PostgreSQL array
