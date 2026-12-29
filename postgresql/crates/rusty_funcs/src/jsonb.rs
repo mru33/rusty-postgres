@@ -912,7 +912,7 @@ fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
 
 /// Builds PostgreSQL's invalid-JSON-input error.
 fn invalid_json(text: &str) -> FuncError {
-    FuncError::InvalidArgument(format!("invalid input syntax for type json: \"{text}\""))
+    FuncError::InvalidTextRepresentation(format!("invalid input syntax for type json: \"{text}\""))
 }
 
 /// Parses JSONB text, mapping parse failures to PostgreSQL-style errors.

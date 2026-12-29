@@ -894,6 +894,7 @@ fn jsonb_overload_resolution_uses_argument_types() {
 fn jsonb_invalid_input_is_reported() {
     let registry = Registry::bootstrap();
     let error = call_err(&registry, "jsonb_typeof", &[jsonb("not json")]);
+    assert_eq!(error.sqlstate(), "22P02");
     assert_eq!(
         error.to_string(),
         "invalid input syntax for type json: \"not json\""
