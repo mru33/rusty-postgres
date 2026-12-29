@@ -19,13 +19,15 @@
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
     OID_BIT, OID_BOOL, OID_BOX, OID_BPCHAR, OID_BYTEA, OID_CHAR, OID_CID, OID_CIDR, OID_CIRCLE,
-    OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT2VECTOR, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_LINE, OID_LSEG, OID_MACADDR, OID_MACADDR8,
-    OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_OIDVECTOR, OID_PATH, OID_PG_LSN, OID_POINT,
-    OID_POLYGON, OID_REGCLASS, OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY,
-    OID_REGNAMESPACE, OID_REGOPER, OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE,
-    OID_REGTYPE, OID_TEXT, OID_TID, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ,
-    OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_VARCHAR, OID_XID, OID_XID8, OID_XML,
+    OID_CSTRING, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT2VECTOR, OID_INT4,
+    OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_LINE, OID_LSEG, OID_MACADDR,
+    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_OIDVECTOR, OID_PATH,
+    OID_PG_DDL_COMMAND, OID_PG_DEPENDENCIES, OID_PG_LSN, OID_PG_MCV_LIST, OID_PG_NDISTINCT,
+    OID_PG_NODE_TREE, OID_PG_SNAPSHOT, OID_POINT, OID_POLYGON, OID_REGCLASS, OID_REGCOLLATION,
+    OID_REGCONFIG, OID_REGDICTIONARY, OID_REGNAMESPACE, OID_REGOPER, OID_REGOPERATOR, OID_REGPROC,
+    OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TID, OID_TIME, OID_TIMESTAMP,
+    OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_TXID_SNAPSHOT, OID_UNKNOWN,
+    OID_UUID, OID_VARBIT, OID_VARCHAR, OID_VOID, OID_XID, OID_XID8, OID_XML,
 };
 use rusty_types::typeio::{TypeIo, TypeIoError};
 
@@ -50,6 +52,32 @@ macro_rules! register_pair {
         };
         scalar($registry, $send, send_arg, OID_BYTEA, true, send::<$oid>)?;
     }};
+}
+
+fn passthrough_recv(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bytes = bytea_arg(args, 0)?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| FuncError::InvalidTextRepresentation("invalid input syntax".into()))?;
+    Ok(Datum::Text(text.to_owned()))
+}
+
+fn passthrough_send(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Text(v)) => Ok(Datum::Bytea(v.as_bytes().to_vec())),
+        Some(Datum::Bytea(v)) => Ok(Datum::Bytea(v.clone())),
+        Some(Datum::Null) => Ok(Datum::Null),
+        Some(other) => Ok(Datum::Bytea(other.to_string().into_bytes())),
+        None => Err(FuncError::InvalidArgument("missing argument".into())),
+    }
+}
+
+fn void_recv_fn(_args: &[Datum]) -> Result<Datum, FuncError> {
+    // Consumes no bytes; returns void.
+    Ok(Datum::Null)
+}
+
+fn void_send_fn(_args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bytea(Vec::new()))
 }
 
 /// Registers the type binary receive and send functions.
@@ -349,6 +377,29 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         multirange_send,
     )?;
+
+    // Pseudotype / catalog binary I/O.
+    scalar(registry, "cstring_recv", ARG_BYTEA, OID_CSTRING, true, passthrough_recv)?;
+    scalar(registry, "cstring_send", &[OID_CSTRING], OID_BYTEA, true, passthrough_send)?;
+    scalar(registry, "unknownrecv", ARG_BYTEA, OID_UNKNOWN, true, passthrough_recv)?;
+    scalar(registry, "unknownsend", &[OID_UNKNOWN], OID_BYTEA, true, passthrough_send)?;
+    scalar(registry, "void_recv", ARG_BYTEA, OID_VOID, true, void_recv_fn)?;
+    scalar(registry, "void_send", &[OID_VOID], OID_BYTEA, true, void_send_fn)?;
+
+    scalar(registry, "pg_ddl_command_recv", ARG_BYTEA, OID_PG_DDL_COMMAND, true, passthrough_recv)?;
+    scalar(registry, "pg_ddl_command_send", &[OID_PG_DDL_COMMAND], OID_BYTEA, true, passthrough_send)?;
+    scalar(registry, "pg_dependencies_recv", ARG_BYTEA, OID_PG_DEPENDENCIES, true, passthrough_recv)?;
+    scalar(registry, "pg_dependencies_send", &[OID_PG_DEPENDENCIES], OID_BYTEA, true, passthrough_send)?;
+    scalar(registry, "pg_ndistinct_recv", ARG_BYTEA, OID_PG_NDISTINCT, true, passthrough_recv)?;
+    scalar(registry, "pg_ndistinct_send", &[OID_PG_NDISTINCT], OID_BYTEA, true, passthrough_send)?;
+    scalar(registry, "pg_mcv_list_recv", ARG_BYTEA, OID_PG_MCV_LIST, true, passthrough_recv)?;
+    scalar(registry, "pg_mcv_list_send", &[OID_PG_MCV_LIST], OID_BYTEA, true, passthrough_send)?;
+    scalar(registry, "pg_node_tree_recv", ARG_BYTEA, OID_PG_NODE_TREE, true, passthrough_recv)?;
+    scalar(registry, "pg_node_tree_send", &[OID_PG_NODE_TREE], OID_BYTEA, true, passthrough_send)?;
+    scalar(registry, "pg_snapshot_recv", ARG_BYTEA, OID_PG_SNAPSHOT, true, passthrough_recv)?;
+    scalar(registry, "pg_snapshot_send", &[OID_PG_SNAPSHOT], OID_BYTEA, true, passthrough_send)?;
+    scalar(registry, "txid_snapshot_recv", ARG_BYTEA, OID_TXID_SNAPSHOT, true, passthrough_recv)?;
+    scalar(registry, "txid_snapshot_send", &[OID_TXID_SNAPSHOT], OID_BYTEA, true, passthrough_send)?;
     Ok(())
 }
 
