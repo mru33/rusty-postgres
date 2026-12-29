@@ -3883,6 +3883,14 @@ fn analyze_expr(
                             other => coerce_to(other, OID_TEXT, position(expr.span))?,
                         };
                         (left, array, OID_TEXT)
+                    } else if let Expr::Array { element_type, .. } = &array {
+                        let element_type = if *element_type == OID_UNKNOWN {
+                            left.expr_type()
+                        } else {
+                            *element_type
+                        };
+                        let left = coerce_to(left, element_type, position(expr.span))?;
+                        (left, array, element_type)
                     } else {
                         coerce_pair(left, array, position(expr.span))?
                     };
@@ -5640,15 +5648,21 @@ fn coerce_to_target_column(
 /// Resolves a raw type name to a type OID.
 ///
 /// Built-in PostgreSQL spellings are recognized directly. Names outside this
-/// table are rejected until type lookup through the catalog is threaded into
-/// expression analysis. Array dimensions are not supported.
+/// table are looked up in the catalog. Array dimensions wrap the resolved
+/// element type in its PostgreSQL array type.
 fn resolve_type_name(catalog: &Catalog, type_name: &TypeName) -> Result<u32, PlannerError> {
-    if !type_name.array_dims.is_empty() {
-        return Err(PlannerError::Unsupported {
-            feature: "array types".to_owned(),
-            position: position(type_name.span),
-        });
+    let base = resolve_base_type_name(catalog, type_name)?;
+    if type_name.array_dims.is_empty() {
+        return Ok(base);
     }
+    rusty_types::typeio::array_type_oid(base).ok_or_else(|| PlannerError::TypeMismatch {
+        message: format!("type \"{}[]\" does not exist", type_name.words.join(" ")),
+        position: position(type_name.span),
+    })
+}
+
+/// Resolves the element type named by `type_name`, ignoring array dimensions.
+fn resolve_base_type_name(catalog: &Catalog, type_name: &TypeName) -> Result<u32, PlannerError> {
     let words = type_name.words.join(" ");
     let builtin = match words.as_str() {
         "int" | "integer" | "int4" => Some(OID_INT4),

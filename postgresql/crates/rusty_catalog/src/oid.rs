@@ -208,6 +208,9 @@ pub const PG_PUBLICATION_NAMESPACE_RELATION: Oid = Oid::new(6237);
 /// OID of the built-in `btree` index access method (`pg_am.oid`).
 pub const BTREE_AM: Oid = Oid::new(403);
 
+/// OID of the built-in `gin` index access method (`pg_am.oid`).
+pub const GIN_AM: Oid = Oid::new(783);
+
 /// OID of the built-in `heap` table access method (`pg_am.oid`).
 pub const HEAP_AM: Oid = Oid::new(2);
 

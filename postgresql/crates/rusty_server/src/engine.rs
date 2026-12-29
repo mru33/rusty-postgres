@@ -64,7 +64,7 @@ use rusty_funcs::{
     PrivilegeUser, Registry, SessionContext, cast, set_catalog_introspect_provider,
 };
 use rusty_heap::{HEAP_RMID, HeapPageImageRedo, HeapRedo, HeapTable, Tid};
-use rusty_index::{BTreeIndex, OrdComparator};
+use rusty_index::{BTreeIndex, GinIndex, OrdComparator};
 use rusty_initdb::{CatalogSnapshot, read_snapshot, write_snapshot};
 use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus};
 use rusty_planner::plan::{Plan, PlanColumn, Project};
@@ -118,6 +118,7 @@ use crate::ddl::{
 use crate::dispatch::{QueryResult, field_description};
 use crate::error::{DbError, LockWait, sqlstate};
 use crate::guc::{GucMap, GucSource};
+use crate::gin_support::GinColumnKind;
 use crate::state::SessionState;
 use crate::stats::{self, StatsHandle};
 
@@ -1191,14 +1192,10 @@ impl Engine {
                 Ok(_) => {}
             }
             let path = index_path(&data_dir, entry.oid.value());
-            let btree = if path.exists() {
-                BTreeIndex::open(&path).map_err(index_error)?
-            } else {
-                BTreeIndex::create(&path, entry.unique).map_err(index_error)?
-            };
+            let backend = open_index_backend(&entry, &path, &catalog)?;
             indexes.insert(
                 entry.oid.value(),
-                IndexStorage::from_entry(entry, btree, &catalog),
+                IndexStorage::from_entry(entry, backend, &catalog),
             );
         }
 
@@ -2086,10 +2083,108 @@ enum IndexKeySpec {
     Expression { text: String },
 }
 
-/// A catalog index plus its B-tree and in-memory key image.
+/// The on-disk access method backing one index.
+enum IndexBackend {
+    BTree(BTreeIndex<OrdComparator>),
+    Gin {
+        index: GinIndex,
+        kinds: Vec<GinColumnKind>,
+    },
+}
+
+/// Extracts the GIN key kinds of an index's columns from the catalog.
+fn gin_column_kinds(entry: &IndexEntry, catalog: &Catalog) -> Result<Vec<GinColumnKind>, DbError> {
+    let relation = catalog
+        .relation_by_oid(entry.relation)
+        .map_err(catalog_error)?;
+    let mut kinds = Vec::with_capacity(entry.columns.len());
+    for attnum in &entry.columns {
+        if *attnum == 0 {
+            return Err(DbError::feature_not_supported(
+                "expression indexes with access method gin",
+            ));
+        }
+        let attribute = relation
+            .attribute_by_number(*attnum)
+            .map_err(catalog_error)?;
+        let type_oid = attribute.type_oid.value();
+        let kind = crate::gin_support::gin_kind_for_type(type_oid).ok_or_else(|| {
+            DbError::new(
+                "42704",
+                format!(
+                    "data type {} has no default operator class for access method \"gin\"",
+                    rusty_funcs::type_name(type_oid)
+                ),
+            )
+        })?;
+        kinds.push(kind);
+    }
+    if kinds.is_empty() {
+        return Err(DbError::feature_not_supported(
+            "access method gin requires at least one column",
+        ));
+    }
+    Ok(kinds)
+}
+
+/// Creates a fresh on-disk index for `entry`.
+fn create_index_backend(
+    entry: &IndexEntry,
+    path: &Path,
+    catalog: &Catalog,
+    fastupdate: bool,
+) -> Result<IndexBackend, DbError> {
+    if entry.access_method == rusty_catalog::GIN_AM {
+        let kinds = gin_column_kinds(entry, catalog)?;
+        let index = GinIndex::create(path, fastupdate).map_err(index_error)?;
+        Ok(IndexBackend::Gin { index, kinds })
+    } else {
+        let btree = BTreeIndex::create(path, entry.unique).map_err(index_error)?;
+        Ok(IndexBackend::BTree(btree))
+    }
+}
+
+/// Opens an existing index, creating it when the file is missing.
+fn open_index_backend(
+    entry: &IndexEntry,
+    path: &Path,
+    catalog: &Catalog,
+) -> Result<IndexBackend, DbError> {
+    if entry.access_method == rusty_catalog::GIN_AM {
+        let kinds = gin_column_kinds(entry, catalog)?;
+        let index = if path.exists() {
+            GinIndex::open(path).map_err(index_error)?
+        } else {
+            GinIndex::create(path, true).map_err(index_error)?
+        };
+        Ok(IndexBackend::Gin { index, kinds })
+    } else {
+        let btree = if path.exists() {
+            BTreeIndex::open(path).map_err(index_error)?
+        } else {
+            BTreeIndex::create(path, entry.unique).map_err(index_error)?
+        };
+        Ok(IndexBackend::BTree(btree))
+    }
+}
+
+/// Returns the sibling entry-tree path used by a GIN index.
+fn gin_entry_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".ginentry");
+    PathBuf::from(name)
+}
+
+/// Removes every on-disk file of an index.
+fn remove_index_files(path: &Path) {
+    remove_path(path);
+    remove_path(&gin_entry_path(path));
+}
+
+/// A catalog index plus its on-disk access method and in-memory key image.
 struct IndexStorage {
     entry: IndexEntry,
-    btree: BTreeIndex<OrdComparator>,
+    backend: IndexBackend,
     rows: Vec<IndexRow>,
     key_specs: Vec<IndexKeySpec>,
     column_names: Vec<String>,
@@ -2100,19 +2195,60 @@ impl IndexStorage {
         encode_index_key(key)
     }
 
+    fn is_gin(&self) -> bool {
+        matches!(self.backend, IndexBackend::Gin { .. })
+    }
+
+    fn fastupdate(&self) -> bool {
+        match &self.backend {
+            IndexBackend::Gin { index, .. } => index.fastupdate(),
+            IndexBackend::BTree(_) => false,
+        }
+    }
+
     fn insert(&mut self, key: Vec<Datum>, tid: u64, xmin: TransactionId) -> Result<(), DbError> {
-        self.btree
-            .insert(&Self::key_bytes(&key), rusty_index::Tid::new(tid))
-            .map_err(index_error)?;
+        match &mut self.backend {
+            IndexBackend::BTree(btree) => {
+                btree
+                    .insert(&Self::key_bytes(&key), rusty_index::Tid::new(tid))
+                    .map_err(index_error)?;
+            }
+            IndexBackend::Gin { index, kinds } => {
+                let mut keys = Vec::new();
+                for (column, kind) in kinds.iter().enumerate() {
+                    let value = key.get(column).unwrap_or(&Datum::Null);
+                    keys.extend(crate::gin_support::index_keys(*kind, column, value));
+                }
+                index
+                    .insert_item(&keys, rusty_index::Tid::new(tid))
+                    .map_err(index_error)?;
+            }
+        }
         self.rows.push(IndexRow { key, tid, xmin });
         Ok(())
     }
 
     fn delete(&mut self, key: &[Datum], tid: u64) -> Result<(), DbError> {
-        let bytes = Self::key_bytes(key);
-        self.btree
-            .delete(&bytes, rusty_index::Tid::new(tid))
-            .map_err(index_error)?;
+        match &mut self.backend {
+            IndexBackend::BTree(btree) => {
+                let bytes = Self::key_bytes(key);
+                btree
+                    .delete(&bytes, rusty_index::Tid::new(tid))
+                    .map_err(index_error)?;
+            }
+            IndexBackend::Gin { index, kinds } => {
+                let mut keys = Vec::new();
+                for (column, kind) in kinds.iter().enumerate() {
+                    let value = key.get(column).unwrap_or(&Datum::Null);
+                    keys.extend(crate::gin_support::index_keys(*kind, column, value));
+                }
+                for entry_key in keys {
+                    index
+                        .delete(&entry_key, rusty_index::Tid::new(tid))
+                        .map_err(index_error)?;
+                }
+            }
+        }
         if let Some(position) = self
             .rows
             .iter()
@@ -2123,8 +2259,74 @@ impl IndexStorage {
         Ok(())
     }
 
+    /// Returns candidate tuple identifiers from the GIN posting lists.
+    ///
+    /// Returns `None` when the range carries no GIN-searchable condition or
+    /// when the underlying index is not a GIN index.
+    fn gin_candidates(&mut self, range: &KeyRange) -> Result<Option<Vec<u64>>, DbError> {
+        let IndexStorage { entry, backend, .. } = self;
+        let IndexBackend::Gin { index, kinds } = backend else {
+            return Ok(None);
+        };
+        let mut candidate_sets: Vec<BTreeSet<u64>> = Vec::new();
+        if let Some(values) = &range.equal {
+            if values.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            let Some(kind) = kinds.first().copied() else {
+                return Ok(None);
+            };
+            let mut equal = BTreeSet::new();
+            for value in values {
+                let Some(query) = crate::gin_support::equality_query(kind, 0, value) else {
+                    return Ok(None);
+                };
+                let bitmap = index.search_bitmap(&query).map_err(index_error)?;
+                for tid in bitmap.to_tids() {
+                    equal.insert(tid.raw());
+                }
+            }
+            candidate_sets.push(equal);
+        }
+        for condition in &range.gin_conditions {
+            let Some(column) = entry
+                .columns
+                .iter()
+                .position(|attnum| *attnum == condition.column)
+            else {
+                return Ok(None);
+            };
+            let Some(kind) = kinds.get(column).copied() else {
+                return Ok(None);
+            };
+            let Some(query) = crate::gin_support::condition_query(
+                kind,
+                column,
+                condition.operator,
+                &condition.value,
+            ) else {
+                return Ok(None);
+            };
+            let bitmap = index.search_bitmap(&query).map_err(index_error)?;
+            let mut set = BTreeSet::new();
+            for tid in bitmap.to_tids() {
+                set.insert(tid.raw());
+            }
+            candidate_sets.push(set);
+        }
+        if candidate_sets.is_empty() {
+            return Ok(None);
+        }
+        let mut iter = candidate_sets.into_iter();
+        let mut result = iter.next().unwrap_or_default();
+        for other in iter {
+            result.retain(|tid| other.contains(tid));
+        }
+        Ok(Some(result.into_iter().collect()))
+    }
+
     /// Builds a storage entry for `entry` against the current catalog.
-    fn from_entry(entry: IndexEntry, btree: BTreeIndex<OrdComparator>, catalog: &Catalog) -> Self {
+    fn from_entry(entry: IndexEntry, backend: IndexBackend, catalog: &Catalog) -> Self {
         let relation = catalog.relation_by_oid(entry.relation).ok();
         let column_names: Vec<String> = relation
             .map(|relation| {
@@ -2158,7 +2360,7 @@ impl IndexStorage {
         }
         Self {
             entry,
-            btree,
+            backend,
             rows: Vec::new(),
             key_specs,
             column_names,
@@ -3899,23 +4101,52 @@ impl IndexProvider for ServerIndexProvider {
         range: KeyRange,
         snapshot: &Snapshot,
     ) -> Result<Vec<ExecTid>, ExecError> {
-        let store = self.store.borrow();
-        let index = store
-            .indexes
-            .get(&self.oid.value())
-            .ok_or_else(|| ExecError::Plan(format!("index {} is not open", self.oid.value())))?;
+        let mut store = self.store.borrow_mut();
         let registry = Registry::bootstrap();
-        let table_oid = index.entry.relation.value();
+        let table_oid;
+        let gin_candidates = {
+            let index = store
+                .indexes
+                .get_mut(&self.oid.value())
+                .ok_or_else(|| ExecError::Plan(format!("index {} is not open", self.oid.value())))?;
+            table_oid = index.entry.relation.value();
+            if index.is_gin() {
+                index.gin_candidates(&range).map_err(exec_from_db)?
+            } else {
+                None
+            }
+        };
         let mut tids = Vec::new();
-        for row in &index.rows {
-            if row.xmin != store.xid && snapshot.xid_in_progress(row.xmin) {
-                continue;
-            }
-            if store.clog.get_status(row.xmin) == TransactionStatus::Aborted {
-                continue;
-            }
-            if key_range_matches(&range, &row.key, &registry)? {
-                tids.push(ExecTid::new(row.tid));
+        {
+            let index = store
+                .indexes
+                .get(&self.oid.value())
+                .ok_or_else(|| ExecError::Plan(format!("index {} is not open", self.oid.value())))?;
+            if let Some(candidates) = gin_candidates {
+                for raw in candidates {
+                    let Some(row) = index.rows.iter().find(|row| row.tid == raw) else {
+                        continue;
+                    };
+                    if row.xmin != store.xid && snapshot.xid_in_progress(row.xmin) {
+                        continue;
+                    }
+                    if store.clog.get_status(row.xmin) == TransactionStatus::Aborted {
+                        continue;
+                    }
+                    tids.push(ExecTid::new(raw));
+                }
+            } else {
+                for row in &index.rows {
+                    if row.xmin != store.xid && snapshot.xid_in_progress(row.xmin) {
+                        continue;
+                    }
+                    if store.clog.get_status(row.xmin) == TransactionStatus::Aborted {
+                        continue;
+                    }
+                    if key_range_matches(&range, &row.key, &registry)? {
+                        tids.push(ExecTid::new(row.tid));
+                    }
+                }
             }
         }
         store
@@ -5049,7 +5280,9 @@ impl EngineInner {
             return Ok(());
         }
         let path = index_path(&self.data_dir, oid);
-        self.journal_path(&path, Some(oid), false, false)
+        self.journal_path(&path, Some(oid), false, false)?;
+        let entry_path = gin_entry_path(&path);
+        self.journal_path(&entry_path, Some(oid), false, false)
     }
 
     /// Journals the storage of a catalog relation before it is modified in
@@ -5220,10 +5453,11 @@ impl EngineInner {
         self.indexes.clear();
         for entry in &entries {
             let path = index_path(&self.data_dir, entry.oid.value());
-            let btree = BTreeIndex::create(&path, entry.unique).map_err(index_error)?;
+            remove_index_files(&path);
+            let backend = create_index_backend(entry, &path, &self.catalog, true)?;
             self.indexes.insert(
                 entry.oid.value(),
-                IndexStorage::from_entry(entry.clone(), btree, &self.catalog),
+                IndexStorage::from_entry(entry.clone(), backend, &self.catalog),
             );
         }
         let relation_oids: BTreeSet<u32> =
@@ -6276,6 +6510,17 @@ impl EngineInner {
                 ));
             }
         };
+        // The columnar table format has no array column representation yet.
+        let method = if method == AccessMethod::Columnar
+            && create
+                .columns
+                .iter()
+                .any(|column| !column.type_name.array_dims.is_empty())
+        {
+            AccessMethod::Heap
+        } else {
+            method
+        };
         if create.on_commit.is_some() && !create.temporary {
             return Err(DbError::new(
                 "42P16",
@@ -7201,6 +7446,26 @@ impl EngineInner {
         oid::OID_TEXT
     }
 
+    /// Resolves a parsed type name with array dimensions into
+    /// `(declared OID, execution OID)`.
+    fn resolve_declared_type_name(
+        &self,
+        type_name: &rusty_sql::ast::TypeName,
+    ) -> Result<(u32, u32), DbError> {
+        let (declared, execution) = self.resolve_declared_type(&type_name.words)?;
+        if type_name.array_dims.is_empty() {
+            return Ok((declared, execution));
+        }
+        let array = rusty_types::typeio::array_type_oid(declared).ok_or_else(|| {
+            DbError::new(
+                "42704",
+                format!("type \"{}[]\" does not exist", type_name.words.join(" ")),
+            )
+        })?;
+        let execution_array = rusty_types::typeio::array_type_oid(execution).unwrap_or(array);
+        Ok((array, execution_array))
+    }
+
     /// Resolves a parsed type name into `(declared OID, execution OID)`.
     fn resolve_declared_type(&self, words: &[String]) -> Result<(u32, u32), DbError> {
         if let Some(oid) = builtin_type_oid(words) {
@@ -7287,7 +7552,7 @@ impl EngineInner {
         let serial_oid = serial_type_oid(&column.type_name.words);
         let (declared_oid, exec_oid) = match serial_oid {
             Some(type_oid) => (type_oid, type_oid),
-            None => self.resolve_declared_type(&column.type_name.words)?,
+            None => self.resolve_declared_type_name(&column.type_name)?,
         };
         let mut attribute = Attribute::new(&column.name.value, Oid::new(exec_oid), attnum)
             .map_err(catalog_error)?;
@@ -10213,12 +10478,19 @@ impl EngineInner {
         let access_method = match method.as_str() {
             "btree" => rusty_catalog::BTREE_AM,
             "hash" => Oid::new(405),
+            "gin" => rusty_catalog::GIN_AM,
             _ => {
                 return Err(DbError::feature_not_supported(&format!(
                     "index method {method}"
                 )));
             }
         };
+        if access_method == rusty_catalog::GIN_AM && create.unique {
+            return Err(DbError::new(
+                "0A000",
+                "access method \"gin\" does not support unique indexes",
+            ));
+        }
 
         let relation_oid = self.relation_oid(&create.table)?;
         let relation = self
@@ -10260,6 +10532,59 @@ impl EngineInner {
                 "CREATE INDEX requires at least one column",
             ));
         }
+        let gin_fastupdate = if access_method == rusty_catalog::GIN_AM {
+            if !expressions.is_empty() {
+                return Err(DbError::feature_not_supported(
+                    "expression indexes with access method gin",
+                ));
+            }
+            for (position, attnum) in attnums.iter().enumerate() {
+                let attribute = relation
+                    .attribute_by_number(*attnum)
+                    .map_err(catalog_error)?;
+                let type_oid = attribute.type_oid.value();
+                let kind = crate::gin_support::gin_kind_for_type(type_oid).ok_or_else(|| {
+                    DbError::new(
+                        "42704",
+                        format!(
+                            "data type {} has no default operator class for access method \"gin\"",
+                            rusty_funcs::type_name(type_oid)
+                        ),
+                    )
+                })?;
+                if let Some(opclass) = create
+                    .columns
+                    .get(position)
+                    .and_then(|column| column.opclass.as_ref())
+                {
+                    let opclass_name = opclass
+                        .parts
+                        .last()
+                        .map(|part| part.value.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let supported = match kind {
+                        GinColumnKind::Array => opclass_name == "array_ops",
+                        GinColumnKind::Jsonb => {
+                            matches!(opclass_name.as_str(), "jsonb_ops" | "jsonb_path_ops")
+                        }
+                        GinColumnKind::Text => {
+                            matches!(opclass_name.as_str(), "text_ops" | "trigram_ops")
+                        }
+                    };
+                    if !supported {
+                        return Err(DbError::new(
+                            "42704",
+                            format!(
+                                "operator class \"{opclass_name}\" does not exist for access method \"gin\""
+                            ),
+                        ));
+                    }
+                }
+            }
+            parse_gin_fastupdate(&create.storage_parameters)?
+        } else {
+            false
+        };
         let name = create
             .name
             .as_ref()
@@ -10311,9 +10636,9 @@ impl EngineInner {
         }
 
         let path = index_path(&self.data_dir, index_oid.value());
-        self.journal_path(&path, Some(index_oid.value()), false, false)?;
-        let btree = BTreeIndex::create(&path, create.unique).map_err(index_error)?;
-        let mut storage = IndexStorage::from_entry(entry, btree, &self.catalog);
+        self.backup_index_file(index_oid.value())?;
+        let backend = create_index_backend(&entry, &path, &self.catalog, gin_fastupdate)?;
+        let mut storage = IndexStorage::from_entry(entry, backend, &self.catalog);
 
         let rows = self.relation_rows_for_index(relation_oid, snapshot, xid)?;
         for (values, tid, xmin) in rows {
@@ -10326,7 +10651,7 @@ impl EngineInner {
                     if existing.key == key
                         && self.clog.get_status(existing.xmin) != TransactionStatus::Aborted
                     {
-                        let _ = fs::remove_file(&path);
+                        remove_index_files(&path);
                         return Err(unique_violation(&storage.entry.name));
                     }
                 }
@@ -10482,7 +10807,7 @@ impl EngineInner {
                 .collect();
             for index_oid in index_oids {
                 self.indexes.remove(&index_oid);
-                let _ = fs::remove_file(index_path(&self.data_dir, index_oid));
+                remove_index_files(&index_path(&self.data_dir, index_oid));
                 self.remove_index_rows(Oid::new(index_oid), &snapshot, xid, CommandId::MAX)?;
                 excluded_indexes.insert(index_oid);
             }
@@ -10752,10 +11077,13 @@ impl EngineInner {
         for index_oid in index_oids {
             self.backup_index_file(index_oid)?;
             if let Some(index) = self.indexes.get_mut(&index_oid) {
-                index.rows.clear();
+                let fastupdate = index.fastupdate();
+                let entry = index.entry.clone();
                 let path = index_path(&self.data_dir, index_oid);
-                let btree = BTreeIndex::create(&path, index.entry.unique).map_err(index_error)?;
-                index.btree = btree;
+                remove_index_files(&path);
+                let backend = create_index_backend(&entry, &path, &self.catalog, fastupdate)?;
+                index.backend = backend;
+                index.rows.clear();
             }
         }
 
@@ -10994,6 +11322,9 @@ impl EngineInner {
                     .values_mut()
                     .filter(|index| index.entry.relation == oid)
                 {
+                    if let IndexBackend::Gin { index: gin, .. } = &mut index.backend {
+                        gin.vacuum(&dead).map_err(index_error)?;
+                    }
                     index.rows.retain(|row| !dead.contains(&row.tid));
                 }
             }
@@ -14015,7 +14346,9 @@ impl EngineInner {
             }
         };
         self.relations.insert(oid.value(), storage);
-        self.rebuild_indexes_for_relation(oid, snapshot, xid)?;
+        let mut rebuild_snapshot = snapshot.clone();
+        rebuild_snapshot.set_curcid(CommandId::MAX);
+        self.rebuild_indexes_for_relation(oid, &rebuild_snapshot, xid)?;
         self.update_class_row(oid, snapshot, xid, command_id)?;
         Ok(())
     }
@@ -14113,7 +14446,9 @@ impl EngineInner {
             }
         };
         self.relations.insert(oid.value(), storage);
-        self.rebuild_indexes_for_relation(oid, snapshot, xid)?;
+        let mut rebuild_snapshot = snapshot.clone();
+        rebuild_snapshot.set_curcid(CommandId::MAX);
+        self.rebuild_indexes_for_relation(oid, &rebuild_snapshot, xid)?;
         Ok(())
     }
 
@@ -14137,8 +14472,11 @@ impl EngineInner {
             };
             let path = index_path(&self.data_dir, index_oid);
             self.backup_index_file(index_oid)?;
-            let _ = fs::remove_file(&path);
-            let mut btree = BTreeIndex::create(&path, index.entry.unique).map_err(index_error)?;
+            let fastupdate = index.fastupdate();
+            let entry = index.entry.clone();
+            remove_index_files(&path);
+            let backend = create_index_backend(&entry, &path, &self.catalog, fastupdate)?;
+            index.backend = backend;
             index.rows.clear();
             for (values, tid, xmin) in &rows {
                 if !index_row_matches(&index, values)? {
@@ -14153,16 +14491,8 @@ impl EngineInner {
                 {
                     return Err(unique_violation(&index.entry.name));
                 }
-                btree
-                    .insert(&IndexStorage::key_bytes(&key), rusty_index::Tid::new(*tid))
-                    .map_err(index_error)?;
-                index.rows.push(IndexRow {
-                    key,
-                    tid: *tid,
-                    xmin: *xmin,
-                });
+                index.insert(key, *tid, *xmin)?;
             }
-            index.btree = btree;
             self.indexes.insert(index_oid, index);
         }
         Ok(())
@@ -14179,7 +14509,7 @@ impl EngineInner {
         if let Some(index) = self.indexes.remove(&oid) {
             self.stats.unregister_relation(oid);
             self.backup_index_file(oid)?;
-            let _ = fs::remove_file(index_path(&self.data_dir, oid));
+            remove_index_files(&index_path(&self.data_dir, oid));
             self.remove_index_rows(Oid::new(oid), snapshot, xid, command_id)?;
             let _ = self.catalog.drop_index(index.entry.oid);
         }
@@ -20844,7 +21174,9 @@ impl EngineInner {
             )?;
             self.insert_rows_into_storage(relation.oid, &rows, xid, command_id)?;
         }
-        self.rebuild_indexes_for_relation(relation.oid, snapshot, xid)?;
+        let mut rebuild_snapshot = snapshot.clone();
+        rebuild_snapshot.set_curcid(CommandId::MAX);
+        self.rebuild_indexes_for_relation(relation.oid, &rebuild_snapshot, xid)?;
 
         if let Some(stored) = self.ddl.views.get_mut(&relation.oid.value()) {
             stored.populated = with_data;
@@ -22275,8 +22607,11 @@ impl EngineInner {
             };
             let path = index_path(&self.data_dir, oid);
             self.backup_index_file(oid)?;
-            let _ = fs::remove_file(&path);
-            let mut btree = BTreeIndex::create(&path, index.entry.unique).map_err(index_error)?;
+            let fastupdate = index.fastupdate();
+            let entry = index.entry.clone();
+            remove_index_files(&path);
+            let backend = create_index_backend(&entry, &path, &self.catalog, fastupdate)?;
+            index.backend = backend;
             let rows = self.relation_rows_for_index(index.entry.relation, snapshot, xid)?;
             index.rows.clear();
             for (values, tid, xmin) in rows {
@@ -22292,12 +22627,8 @@ impl EngineInner {
                 {
                     return Err(unique_violation(&index.entry.name));
                 }
-                btree
-                    .insert(&IndexStorage::key_bytes(&key), rusty_index::Tid::new(tid))
-                    .map_err(index_error)?;
-                index.rows.push(IndexRow { key, tid, xmin });
+                index.insert(key, tid, xmin)?;
             }
-            index.btree = btree;
             self.indexes.insert(oid, index);
         }
         Ok(QueryResult::command("REINDEX"))
@@ -28323,6 +28654,47 @@ fn columnar_path(data_dir: &Path, oid: u32) -> PathBuf {
 
 fn index_path(data_dir: &Path, oid: u32) -> PathBuf {
     data_dir.join("base").join(format!("{oid}_index"))
+}
+
+/// Extracts a storage parameter value as text.
+fn storage_parameter_text(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Boolean(value)) => Some(value.to_string()),
+        ExprKind::Literal(Literal::String(value)) => Some(value.clone()),
+        ExprKind::Literal(Literal::Number(value)) => Some(value.clone()),
+        ExprKind::ColumnRef(reference) if reference.parts.len() == 1 => {
+            Some(reference.parts[0].value.clone())
+        }
+        ExprKind::Cast { expr, .. } => storage_parameter_text(expr),
+        _ => None,
+    }
+}
+
+/// Reads the `fastupdate` option of a GIN index.
+fn parse_gin_fastupdate(parameters: &[StorageParameter]) -> Result<bool, DbError> {
+    let mut fastupdate = true;
+    for parameter in parameters {
+        if !parameter.name.value.eq_ignore_ascii_case("fastupdate") {
+            continue;
+        }
+        let value = storage_parameter_text(&parameter.value).ok_or_else(|| {
+            DbError::new(
+                "22023",
+                "invalid value for parameter \"fastupdate\"",
+            )
+        })?;
+        fastupdate = match value.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" | "y" => true,
+            "off" | "false" | "0" | "no" | "n" => false,
+            _ => {
+                return Err(DbError::new(
+                    "22023",
+                    format!("invalid value for parameter \"fastupdate\": \"{value}\""),
+                ));
+            }
+        };
+    }
+    Ok(fastupdate)
 }
 
 fn index_key(index: &IndexStorage, values: &[Datum]) -> Result<Vec<Datum>, DbError> {

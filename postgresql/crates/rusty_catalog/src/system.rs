@@ -826,6 +826,12 @@ pub const ACCESS_METHODS: &[AccessMethod] = &[
         amtype: 'i',
     },
     AccessMethod {
+        oid: crate::oid::GIN_AM,
+        name: "gin",
+        handler: Oid::INVALID,
+        amtype: 'i',
+    },
+    AccessMethod {
         oid: crate::oid::COLUMNAR_AM,
         name: "columnar",
         handler: Oid::INVALID,

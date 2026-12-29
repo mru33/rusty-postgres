@@ -194,6 +194,7 @@ fn access_methods_match_postgresql() {
             (2, "heap", 't'),
             (403, "btree", 'i'),
             (405, "hash", 'i'),
+            (783, "gin", 'i'),
             (8000, "columnar", 't'),
         ]
     );

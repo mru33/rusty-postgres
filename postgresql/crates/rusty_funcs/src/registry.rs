@@ -151,7 +151,7 @@ impl Registry {
     ///
     /// Returns [`FuncError::UndefinedFunction`] when nothing matches.
     pub fn lookup(&self, name: &str, args: &[u32]) -> Result<&FunctionDef, FuncError> {
-        self.resolve(name, args).map(|(def, _)| def)
+        self.resolve(name, args, None).map(|(def, _)| def)
     }
 
     /// Calls a scalar function by name, applying implicit casts to the
@@ -169,7 +169,13 @@ impl Registry {
     /// [`FuncError::Unsupported`].
     pub fn call(&self, name: &str, args: &[Datum]) -> Result<Datum, FuncError> {
         let arg_oids: Vec<u32> = args.iter().map(Datum::type_oid).collect();
-        let (def, targets) = self.resolve(name, &arg_oids)?;
+        let array_placeholders: Vec<bool> = args
+            .iter()
+            .map(|arg| {
+                arg.type_oid() == rusty_types::oid::OID_INVALID && matches!(arg, Datum::Array(_))
+            })
+            .collect();
+        let (def, targets) = self.resolve(name, &arg_oids, Some(&array_placeholders))?;
         match def.kind {
             FunctionKind::Aggregate => {
                 return Err(FuncError::Unsupported(format!(
@@ -221,7 +227,16 @@ impl Registry {
 
     /// Resolves a call to a definition plus the target type OID of each
     /// argument.
-    fn resolve(&self, name: &str, args: &[u32]) -> Result<(&FunctionDef, Vec<u32>), FuncError> {
+    ///
+    /// When `array_placeholders` marks an argument as an empty or all-NULL
+    /// array, the `any` pseudo-type is preferred over concrete signatures so
+    /// generic array operators win over unrelated range or geometry overloads.
+    fn resolve(
+        &self,
+        name: &str,
+        args: &[u32],
+        array_placeholders: Option<&[bool]>,
+    ) -> Result<(&FunctionDef, Vec<u32>), FuncError> {
         let mut best: Option<(&FunctionDef, Vec<u32>, i32)> = None;
         for def in &self.functions {
             if def.name != name {
@@ -232,7 +247,11 @@ impl Registry {
             };
             let mut cost = 0i32;
             let mut assignable = true;
-            for (actual, target) in args.iter().zip(&targets) {
+            for (index, (actual, target)) in args.iter().zip(&targets).enumerate() {
+                if array_placeholders.is_some_and(|mask| mask.get(index) == Some(&true)) {
+                    cost += if *target == OID_ANY { 0 } else { 1 };
+                    continue;
+                }
                 match cast_cost(*actual, *target) {
                     Some(arg_cost) => cost += arg_cost,
                     None => {

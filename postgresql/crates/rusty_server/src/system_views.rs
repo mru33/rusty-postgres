@@ -542,16 +542,20 @@ const OPCLASS_TYPES: &[(&str, u32)] = &[
     ("timestamptz", oid::OID_TIMESTAMPTZ),
 ];
 
-/// Builds the rows of `pg_opclass` for the built-in `btree` and `hash`
-/// access methods.
+/// Builds the rows of `pg_opclass` for the built-in `btree`, `hash` and
+/// `gin` access methods.
 fn pg_opclass_rows() -> Vec<Vec<Datum>> {
     const FAMILY_OID_BASE: u32 = 9_200;
     const OPCLASS_OID_BASE: u32 = 9_300;
+    const GIN_FAMILY_OID_BASE: u32 = 9_500;
+    const GIN_OPCLASS_OID_BASE: u32 = 9_600;
+    // `anyarray`, the input type of the built-in `array_ops` operator class.
+    const OID_ANYARRAY: u32 = 2_277;
     let methods = [
         rusty_catalog::access_method_oid("btree"),
         rusty_catalog::access_method_oid("hash"),
     ];
-    let mut rows = Vec::with_capacity(OPCLASS_TYPES.len() * methods.len());
+    let mut rows = Vec::with_capacity(OPCLASS_TYPES.len() * methods.len() + 4);
     for (method_index, method) in methods.iter().enumerate() {
         let Some(method) = method else {
             continue;
@@ -565,6 +569,27 @@ fn pg_opclass_rows() -> Vec<Vec<Datum>> {
                 Datum::Oid(PG_CATALOG_NAMESPACE.value()),
                 Datum::Oid(BOOTSTRAP_SUPERUSER.value()),
                 Datum::Oid(FAMILY_OID_BASE + index as u32),
+                Datum::Oid(*type_oid),
+                Datum::Bool(true),
+                Datum::Oid(0),
+            ]);
+        }
+    }
+    if let Some(gin) = rusty_catalog::access_method_oid("gin") {
+        let gin_types = [
+            ("array_ops", OID_ANYARRAY),
+            ("jsonb_ops", oid::OID_JSONB),
+            ("jsonb_path_ops", oid::OID_JSONB),
+            ("text_ops", oid::OID_TEXT),
+        ];
+        for (index, (name, type_oid)) in gin_types.iter().enumerate() {
+            rows.push(vec![
+                Datum::Oid(GIN_OPCLASS_OID_BASE + index as u32),
+                Datum::Oid(gin.value()),
+                Datum::Text((*name).to_owned()),
+                Datum::Oid(PG_CATALOG_NAMESPACE.value()),
+                Datum::Oid(BOOTSTRAP_SUPERUSER.value()),
+                Datum::Oid(GIN_FAMILY_OID_BASE + index as u32),
                 Datum::Oid(*type_oid),
                 Datum::Bool(true),
                 Datum::Oid(0),

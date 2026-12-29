@@ -49,6 +49,8 @@ pub struct IndexDescriptor {
     pub name: String,
     /// Indexed relation OID.
     pub relation_oid: Oid,
+    /// Index access method OID (`pg_am.oid`).
+    pub access_method: Oid,
     /// Indexed columns, in index order.
     pub columns: Vec<IndexColumn>,
     /// Whether the index is unique.
@@ -111,6 +113,7 @@ impl IndexDescriptor {
             oid: entry.oid,
             name: entry.name.clone(),
             relation_oid: entry.relation,
+            access_method: entry.access_method,
             columns,
             unique: entry.unique,
             primary: entry.primary,
@@ -336,6 +339,7 @@ mod tests {
             oid: Oid::new(16_384),
             name: "t_idx".to_owned(),
             relation_oid: Oid::new(16_000),
+            access_method: rusty_catalog::BTREE_AM,
             columns: vec![
                 IndexColumn {
                     attnum: 1,
