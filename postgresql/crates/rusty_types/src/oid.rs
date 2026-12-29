@@ -70,6 +70,51 @@ pub const OID_TRIGGER: u32 = 2279;
 /// `event_trigger`.
 pub const OID_EVENT_TRIGGER: u32 = 3838;
 
+/// `cstring`.
+pub const OID_CSTRING: u32 = 2275;
+
+/// `internal`.
+pub const OID_INTERNAL: u32 = 2281;
+
+/// `language_handler`.
+pub const OID_LANGUAGE_HANDLER: u32 = 2280;
+
+/// `fdw_handler`.
+pub const OID_FDW_HANDLER: u32 = 3115;
+
+/// `index_am_handler`.
+pub const OID_INDEX_AM_HANDLER: u32 = 325;
+
+/// `tsm_handler`.
+pub const OID_TSM_HANDLER: u32 = 3310;
+
+/// `table_am_handler`.
+pub const OID_TABLE_AM_HANDLER: u32 = 269;
+
+/// `pg_ddl_command`.
+pub const OID_PG_DDL_COMMAND: u32 = 32;
+
+/// `pg_node_tree`.
+pub const OID_PG_NODE_TREE: u32 = 194;
+
+/// `unknown`.
+pub const OID_UNKNOWN: u32 = 705;
+
+/// `pg_ndistinct`.
+pub const OID_PG_NDISTINCT: u32 = 3361;
+
+/// `pg_dependencies`.
+pub const OID_PG_DEPENDENCIES: u32 = 3402;
+
+/// `pg_mcv_list`.
+pub const OID_PG_MCV_LIST: u32 = 5017;
+
+/// `pg_snapshot`.
+pub const OID_PG_SNAPSHOT: u32 = 5038;
+
+/// `txid_snapshot`.
+pub const OID_TXID_SNAPSHOT: u32 = 2970;
+
 /// `regtype`.
 pub const OID_REGTYPE: u32 = 2206;
 

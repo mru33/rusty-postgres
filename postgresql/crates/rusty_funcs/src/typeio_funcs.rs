@@ -11,14 +11,18 @@
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
     OID_BIT, OID_BOOL, OID_BOX, OID_BPCHAR, OID_BYTEA, OID_CHAR, OID_CID, OID_CIDR, OID_CIRCLE,
-    OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT2VECTOR, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_LINE, OID_LSEG, OID_MACADDR, OID_MACADDR8,
-    OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_OIDVECTOR, OID_PATH, OID_PG_LSN, OID_POINT,
-    OID_POLYGON, OID_REGCLASS, OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY,
-    OID_REGNAMESPACE, OID_REGOPER, OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE,
-    OID_REGTYPE, OID_TEXT, OID_TEXT_ARRAY, OID_TID, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
-    OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_VARCHAR, OID_XID, OID_XID8,
-    OID_XML,
+    OID_CSTRING, OID_DATE, OID_EVENT_TRIGGER, OID_FDW_HANDLER, OID_FLOAT4, OID_FLOAT8,
+    OID_INDEX_AM_HANDLER, OID_INET, OID_INT2, OID_INT2VECTOR, OID_INT4, OID_INT8, OID_INTERNAL,
+    OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_LANGUAGE_HANDLER, OID_LINE, OID_LSEG,
+    OID_MACADDR, OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_OIDVECTOR,
+    OID_PATH, OID_PG_DDL_COMMAND, OID_PG_DEPENDENCIES, OID_PG_LSN, OID_PG_MCV_LIST,
+    OID_PG_NDISTINCT, OID_PG_NODE_TREE, OID_PG_SNAPSHOT, OID_POINT, OID_POLYGON, OID_REGCLASS,
+    OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY, OID_REGNAMESPACE, OID_REGOPER,
+    OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE,
+    OID_TABLE_AM_HANDLER, OID_TEXT, OID_TEXT_ARRAY, OID_TID, OID_TIME, OID_TIMESTAMP,
+    OID_TIMESTAMPTZ, OID_TIMETZ, OID_TRIGGER, OID_TSM_HANDLER, OID_TSQUERY, OID_TSVECTOR,
+    OID_TXID_SNAPSHOT, OID_UNKNOWN, OID_UUID, OID_VARBIT, OID_VARCHAR, OID_VOID, OID_XID,
+    OID_XID8, OID_XML,
 };
 use rusty_types::typeio::{TypeIo, TypeIoError};
 
@@ -633,6 +637,77 @@ const TYPMODS: &[TypmodEntry] = &[
     },
 ];
 
+fn passthrough_in(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    Ok(Datum::Text(text.to_owned()))
+}
+
+fn passthrough_out(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Text(v)) => Ok(Datum::Text(v.clone())),
+        Some(Datum::Null) => Ok(Datum::Null),
+        Some(other) => Ok(Datum::Text(other.to_string())),
+        None => Err(FuncError::InvalidArgument("missing argument".into())),
+    }
+}
+
+fn void_in_fn(_args: &[Datum]) -> Result<Datum, FuncError> {
+    // PostgreSQL accepts any input and returns void.
+    Ok(Datum::Null)
+}
+
+fn void_out_fn(_args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(String::new()))
+}
+
+fn reject_input(name: &str) -> Result<Datum, FuncError> {
+    Err(FuncError::Unsupported(format!(
+        "cannot accept a value of type {name}"
+    )))
+}
+
+fn reject_output(name: &str) -> Result<Datum, FuncError> {
+    Err(FuncError::Unsupported(format!(
+        "cannot display a value of type {name}"
+    )))
+}
+
+macro_rules! reject_fns {
+    ($in_name:ident, $out_name:ident, $label:expr) => {
+        fn $in_name(_args: &[Datum]) -> Result<Datum, FuncError> {
+            reject_input($label)
+        }
+        fn $out_name(args: &[Datum]) -> Result<Datum, FuncError> {
+            if matches!(args.first(), Some(Datum::Null)) {
+                return Ok(Datum::Null);
+            }
+            reject_output($label)
+        }
+    };
+}
+
+reject_fns!(internal_in_fn, internal_out_fn, "internal");
+reject_fns!(trigger_in_fn, trigger_out_fn, "trigger");
+reject_fns!(event_trigger_in_fn, event_trigger_out_fn, "event_trigger");
+reject_fns!(language_handler_in_fn, language_handler_out_fn, "language_handler");
+reject_fns!(fdw_handler_in_fn, fdw_handler_out_fn, "fdw_handler");
+reject_fns!(index_am_handler_in_fn, index_am_handler_out_fn, "index_am_handler");
+reject_fns!(table_am_handler_in_fn, table_am_handler_out_fn, "table_am_handler");
+reject_fns!(tsm_handler_in_fn, tsm_handler_out_fn, "tsm_handler");
+reject_fns!(shell_in_fn, shell_out_fn, "shell type");
+
+fn shell_in_void(_args: &[Datum]) -> Result<Datum, FuncError> {
+    // pg_proc declares shell_in as returning void; still reject.
+    reject_input("shell type")
+}
+
+fn shell_out_void(args: &[Datum]) -> Result<Datum, FuncError> {
+    if matches!(args.first(), Some(Datum::Null)) {
+        return Ok(Datum::Null);
+    }
+    reject_output("shell type")
+}
+
 /// Registers the type input, output and typmod functions.
 pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     for entry in TYPES {
@@ -742,6 +817,50 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "bytea", &[OID_INT2], OID_BYTEA, true, bytea_from_int2)?;
     scalar(registry, "bytea", &[OID_INT4], OID_BYTEA, true, bytea_from_int4)?;
     scalar(registry, "bytea", &[OID_INT8], OID_BYTEA, true, bytea_from_int8)?;
+
+    // Pseudotype/cstring I/O.
+    scalar(registry, "cstring_in", &[OID_CSTRING], OID_CSTRING, true, passthrough_in)?;
+    scalar(registry, "cstring_out", &[OID_CSTRING], OID_CSTRING, true, passthrough_out)?;
+    scalar(registry, "unknownin", &[OID_CSTRING], OID_UNKNOWN, true, passthrough_in)?;
+    scalar(registry, "unknownout", &[OID_UNKNOWN], OID_CSTRING, true, passthrough_out)?;
+    scalar(registry, "void_in", &[OID_CSTRING], OID_VOID, true, void_in_fn)?;
+    scalar(registry, "void_out", &[OID_VOID], OID_CSTRING, false, void_out_fn)?;
+
+    // Pseudotypes that reject direct SQL I/O.
+    scalar(registry, "internal_in", &[OID_CSTRING], OID_INTERNAL, false, internal_in_fn)?;
+    scalar(registry, "internal_out", &[OID_INTERNAL], OID_CSTRING, false, internal_out_fn)?;
+    scalar(registry, "trigger_in", &[OID_CSTRING], OID_TRIGGER, false, trigger_in_fn)?;
+    scalar(registry, "trigger_out", &[OID_TRIGGER], OID_CSTRING, true, trigger_out_fn)?;
+    scalar(registry, "event_trigger_in", &[OID_CSTRING], OID_EVENT_TRIGGER, false, event_trigger_in_fn)?;
+    scalar(registry, "event_trigger_out", &[OID_EVENT_TRIGGER], OID_CSTRING, true, event_trigger_out_fn)?;
+    scalar(registry, "language_handler_in", &[OID_CSTRING], OID_LANGUAGE_HANDLER, false, language_handler_in_fn)?;
+    scalar(registry, "language_handler_out", &[OID_LANGUAGE_HANDLER], OID_CSTRING, true, language_handler_out_fn)?;
+    scalar(registry, "fdw_handler_in", &[OID_CSTRING], OID_FDW_HANDLER, false, fdw_handler_in_fn)?;
+    scalar(registry, "fdw_handler_out", &[OID_FDW_HANDLER], OID_CSTRING, true, fdw_handler_out_fn)?;
+    scalar(registry, "index_am_handler_in", &[OID_CSTRING], OID_INDEX_AM_HANDLER, false, index_am_handler_in_fn)?;
+    scalar(registry, "index_am_handler_out", &[OID_INDEX_AM_HANDLER], OID_CSTRING, true, index_am_handler_out_fn)?;
+    scalar(registry, "table_am_handler_in", &[OID_CSTRING], OID_TABLE_AM_HANDLER, false, table_am_handler_in_fn)?;
+    scalar(registry, "table_am_handler_out", &[OID_TABLE_AM_HANDLER], OID_CSTRING, true, table_am_handler_out_fn)?;
+    scalar(registry, "tsm_handler_in", &[OID_CSTRING], OID_TSM_HANDLER, false, tsm_handler_in_fn)?;
+    scalar(registry, "tsm_handler_out", &[OID_TSM_HANDLER], OID_CSTRING, true, tsm_handler_out_fn)?;
+    scalar(registry, "shell_in", &[OID_CSTRING], OID_VOID, false, shell_in_void)?;
+    scalar(registry, "shell_out", &[OID_VOID], OID_CSTRING, true, shell_out_void)?;
+
+    // Catalog/internal pseudo-type text I/O (pass-through text representation).
+    scalar(registry, "pg_ddl_command_in", &[OID_CSTRING], OID_PG_DDL_COMMAND, true, passthrough_in)?;
+    scalar(registry, "pg_ddl_command_out", &[OID_PG_DDL_COMMAND], OID_CSTRING, true, passthrough_out)?;
+    scalar(registry, "pg_dependencies_in", &[OID_CSTRING], OID_PG_DEPENDENCIES, true, passthrough_in)?;
+    scalar(registry, "pg_dependencies_out", &[OID_PG_DEPENDENCIES], OID_CSTRING, true, passthrough_out)?;
+    scalar(registry, "pg_ndistinct_in", &[OID_CSTRING], OID_PG_NDISTINCT, true, passthrough_in)?;
+    scalar(registry, "pg_ndistinct_out", &[OID_PG_NDISTINCT], OID_CSTRING, true, passthrough_out)?;
+    scalar(registry, "pg_mcv_list_in", &[OID_CSTRING], OID_PG_MCV_LIST, true, passthrough_in)?;
+    scalar(registry, "pg_mcv_list_out", &[OID_PG_MCV_LIST], OID_CSTRING, true, passthrough_out)?;
+    scalar(registry, "pg_node_tree_in", &[OID_CSTRING], OID_PG_NODE_TREE, true, passthrough_in)?;
+    scalar(registry, "pg_node_tree_out", &[OID_PG_NODE_TREE], OID_CSTRING, true, passthrough_out)?;
+    scalar(registry, "pg_snapshot_in", &[OID_CSTRING], OID_PG_SNAPSHOT, true, passthrough_in)?;
+    scalar(registry, "pg_snapshot_out", &[OID_PG_SNAPSHOT], OID_CSTRING, true, passthrough_out)?;
+    scalar(registry, "txid_snapshot_in", &[OID_CSTRING], OID_TXID_SNAPSHOT, true, passthrough_in)?;
+    scalar(registry, "txid_snapshot_out", &[OID_TXID_SNAPSHOT], OID_CSTRING, true, passthrough_out)?;
     Ok(())
 }
 

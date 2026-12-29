@@ -1250,3 +1250,4 @@ fn bool_or(args: &[Datum]) -> Result<Datum, FuncError> {
         Datum::Null
     })
 }
+
