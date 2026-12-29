@@ -43,5 +43,6 @@ pub(crate) fn default_extension_meta(extension: &BuiltinExtension) -> ExtensionM
         namespace: PG_CATALOG_NAMESPACE.value(),
         relocatable: false,
         version: extension.default_version.to_owned(),
+        config: Vec::new(),
     }
 }

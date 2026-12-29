@@ -23,7 +23,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 13;
+const DDL_VERSION: u32 = 14;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -349,6 +349,10 @@ pub(crate) struct ExtensionMeta {
     pub relocatable: bool,
     /// Installed version string.
     pub version: String,
+    /// Extension configuration tables and their dump conditions, as
+    /// `(table OID, WHERE condition)` pairs recorded by
+    /// `pg_extension_config_dump()`.
+    pub config: Vec<(u32, String)>,
 }
 
 /// Metadata of a table `CHECK` constraint.
@@ -1150,15 +1154,28 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
             }
             b'X' => {
                 let oid = reader.u32()?;
+                let name = reader.string()?;
+                let owner = reader.u32()?;
+                let namespace = reader.u32()?;
+                let relocatable = reader.bool()?;
+                let ext_version = reader.string()?;
+                let mut config = Vec::new();
+                if version >= 14 {
+                    let count = reader.u32()? as usize;
+                    for _ in 0..count {
+                        config.push((reader.u32()?, reader.string()?));
+                    }
+                }
                 state.extensions.insert(
                     oid,
                     ExtensionMeta {
                         oid,
-                        name: reader.string()?,
-                        owner: reader.u32()?,
-                        namespace: reader.u32()?,
-                        relocatable: reader.bool()?,
-                        version: reader.string()?,
+                        name,
+                        owner,
+                        namespace,
+                        relocatable,
+                        version: ext_version,
+                        config,
                     },
                 );
             }
@@ -1356,6 +1373,21 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                         let frequency = f64::from_bits(reader.u64()?);
                         common_values.push((value, frequency));
                     }
+                    let (avg_width, correlation) = if version >= 14 {
+                        let avg_width = if reader.bool()? {
+                            Some(reader.i32()?)
+                        } else {
+                            None
+                        };
+                        let correlation = if reader.bool()? {
+                            Some(f64::from_bits(reader.u64()?))
+                        } else {
+                            None
+                        };
+                        (avg_width, correlation)
+                    } else {
+                        (None, None)
+                    };
                     columns.insert(
                         attnum,
                         ColumnStatistics {
@@ -1364,6 +1396,8 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                             min,
                             max,
                             common_values,
+                            avg_width,
+                            correlation,
                         },
                     );
                 }
@@ -1602,6 +1636,11 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_u32(&mut body, entry.namespace);
         put_bool(&mut body, entry.relocatable);
         put_str(&mut body, &entry.version);
+        put_u32(&mut body, entry.config.len() as u32);
+        for (table_oid, condition) in &entry.config {
+            put_u32(&mut body, *table_oid);
+            put_str(&mut body, condition);
+        }
     }
     if state.extensions_initialized {
         put_u8(&mut body, b'x');
@@ -1739,6 +1778,20 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
             for (value, frequency) in &column.common_values {
                 put_str(&mut body, value);
                 put_u64(&mut body, frequency.to_bits());
+            }
+            match column.avg_width {
+                Some(width) => {
+                    put_bool(&mut body, true);
+                    put_i32(&mut body, width);
+                }
+                None => put_bool(&mut body, false),
+            }
+            match column.correlation {
+                Some(correlation) => {
+                    put_bool(&mut body, true);
+                    put_u64(&mut body, correlation.to_bits());
+                }
+                None => put_bool(&mut body, false),
             }
         }
     }

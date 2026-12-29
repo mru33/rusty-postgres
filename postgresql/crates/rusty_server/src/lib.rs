@@ -125,6 +125,7 @@
 
 mod auth;
 mod builtin_triggers;
+mod catalog_extras;
 pub mod config;
 mod ddl;
 pub mod dispatch;

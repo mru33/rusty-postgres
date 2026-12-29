@@ -313,21 +313,13 @@ fn write_backup_label(
     config: &BaseBackupConfig,
     options: &BaseBackupOptions,
 ) -> Result<(), ReplicationError> {
-    let naming = SegmentNaming::new(config.timeline, config.segment_size)?;
-    let start_file = naming.file_name(naming.segment_number(config.checkpoint_lsn));
-    let label = format!(
-        "START WAL LOCATION: {start} (file {start_file})\n\
-         CHECKPOINT LOCATION: {start}\n\
-         BACKUP METHOD: streamed\n\
-         BACKUP FROM: primary\n\
-         START TIME: {time}\n\
-         LABEL: {label}\n\
-         START TIMELINE: {timeline}\n",
-        start = config.checkpoint_lsn,
-        time = format_utc(SystemTime::now()),
-        label = options.label,
-        timeline = config.timeline.as_u32(),
-    );
+    let label = build_backup_label(
+        &options.label,
+        config.checkpoint_lsn,
+        config.timeline,
+        config.segment_size,
+        SystemTime::now(),
+    )?;
     let path = config.target_dir.join(BACKUP_LABEL_FILE);
     let mut file = fs::File::create(path)?;
     file.write_all(label.as_bytes())?;
@@ -335,10 +327,47 @@ fn write_backup_label(
     Ok(())
 }
 
-fn write_tablespace_map(
-    target_dir: &Path,
-    tablespaces: &[(String, String)],
-) -> Result<(), ReplicationError> {
+/// Builds the contents of a `backup_label` file.
+///
+/// # Errors
+///
+/// Returns [`ReplicationError::Config`] when the segment naming for the
+/// timeline and segment size cannot be constructed.
+pub fn build_backup_label(
+    label: &str,
+    start_lsn: Lsn,
+    timeline: TimelineId,
+    segment_size: u64,
+    time: SystemTime,
+) -> Result<String, ReplicationError> {
+    let naming = SegmentNaming::new(timeline, segment_size)?;
+    let start_file = naming.file_name(naming.segment_number(start_lsn));
+    Ok(format!(
+        "START WAL LOCATION: {start} (file {start_file})\n\
+         CHECKPOINT LOCATION: {start}\n\
+         BACKUP METHOD: streamed\n\
+         BACKUP FROM: primary\n\
+         START TIME: {time}\n\
+         LABEL: {label}\n\
+         START TIMELINE: {timeline}\n",
+        start = start_lsn,
+        time = format_utc(time),
+        label = label,
+        timeline = timeline.as_u32(),
+    ))
+}
+
+/// Builds the contents of a `tablespace_map` file from `data_dir/pg_tblspc`.
+///
+/// # Errors
+///
+/// Returns an I/O error when the tablespace directory cannot be read.
+pub fn build_tablespace_map(data_dir: &Path) -> Result<String, ReplicationError> {
+    let tablespaces = collect_tablespaces(data_dir)?;
+    Ok(format_tablespace_map(&tablespaces))
+}
+
+fn format_tablespace_map(tablespaces: &[(String, String)]) -> String {
     let mut contents = String::new();
     for (oid, path) in tablespaces {
         contents.push_str(oid);
@@ -346,6 +375,14 @@ fn write_tablespace_map(
         contents.push_str(path);
         contents.push('\n');
     }
+    contents
+}
+
+fn write_tablespace_map(
+    target_dir: &Path,
+    tablespaces: &[(String, String)],
+) -> Result<(), ReplicationError> {
+    let contents = format_tablespace_map(tablespaces);
     let mut file = fs::File::create(target_dir.join(TABLESPACE_MAP_FILE))?;
     file.write_all(contents.as_bytes())?;
     file.sync_all()?;

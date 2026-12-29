@@ -920,7 +920,7 @@ fn pg_is_in_recovery(_: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 fn pg_is_in_backup(_: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Bool(false))
+    Ok(Datum::Bool(crate::catalog_extras::backup_in_progress()))
 }
 
 fn pg_postmaster_start_time(_: &[Datum]) -> Result<Datum, FuncError> {

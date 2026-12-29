@@ -3662,7 +3662,7 @@ fn select_uses_function(select: &rusty_sql::ast::SelectStmt, target: &str) -> bo
 fn select_uses_stat_helper(select: &rusty_sql::ast::SelectStmt) -> bool {
     use rusty_sql::ast::{ExprKind, Statement};
 
-    const NAMES: [&str; 34] = [
+    const NAMES: [&str; 47] = [
         "pg_stat_reset",
         "pg_stat_reset_single_table_counters",
         "pg_stat_reset_single_function_counters",
@@ -3697,6 +3697,19 @@ fn select_uses_stat_helper(select: &rusty_sql::ast::SelectStmt) -> bool {
         "pg_indexam_progress_phasename",
         "pg_xact_status",
         "pg_last_committed_xact",
+        "pg_available_extension_versions",
+        "pg_extension_update_paths",
+        "pg_extension_config_dump",
+        "pg_clear_relation_stats",
+        "pg_clear_attribute_stats",
+        "pg_restore_relation_stats",
+        "pg_restore_attribute_stats",
+        "pg_identify_object",
+        "pg_identify_object_as_address",
+        "pg_get_object_address",
+        "pg_show_all_file_settings",
+        "pg_xact_commit_timestamp",
+        "pg_xact_commit_timestamp_origin",
     ];
     let mut probe = Statement::Select(select.clone());
     let mut found = false;

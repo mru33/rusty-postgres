@@ -26,6 +26,12 @@ pub struct ColumnStatistics {
     /// Most common non-null values and their fractions of the sampled rows,
     /// ordered from most to least frequent.
     pub common_values: Vec<(String, f64)>,
+    /// Explicit average stored width (`pg_stats.avg_width`) restored through
+    /// `pg_restore_attribute_stats`, when supplied.
+    pub avg_width: Option<i32>,
+    /// Physical-to-logical ordering correlation (`pg_stats.correlation`)
+    /// restored through `pg_restore_attribute_stats`, when supplied.
+    pub correlation: Option<f64>,
 }
 
 impl Default for ColumnStatistics {
@@ -36,6 +42,8 @@ impl Default for ColumnStatistics {
             min: None,
             max: None,
             common_values: Vec::new(),
+            avg_width: None,
+            correlation: None,
         }
     }
 }
@@ -118,6 +126,8 @@ impl RelationStatistics {
                     min,
                     max,
                     common_values,
+                    avg_width: None,
+                    correlation: None,
                 },
             );
         }

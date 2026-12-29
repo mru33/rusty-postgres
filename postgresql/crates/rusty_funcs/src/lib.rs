@@ -112,6 +112,7 @@ mod bitstring;
 mod builtins;
 mod cast;
 mod catalog;
+pub mod catalog_extras;
 mod codec;
 mod compare;
 mod datetime;
@@ -206,4 +207,10 @@ pub use stats::{
 };
 pub use stat_helpers::{
     RelationRef, StatHelperProvider, StatHelperRequest, set_stat_helper_provider,
+};
+pub use catalog_extras::{
+    AttributeStatsArgs, CatalogExtrasProvider, CatalogExtrasRequest, EventTriggerCommand,
+    EventTriggerContext, EventTriggerDroppedObject, RelationStatsArgs, RelationTarget,
+    backup_in_progress, catalog_extras_provider, event_trigger_context,
+    set_catalog_extras_provider, set_event_trigger_context,
 };

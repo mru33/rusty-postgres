@@ -60,8 +60,9 @@ use rusty_exec::{
     TableSink, Tid as ExecTid, TidBitmap,
 };
 use rusty_funcs::{
-    CatalogIntrospectData, PrivilegeObject, PrivilegeProviderError, PrivilegeRequest,
-    PrivilegeUser, Registry, SessionContext, cast, set_catalog_introspect_provider,
+    CatalogIntrospectData, EventTriggerCommand, EventTriggerContext, EventTriggerDroppedObject,
+    PrivilegeObject, PrivilegeProviderError, PrivilegeRequest, PrivilegeUser, Registry,
+    SessionContext, cast, set_catalog_introspect_provider,
 };
 use rusty_heap::{HEAP_RMID, HeapPageImageRedo, HeapRedo, HeapTable, Tid};
 use rusty_index::{
@@ -69,7 +70,10 @@ use rusty_index::{
     OrdComparator,
 };
 use rusty_initdb::{CatalogSnapshot, read_snapshot, write_snapshot};
-use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus};
+use rusty_mvcc::{
+    Clog, CommandId, CommitTimestampStore, HeapTupleHeader, Snapshot, TransactionId,
+    TransactionStatus,
+};
 use rusty_planner::plan::{Plan, PlanColumn, Project};
 use rusty_planner::query::TargetEntry;
 use rusty_planner::{IndexRegistry, Planner, PlannerError, analyze, explain};
@@ -141,9 +145,10 @@ const RELATIONS_MAGIC: &[u8; 8] = b"RUSTYREL";
 /// Version 2 adds inheritance and partition records; version 3 adds the
 /// row-security flags; version 4 adds `relpages` and `reltuples`; version 5
 /// adds the relation `fillfactor` and the index `clustered` flag; version 6
-/// adds the index column ordering options and `INCLUDE` columns; older files
-/// are still read for compatibility.
-const RELATIONS_VERSION: u32 = 6;
+/// adds the index column ordering options and `INCLUDE` columns; version 7
+/// adds `relallvisible` and `relallfrozen`; older files are still read for
+/// compatibility.
+const RELATIONS_VERSION: u32 = 7;
 
 /// Maximum number of live rows read per relation when `ANALYZE` builds
 /// statistics. Larger relations are sampled from the first rows up to this cap.
@@ -821,6 +826,8 @@ pub(crate) struct EngineInner {
     /// Most recently committed transaction id and its commit time in
     /// microseconds since the PostgreSQL epoch, for `pg_last_committed_xact()`.
     last_committed_xact: Option<(u32, i64)>,
+    /// Persisted per-transaction commit timestamps under `PGDATA/pg_commit_ts`.
+    commit_ts: Arc<CommitTimestampStore>,
     active: BTreeSet<u32>,
     temporary: BTreeMap<i32, BTreeSet<u32>>,
     temp_namespaces: BTreeMap<i32, String>,
@@ -1039,7 +1046,7 @@ impl Engine {
         let provider: rusty_funcs::StatsProvider =
             std::sync::Arc::new(move || stats_for_provider.snapshot());
         rusty_funcs::set_stats_provider(Some(provider));
-        for directory in ["base", "global", "pg_wal", "pg_xact"] {
+        for directory in ["base", "global", "pg_wal", "pg_xact", "pg_commit_ts"] {
             let path = data_dir.join(directory);
             fs::create_dir_all(&path).map_err(|error| io_error(&path, &error))?;
         }
@@ -1247,6 +1254,9 @@ impl Engine {
         }
 
         let clog = Arc::new(Clog::open(data_dir.join("pg_xact")).map_err(mvcc_error)?);
+        let commit_ts = Arc::new(
+            CommitTimestampStore::open(data_dir.join("pg_commit_ts")).map_err(mvcc_error)?,
+        );
         let next_xid_path = data_dir.join("global").join(NEXT_XID_FILE);
         let mut next_xid = read_next_xid(&next_xid_path)?;
         if let Some(raw) = store_next_xid {
@@ -1269,6 +1279,7 @@ impl Engine {
             clog,
             next_xid,
             last_committed_xact: None,
+            commit_ts,
             active: BTreeSet::new(),
             temporary: BTreeMap::new(),
             temp_namespaces: BTreeMap::new(),
@@ -4688,6 +4699,432 @@ fn parse_command_rows(tag: &str) -> usize {
 
 
 impl EngineInner {
+    /// Records the commit timestamp of `xid` in the persisted commit-ts store.
+    fn record_commit_timestamp(&self, xid: TransactionId) {
+        if self.commit_ts.record_commit_now(xid).is_ok() {
+            let _ = self.commit_ts.checkpoint();
+        }
+    }
+
+    /// Records an aborted outcome for `xid` in the commit-ts store.
+    fn record_abort_timestamp(&self, xid: TransactionId) {
+        if self.commit_ts.record_abort(xid).is_ok() {
+            let _ = self.commit_ts.checkpoint();
+        }
+    }
+
+    /// Applies the catalog/statistics mutations recorded by catalog-extras
+    /// functions during the statement that just succeeded.
+    fn apply_catalog_extras_mutations(
+        &mut self,
+        mutations: Vec<crate::catalog_extras::CatalogMutation>,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        use crate::catalog_extras::CatalogMutation;
+
+        let mut changed_relations = BTreeSet::new();
+        let mut changed_ddl = false;
+        for mutation in mutations {
+            match mutation {
+                CatalogMutation::ClearRelationStats { oid } => {
+                    if let Ok(mut relation) =
+                        self.catalog.relation_by_oid(Oid::new(oid)).map(Clone::clone)
+                    {
+                        relation.relpages = 0;
+                        relation.reltuples = -1.0;
+                        relation.relallvisible = 0;
+                        relation.relallfrozen = 0;
+                        self.catalog
+                            .replace_relation(relation)
+                            .map_err(catalog_error)?;
+                        changed_relations.insert(oid);
+                    }
+                }
+                CatalogMutation::RestoreRelationStats {
+                    oid,
+                    relpages,
+                    reltuples,
+                    relallvisible,
+                    relallfrozen,
+                } => {
+                    if let Ok(mut relation) =
+                        self.catalog.relation_by_oid(Oid::new(oid)).map(Clone::clone)
+                    {
+                        if let Some(pages) = relpages {
+                            relation.relpages = pages;
+                        }
+                        if let Some(tuples) = reltuples {
+                            relation.reltuples = tuples;
+                        }
+                        if let Some(visible) = relallvisible {
+                            relation.relallvisible = visible;
+                        }
+                        if let Some(frozen) = relallfrozen {
+                            relation.relallfrozen = frozen;
+                        }
+                        self.catalog
+                            .replace_relation(relation)
+                            .map_err(catalog_error)?;
+                        if let Some(tuples) = reltuples
+                            && let Some(statistics) = self.ddl.relation_statistics.get_mut(&oid)
+                        {
+                            statistics.row_count = tuples.max(0.0).round() as u64;
+                            self.catalog.set_relation_statistics(
+                                Oid::new(oid),
+                                statistics.clone(),
+                            );
+                        }
+                        changed_relations.insert(oid);
+                        changed_ddl = true;
+                    }
+                }
+                CatalogMutation::ClearAttributeStats { oid, attnum } => {
+                    if let Some(statistics) = self.ddl.relation_statistics.get_mut(&oid) {
+                        statistics.columns.remove(&attnum);
+                        self.catalog
+                            .set_relation_statistics(Oid::new(oid), statistics.clone());
+                        changed_ddl = true;
+                    }
+                }
+                CatalogMutation::RestoreAttributeStats {
+                    oid,
+                    attnum,
+                    column,
+                    row_count,
+                } => {
+                    let statistics = self
+                        .ddl
+                        .relation_statistics
+                        .entry(oid)
+                        .or_insert_with(|| RelationStatistics {
+                            row_count,
+                            columns: BTreeMap::new(),
+                        });
+                    statistics.columns.insert(attnum, column);
+                    self.catalog
+                        .set_relation_statistics(Oid::new(oid), statistics.clone());
+                    changed_ddl = true;
+                }
+            }
+        }
+        for oid in &changed_relations {
+            self.update_class_row(Oid::new(*oid), snapshot, xid, command_id)?;
+        }
+        if !changed_relations.is_empty() {
+            self.persist_relations()?;
+        }
+        if changed_ddl {
+            self.persist_ddl()?;
+        }
+        Ok(())
+    }
+
+    /// Captures the objects a `DROP` statement is about to remove.
+    fn capture_dropped_objects(&self, statement: &Statement) -> Vec<EventTriggerDroppedObject> {
+        let mut out = Vec::new();
+        let Statement::Drop(drop) = statement else {
+            return out;
+        };
+        match drop.object_type {
+            DropObjectType::Table
+            | DropObjectType::View
+            | DropObjectType::MaterializedView
+            | DropObjectType::Sequence
+            | DropObjectType::ForeignTable => {
+                for name in &drop.names {
+                    if let Ok(relation) = self.resolve_relation(name) {
+                        let relation = relation.clone();
+                        out.push(dropped_relation_object(&self.catalog, &relation, true));
+                        for index in self.catalog.indexes_on(relation.oid) {
+                            out.push(dropped_index_object(&self.catalog, index));
+                        }
+                    }
+                }
+            }
+            DropObjectType::Index => {
+                for name in &drop.names {
+                    let index_name = name
+                        .parts
+                        .last()
+                        .map(|part| part.value.clone())
+                        .unwrap_or_default();
+                    for index in self.catalog.indexes() {
+                        if index.name == index_name {
+                            out.push(dropped_index_object(&self.catalog, index));
+                        }
+                    }
+                }
+            }
+            DropObjectType::Schema => {
+                for name in &drop.names {
+                    let schema = name
+                        .parts
+                        .last()
+                        .map(|part| part.value.clone())
+                        .unwrap_or_default();
+                    if let Ok(namespace) = self.catalog.namespace(&schema) {
+                        let quoted = rusty_catalog::quote_ident(&namespace.name);
+                        out.push(EventTriggerDroppedObject {
+                            classid: PG_NAMESPACE_RELATION.value(),
+                            objid: namespace.oid.value(),
+                            objsubid: 0,
+                            original: true,
+                            normal: true,
+                            is_temporary: namespace.name.starts_with("pg_temp_"),
+                            object_type: "schema".to_owned(),
+                            schema_name: None,
+                            object_name: Some(namespace.name.clone()),
+                            object_identity: Some(quoted),
+                            address_names: Some(vec![namespace.name.clone()]),
+                            address_args: Some(Vec::new()),
+                        });
+                        for relation in self.catalog.relations_in(namespace.oid) {
+                            out.push(dropped_relation_object(&self.catalog, relation, true));
+                        }
+                    }
+                }
+            }
+            DropObjectType::Type | DropObjectType::Domain => {
+                for name in &drop.names {
+                    let type_name = name
+                        .parts
+                        .last()
+                        .map(|part| part.value.clone())
+                        .unwrap_or_default();
+                    if let Ok(entry) = self.catalog.type_entry(&type_name) {
+                        let schema = self
+                            .catalog
+                            .namespace_by_oid(entry.namespace)
+                            .map(|namespace| namespace.name.clone())
+                            .unwrap_or_else(|_| "pg_catalog".to_owned());
+                        let quoted_schema = rusty_catalog::quote_ident(&schema);
+                        let quoted_name = rusty_catalog::quote_ident(&entry.name);
+                        out.push(EventTriggerDroppedObject {
+                            classid: PG_TYPE_RELATION.value(),
+                            objid: entry.oid.value(),
+                            objsubid: 0,
+                            original: true,
+                            normal: true,
+                            is_temporary: false,
+                            object_type: if drop.object_type == DropObjectType::Domain {
+                                "domain".to_owned()
+                            } else {
+                                "type".to_owned()
+                            },
+                            schema_name: Some(schema.clone()),
+                            object_name: Some(entry.name.clone()),
+                            object_identity: Some(format!("{quoted_schema}.{quoted_name}")),
+                            address_names: Some(vec![schema, entry.name.clone()]),
+                            address_args: Some(Vec::new()),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Builds the rows returned by `pg_event_trigger_ddl_commands()` for a
+    /// completed `ddl_command_end` event.
+    fn ddl_commands_for_event(
+        &self,
+        statement: &Statement,
+        tag: &str,
+        dropped_objects: &[EventTriggerDroppedObject],
+    ) -> Vec<EventTriggerCommand> {
+        let mut commands = Vec::new();
+        if matches!(statement, Statement::Drop(_)) {
+            commands.extend(dropped_objects.iter().map(|object| EventTriggerCommand {
+                classid: object.classid,
+                objid: object.objid,
+                objsubid: object.objsubid,
+                command_tag: tag.to_owned(),
+                object_type: object.object_type.clone(),
+                schema_name: object.schema_name.clone(),
+                object_identity: object.object_identity.clone(),
+                in_extension: false,
+            }));
+            return commands;
+        }
+        let mut add_relation = |name: &ObjectName| {
+            if let Ok(relation) = self.resolve_relation(name) {
+                commands.push(event_command_for_relation(&self.catalog, relation, tag));
+            }
+        };
+        match statement {
+            Statement::CreateTable(create) => add_relation(&create.name),
+            Statement::CreateTableAs(create) => add_relation(&create.name),
+            Statement::CreateView(create) => add_relation(&create.name),
+            Statement::CreateMaterializedView(create) => add_relation(&create.name),
+            Statement::CreateSequence(create) => add_relation(&create.name),
+            Statement::AlterTable(alter) => add_relation(&alter.table),
+            Statement::CreateIndex(create) => {
+                let index_name = create.name.as_ref().and_then(|name| {
+                    name.parts.last().map(|part| part.value.clone())
+                });
+                if let Some(index_name) = index_name
+                    && let Some(index) = self
+                        .catalog
+                        .indexes()
+                        .find(|index| index.name == index_name)
+                {
+                    let schema = self
+                        .catalog
+                        .namespace_by_oid(index.namespace)
+                        .map(|namespace| namespace.name.clone())
+                        .unwrap_or_else(|_| "pg_catalog".to_owned());
+                    let quoted_schema = rusty_catalog::quote_ident(&schema);
+                    let quoted_name = rusty_catalog::quote_ident(&index.name);
+                    commands.push(EventTriggerCommand {
+                        classid: PG_CLASS_RELATION.value(),
+                        objid: index.oid.value(),
+                        objsubid: 0,
+                        command_tag: tag.to_owned(),
+                        object_type: "index".to_owned(),
+                        schema_name: Some(schema),
+                        object_identity: Some(format!("{quoted_schema}.{quoted_name}")),
+                        in_extension: false,
+                    });
+                } else if let Some(index) = self
+                    .catalog
+                    .indexes_on(
+                        self.resolve_relation(&create.table)
+                            .map(|relation| relation.oid)
+                            .unwrap_or(Oid::INVALID),
+                    )
+                    .last()
+                {
+                    let schema = self
+                        .catalog
+                        .namespace_by_oid(index.namespace)
+                        .map(|namespace| namespace.name.clone())
+                        .unwrap_or_else(|_| "pg_catalog".to_owned());
+                    let quoted_schema = rusty_catalog::quote_ident(&schema);
+                    let quoted_name = rusty_catalog::quote_ident(&index.name);
+                    commands.push(EventTriggerCommand {
+                        classid: PG_CLASS_RELATION.value(),
+                        objid: index.oid.value(),
+                        objsubid: 0,
+                        command_tag: tag.to_owned(),
+                        object_type: "index".to_owned(),
+                        schema_name: Some(schema),
+                        object_identity: Some(format!("{quoted_schema}.{quoted_name}")),
+                        in_extension: false,
+                    });
+                }
+            }
+            Statement::CreateSchema(create) => {
+                if let Some(name) = &create.name
+                    && let Ok(namespace) = self.catalog.namespace(&name.value)
+                {
+                    let quoted = rusty_catalog::quote_ident(&namespace.name);
+                    commands.push(EventTriggerCommand {
+                        classid: PG_NAMESPACE_RELATION.value(),
+                        objid: namespace.oid.value(),
+                        objsubid: 0,
+                        command_tag: tag.to_owned(),
+                        object_type: "schema".to_owned(),
+                        schema_name: None,
+                        object_identity: Some(quoted),
+                        in_extension: false,
+                    });
+                }
+            }
+            Statement::CreateExtension(create) => {
+                if let Some(extension) = self
+                    .ddl
+                    .extensions
+                    .values()
+                    .find(|meta| meta.name == create.name.value)
+                {
+                    let quoted = rusty_catalog::quote_ident(&extension.name);
+                    commands.push(EventTriggerCommand {
+                        classid: PG_EXTENSION_RELATION.value(),
+                        objid: extension.oid,
+                        objsubid: 0,
+                        command_tag: tag.to_owned(),
+                        object_type: "extension".to_owned(),
+                        schema_name: None,
+                        object_identity: Some(quoted),
+                        in_extension: false,
+                    });
+                }
+            }
+            Statement::CreateFunction(create) => {
+                let name = create
+                    .name
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                if let Some(function) = self
+                    .catalog
+                    .functions()
+                    .filter(|entry| entry.name == name)
+                    .max_by_key(|entry| entry.oid.value())
+                {
+                    let schema = self
+                        .catalog
+                        .namespace_by_oid(function.namespace)
+                        .map(|namespace| namespace.name.clone())
+                        .unwrap_or_else(|_| "pg_catalog".to_owned());
+                    let quoted_schema = rusty_catalog::quote_ident(&schema);
+                    let quoted_name = rusty_catalog::quote_ident(&function.name);
+                    commands.push(EventTriggerCommand {
+                        classid: PG_PROC_RELATION.value(),
+                        objid: function.oid.value(),
+                        objsubid: 0,
+                        command_tag: tag.to_owned(),
+                        object_type: if create.is_procedure {
+                            "procedure".to_owned()
+                        } else {
+                            "function".to_owned()
+                        },
+                        schema_name: Some(schema),
+                        object_identity: Some(format!("{quoted_schema}.{quoted_name}()")),
+                        in_extension: false,
+                    });
+                }
+            }
+            Statement::CreateType(_) | Statement::CreateDomain(_) => {
+                let name = match statement {
+                    Statement::CreateType(create) => &create.name,
+                    Statement::CreateDomain(create) => &create.name,
+                    _ => unreachable!(),
+                };
+                let type_name = name
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                if let Ok(entry) = self.catalog.type_entry(&type_name) {
+                    let schema = self
+                        .catalog
+                        .namespace_by_oid(entry.namespace)
+                        .map(|namespace| namespace.name.clone())
+                        .unwrap_or_else(|_| "pg_catalog".to_owned());
+                    let quoted_schema = rusty_catalog::quote_ident(&schema);
+                    let quoted_name = rusty_catalog::quote_ident(&entry.name);
+                    commands.push(EventTriggerCommand {
+                        classid: PG_TYPE_RELATION.value(),
+                        objid: entry.oid.value(),
+                        objsubid: 0,
+                        command_tag: tag.to_owned(),
+                        object_type: "type".to_owned(),
+                        schema_name: Some(schema),
+                        object_identity: Some(format!("{quoted_schema}.{quoted_name}")),
+                        in_extension: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+        commands
+    }
+
     /// Installs the statistics/catalog helper providers for one engine
     /// request.
     fn install_stat_helper_provider(&self) {
@@ -4806,7 +5243,7 @@ impl EngineInner {
                 )),
             );
         }
-        let write = is_write(&statement);
+        let write = is_write(&statement) || statement_modifies_catalog_extras(&statement);
         let (implicit, command_id, snapshot) = match self.begin_statement(&mut context, write) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -4836,6 +5273,22 @@ impl EngineInner {
         let current_xid = context.xid.unwrap_or(TransactionId::INVALID);
         self.current_xid = current_xid;
 
+        let extras_runtime = Arc::new(Mutex::new(
+            crate::catalog_extras::CatalogExtrasRuntime::new(
+                self.catalog.clone(),
+                self.ddl.clone(),
+                Arc::clone(&self.commit_ts),
+            ),
+        ));
+        let runtime_for_provider = Arc::clone(&extras_runtime);
+        let previous_extras = rusty_funcs::set_catalog_extras_provider(Some(Arc::new(
+            move |request| {
+                runtime_for_provider
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .evaluate(request)
+            },
+        )));
         let event_tag = event_trigger_command_tag(&statement);
         if let Some(tag) = &event_tag {
             if implicit
@@ -4847,7 +5300,14 @@ impl EngineInner {
                 self.ddl_transactions
                     .insert(current_xid.as_u32(), TxnDdlState::new(snapshot));
             }
-            if let Err(error) = self.fire_event_triggers(
+            let previous_context = rusty_funcs::set_event_trigger_context(Some(
+                EventTriggerContext {
+                    event: "ddl_command_start".to_owned(),
+                    tag: tag.clone(),
+                    ..EventTriggerContext::default()
+                },
+            ));
+            let fired = self.fire_event_triggers(
                 "ddl_command_start",
                 tag,
                 current_xid,
@@ -4857,7 +5317,10 @@ impl EngineInner {
                 context.backend_pid,
                 &context.user,
                 &context.database,
-            ) {
+            );
+            rusty_funcs::set_event_trigger_context(previous_context);
+            if let Err(error) = fired {
+                rusty_funcs::set_catalog_extras_provider(previous_extras);
                 self.track_undo = previous_track_undo;
                 self.end_statement(&mut context, implicit, false);
                 self.current_xid = TransactionId::INVALID;
@@ -4865,6 +5328,13 @@ impl EngineInner {
                 return (context, Err(error));
             }
         }
+        // Capture the objects a DROP is about to remove while the catalog
+        // still holds them, for `pg_event_trigger_dropped_objects()`.
+        let dropped_objects = if event_tag.is_some() {
+            self.capture_dropped_objects(&statement)
+        } else {
+            Vec::new()
+        };
 
         if statement_calls_named_function(&original_statement, "pg_get_publication_tables") {
             let publication_snapshot = self.publication_snapshot(&snapshot, current_xid);
@@ -4899,9 +5369,41 @@ impl EngineInner {
             &context.database,
             &mut context.command_id,
         );
+        rusty_funcs::set_catalog_extras_provider(previous_extras);
         rusty_funcs::replication::set_publication_tables_provider(None);
+        let mutations = extras_runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_mutations();
+        if result.is_ok()
+            && !mutations.is_empty()
+            && let Err(error) = self.apply_catalog_extras_mutations(
+                mutations,
+                &snapshot,
+                current_xid,
+                CommandId::from_u32(context.command_id),
+            )
+        {
+            result = Err(error);
+        }
         if let (Some(_), Ok(outcome)) = (&event_tag, &result) {
             let tag = outcome.tag.clone();
+            let end_runtime = Arc::new(Mutex::new(
+                crate::catalog_extras::CatalogExtrasRuntime::new(
+                    self.catalog.clone(),
+                    self.ddl.clone(),
+                    Arc::clone(&self.commit_ts),
+                ),
+            ));
+            let end_runtime_for_provider = Arc::clone(&end_runtime);
+            let previous_end_extras = rusty_funcs::set_catalog_extras_provider(Some(Arc::new(
+                move |request| {
+                    end_runtime_for_provider
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .evaluate(request)
+                },
+            )));
             let fired = (|| -> Result<(), DbError> {
                 if matches!(
                     &statement,
@@ -4910,7 +5412,16 @@ impl EngineInner {
                     &statement,
                     Statement::Utility(utility) if utility.kind == "DROP OWNED"
                 ) {
-                    self.fire_event_triggers(
+                    let previous_context = rusty_funcs::set_event_trigger_context(Some(
+                        EventTriggerContext {
+                            event: "sql_drop".to_owned(),
+                            tag: tag.clone(),
+                            dropped_objects: dropped_objects.clone(),
+                            in_sql_drop: true,
+                            ..EventTriggerContext::default()
+                        },
+                    ));
+                    let fired = self.fire_event_triggers(
                         "sql_drop",
                         &tag,
                         current_xid,
@@ -4920,9 +5431,21 @@ impl EngineInner {
                         context.backend_pid,
                         &context.user,
                         &context.database,
-                    )?;
+                    );
+                    rusty_funcs::set_event_trigger_context(previous_context);
+                    fired?;
                 }
-                self.fire_event_triggers(
+                let ddl_commands =
+                    self.ddl_commands_for_event(&statement, &tag, &dropped_objects);
+                let previous_context = rusty_funcs::set_event_trigger_context(Some(
+                    EventTriggerContext {
+                        event: "ddl_command_end".to_owned(),
+                        tag: tag.clone(),
+                        ddl_commands,
+                        ..EventTriggerContext::default()
+                    },
+                ));
+                let fired = self.fire_event_triggers(
                     "ddl_command_end",
                     &tag,
                     current_xid,
@@ -4932,9 +5455,26 @@ impl EngineInner {
                     context.backend_pid,
                     &context.user,
                     &context.database,
-                )
+                );
+                rusty_funcs::set_event_trigger_context(previous_context);
+                fired
             })();
+            let end_mutations = end_runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take_mutations();
+            rusty_funcs::set_catalog_extras_provider(previous_end_extras);
             if let Err(error) = fired {
+                result = Err(error);
+            } else if result.is_ok()
+                && !end_mutations.is_empty()
+                && let Err(error) = self.apply_catalog_extras_mutations(
+                    end_mutations,
+                    &snapshot,
+                    current_xid,
+                    CommandId::from_u32(context.command_id),
+                )
+            {
                 result = Err(error);
             }
         }
@@ -5383,6 +5923,7 @@ impl EngineInner {
             .map_err(mvcc_error)?;
         if xid.is_normal() {
             self.last_committed_xact = Some((xid.as_u32(), crate::stat_helpers::now_pg_micros()));
+            self.record_commit_timestamp(xid);
         }
         self.active.remove(&entry.xid);
         self.clog.checkpoint().map_err(mvcc_error)?;
@@ -5424,6 +5965,9 @@ impl EngineInner {
         self.clog
             .set_status(xid, TransactionStatus::Aborted)
             .map_err(mvcc_error)?;
+        if xid.is_normal() {
+            self.record_abort_timestamp(xid);
+        }
         self.active.remove(&entry.xid);
         self.clog.checkpoint().map_err(mvcc_error)?;
         write_next_xid(&self.next_xid_path, self.next_xid)?;
@@ -6069,6 +6613,7 @@ impl EngineInner {
             if xid.is_normal() {
                 self.last_committed_xact =
                     Some((xid.as_u32(), crate::stat_helpers::now_pg_micros()));
+                self.record_commit_timestamp(xid);
             }
             self.active.remove(&xid.as_u32());
             self.clog.checkpoint().map_err(mvcc_error)?;
@@ -6099,6 +6644,9 @@ impl EngineInner {
             self.clog
                 .set_status(xid, TransactionStatus::Aborted)
                 .map_err(mvcc_error)?;
+            if xid.is_normal() {
+                self.record_abort_timestamp(xid);
+            }
             self.active.remove(&xid.as_u32());
             self.clog.checkpoint().map_err(mvcc_error)?;
             write_next_xid(&self.next_xid_path, self.next_xid)?;
@@ -12250,6 +12798,8 @@ impl EngineInner {
                 ("relforcerowsecurity", Datum::Bool(relation.force_row_security)),
                 ("relpages", Datum::Int4(relation.relpages)),
                 ("reltuples", Datum::Float4(relation.reltuples)),
+                ("relallvisible", Datum::Int4(relation.relallvisible)),
+                ("relallfrozen", Datum::Int4(relation.relallfrozen)),
                 (
                     "relpartbound",
                     relation
@@ -14762,6 +15312,52 @@ impl EngineInner {
         xid: TransactionId,
         command_id: CommandId,
     ) -> Result<(), DbError> {
+        if self.event_trigger_depth == 0
+            && self.ddl.event_triggers.values().any(|meta| {
+                meta.enabled && meta.event.eq_ignore_ascii_case("table_rewrite")
+            })
+        {
+            let session = rusty_funcs::session_context();
+            let pid = session.as_ref().map_or(0, |session| session.backend_pid);
+            let user = session
+                .as_ref()
+                .map_or_else(|| "postgres".to_owned(), |session| session.user.clone());
+            let database = session
+                .as_ref()
+                .map_or_else(|| "postgres".to_owned(), |session| session.database.clone());
+            let batch_size = session
+                .as_ref()
+                .and_then(|session| session.setting("vectorized_batch_size"))
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(1024)
+                .max(1);
+            let access_method = session
+                .as_ref()
+                .and_then(|session| session.setting("default_table_access_method"))
+                .unwrap_or("heap")
+                .to_owned();
+            let mut command_counter = self.current_command_id;
+            let previous = rusty_funcs::set_event_trigger_context(Some(EventTriggerContext {
+                event: "table_rewrite".to_owned(),
+                tag: "ALTER TABLE".to_owned(),
+                table_rewrite_oid: Some(oid.value()),
+                table_rewrite_reason: Some(1),
+                ..EventTriggerContext::default()
+            }));
+            let fired = self.fire_event_triggers(
+                "table_rewrite",
+                "ALTER TABLE",
+                xid,
+                &mut command_counter,
+                batch_size,
+                &access_method,
+                pid,
+                &user,
+                &database,
+            );
+            rusty_funcs::set_event_trigger_context(previous);
+            fired?;
+        }
         let old_visible: Vec<Attribute> = old_relation.visible_attributes().cloned().collect();
         let existing_rows = self.relation_rows_for_index(oid, snapshot, xid)?;
         let new_visible: Vec<Attribute> = new_relation.visible_attributes().cloned().collect();
@@ -18787,6 +19383,7 @@ impl EngineInner {
                     version: row_text(&row, version_position)
                         .unwrap_or("1.0")
                         .to_owned(),
+                    config: Vec::new(),
                 },
             );
         }
@@ -18833,6 +19430,26 @@ impl EngineInner {
         xid: TransactionId,
         command_id: CommandId,
     ) -> Result<(), DbError> {
+        let extconfig = if meta.config.is_empty() {
+            Datum::Null
+        } else {
+            Datum::Array(
+                meta.config
+                    .iter()
+                    .map(|(table_oid, _)| Datum::Oid(*table_oid))
+                    .collect(),
+            )
+        };
+        let extcondition = if meta.config.is_empty() {
+            Datum::Null
+        } else {
+            Datum::Array(
+                meta.config
+                    .iter()
+                    .map(|(_, condition)| Datum::Text(condition.clone()))
+                    .collect(),
+            )
+        };
         self.insert_system_row(
             PG_EXTENSION_RELATION,
             &[
@@ -18842,8 +19459,8 @@ impl EngineInner {
                 ("extnamespace", Datum::Oid(meta.namespace)),
                 ("extrelocatable", Datum::Bool(meta.relocatable)),
                 ("extversion", Datum::Text(meta.version.clone())),
-                ("extconfig", Datum::Null),
-                ("extcondition", Datum::Null),
+                ("extconfig", extconfig),
+                ("extcondition", extcondition),
             ],
             xid,
             command_id,
@@ -18904,6 +19521,7 @@ impl EngineInner {
             namespace: namespace.value(),
             relocatable: false,
             version: definition.default_version.to_owned(),
+            config: Vec::new(),
         };
         self.insert_extension_row(&meta, xid, command_id)?;
         self.ddl.extensions.insert(meta.oid, meta);
@@ -26251,6 +26869,14 @@ impl EngineInner {
                 u32::from_ne_bytes(relation.relpages.to_ne_bytes()),
             );
             put_u32(&mut payload, relation.reltuples.to_bits());
+            put_u32(
+                &mut payload,
+                u32::from_ne_bytes(relation.relallvisible.to_ne_bytes()),
+            );
+            put_u32(
+                &mut payload,
+                u32::from_ne_bytes(relation.relallfrozen.to_ne_bytes()),
+            );
             payload.push(relation.options.fillfactor.unwrap_or(0));
             for attribute in &relation.columns {
                 payload.push(b'A');
@@ -28034,6 +28660,126 @@ fn is_pg_catalog_noop(name: &ObjectName) -> bool {
     name.parts.len() == 2
         && name.parts[0].value.eq_ignore_ascii_case("pg_catalog")
         && name.parts[1].value.eq_ignore_ascii_case("noop")
+}
+
+/// Returns whether the statement calls a built-in that modifies catalog or
+/// statistics state, so it needs a transaction id and DDL undo tracking.
+fn statement_modifies_catalog_extras(statement: &Statement) -> bool {
+    const NAMES: [&str; 5] = [
+        "pg_clear_relation_stats",
+        "pg_clear_attribute_stats",
+        "pg_restore_relation_stats",
+        "pg_restore_attribute_stats",
+        "pg_extension_config_dump",
+    ];
+    let mut probe = statement.clone();
+    let mut found = false;
+    let _ = crate::user_functions::walk_statement_mut(&mut probe, &mut |expr| {
+        if let ExprKind::Function(call) = &expr.kind
+            && let Some(part) = call.name.parts.last()
+        {
+            let name = part.value.to_ascii_lowercase();
+            if NAMES.contains(&name.as_str()) {
+                found = true;
+            }
+        }
+        Ok(())
+    });
+    found
+}
+
+/// Builds a dropped-object row for a relation.
+fn dropped_relation_object(
+    catalog: &Catalog,
+    relation: &Relation,
+    original: bool,
+) -> EventTriggerDroppedObject {
+    let schema = catalog
+        .namespace_by_oid(relation.namespace)
+        .map(|namespace| namespace.name.clone())
+        .unwrap_or_else(|_| "pg_catalog".to_owned());
+    let quoted_schema = rusty_catalog::quote_ident(&schema);
+    let quoted_name = rusty_catalog::quote_ident(&relation.name);
+    let object_type = catalog_extras_relkind_type(relation.relkind);
+    EventTriggerDroppedObject {
+        classid: PG_CLASS_RELATION.value(),
+        objid: relation.oid.value(),
+        objsubid: 0,
+        original,
+        normal: true,
+        is_temporary: relation.persistence == rusty_catalog::Persistence::Temporary,
+        object_type: object_type.to_owned(),
+        schema_name: Some(schema.clone()),
+        object_name: Some(relation.name.clone()),
+        object_identity: Some(format!("{quoted_schema}.{quoted_name}")),
+        address_names: Some(vec![schema, relation.name.clone()]),
+        address_args: Some(Vec::new()),
+    }
+}
+
+/// Builds a dropped-object row for an index.
+fn dropped_index_object(
+    catalog: &Catalog,
+    index: &IndexEntry,
+) -> EventTriggerDroppedObject {
+    let schema = catalog
+        .namespace_by_oid(index.namespace)
+        .map(|namespace| namespace.name.clone())
+        .unwrap_or_else(|_| "pg_catalog".to_owned());
+    let quoted_schema = rusty_catalog::quote_ident(&schema);
+    let quoted_name = rusty_catalog::quote_ident(&index.name);
+    EventTriggerDroppedObject {
+        classid: PG_CLASS_RELATION.value(),
+        objid: index.oid.value(),
+        objsubid: 0,
+        original: false,
+        normal: true,
+        is_temporary: false,
+        object_type: "index".to_owned(),
+        schema_name: Some(schema.clone()),
+        object_name: Some(index.name.clone()),
+        object_identity: Some(format!("{quoted_schema}.{quoted_name}")),
+        address_names: Some(vec![schema, index.name.clone()]),
+        address_args: Some(Vec::new()),
+    }
+}
+
+/// Maps a relation kind to the event-trigger object type name.
+fn catalog_extras_relkind_type(kind: RelKind) -> &'static str {
+    match kind {
+        RelKind::Table | RelKind::PartitionedTable => "table",
+        RelKind::Index | RelKind::PartitionedIndex => "index",
+        RelKind::Sequence => "sequence",
+        RelKind::ToastTable => "toast table",
+        RelKind::View => "view",
+        RelKind::MaterializedView => "materialized view",
+        RelKind::CompositeType => "composite type",
+        RelKind::ForeignTable => "foreign table",
+    }
+}
+
+/// Builds a `pg_event_trigger_ddl_commands()` row for a relation.
+fn event_command_for_relation(
+    catalog: &Catalog,
+    relation: &Relation,
+    tag: &str,
+) -> EventTriggerCommand {
+    let schema = catalog
+        .namespace_by_oid(relation.namespace)
+        .map(|namespace| namespace.name.clone())
+        .unwrap_or_else(|_| "pg_catalog".to_owned());
+    let quoted_schema = rusty_catalog::quote_ident(&schema);
+    let quoted_name = rusty_catalog::quote_ident(&relation.name);
+    EventTriggerCommand {
+        classid: PG_CLASS_RELATION.value(),
+        objid: relation.oid.value(),
+        objsubid: 0,
+        command_tag: tag.to_owned(),
+        object_type: catalog_extras_relkind_type(relation.relkind).to_owned(),
+        schema_name: Some(schema),
+        object_identity: Some(format!("{quoted_schema}.{quoted_name}")),
+        in_extension: false,
+    }
 }
 
 /// Returns whether `event` is one of the event trigger event names.
@@ -33990,6 +34736,8 @@ fn merge_stored_relation(catalog: &mut Catalog, stored: &Relation) -> Result<(),
     merged.force_row_security = stored.force_row_security;
     merged.relpages = stored.relpages;
     merged.reltuples = stored.reltuples;
+    merged.relallvisible = stored.relallvisible;
+    merged.relallfrozen = stored.relallfrozen;
     catalog.replace_relation(merged).map_err(catalog_error)?;
     Ok(())
 }
@@ -34106,6 +34854,10 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
                 if version >= 4 {
                     relation.relpages = i32::from_ne_bytes(reader.u32()?.to_ne_bytes());
                     relation.reltuples = f32::from_bits(reader.u32()?);
+                }
+                if version >= 7 {
+                    relation.relallvisible = i32::from_ne_bytes(reader.u32()?.to_ne_bytes());
+                    relation.relallfrozen = i32::from_ne_bytes(reader.u32()?.to_ne_bytes());
                 }
                 if version >= 5 {
                     let fillfactor = reader.u8()?;

@@ -184,8 +184,31 @@ impl RelationStats {
     #[must_use]
     pub fn from_statistics(relation: &Relation, statistics: &RelationStatistics) -> Self {
         let width = tuple_width(relation);
-        let tuples = statistics.row_count as f64;
-        let pages = ((tuples * f64::from(width)) / BLOCK_SIZE).ceil().max(1.0);
+        let tuples = if relation.reltuples >= 0.0 {
+            f64::from(relation.reltuples)
+        } else {
+            statistics.row_count as f64
+        };
+        let pages = if relation.relpages > 0 {
+            f64::from(relation.relpages)
+        } else {
+            ((tuples * f64::from(width)) / BLOCK_SIZE).ceil().max(1.0)
+        };
+        Self::new(pages, tuples, width)
+    }
+
+    /// Derives statistics from the relation's `pg_class` estimates alone,
+    /// used when `pg_restore_relation_stats` set them without column
+    /// statistics.
+    #[must_use]
+    pub fn from_relation(relation: &Relation) -> Self {
+        let width = tuple_width(relation);
+        let tuples = f64::from(relation.reltuples.max(0.0));
+        let pages = if relation.relpages > 0 {
+            f64::from(relation.relpages)
+        } else {
+            ((tuples * f64::from(width)) / BLOCK_SIZE).ceil().max(1.0)
+        };
         Self::new(pages, tuples, width)
     }
 }
