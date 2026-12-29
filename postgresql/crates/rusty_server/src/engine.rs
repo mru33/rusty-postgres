@@ -3078,6 +3078,94 @@ impl HeapStore {
         self.lock_scanned_rows(oid, rows)
     }
 
+    /// Fetches specific rows by their raw tuple identifiers.
+    ///
+    /// This avoids scanning the whole relation for point lookups.
+    fn fetch_rows_with_tids(
+        &mut self,
+        oid: Oid,
+        method: AccessMethod,
+        raw_tids: &[u64],
+        command: RlsCommand,
+    ) -> Result<Vec<Option<(Vec<Datum>, u64)>>, DbError> {
+        if let Some(_relation) = stats::builtin_relation(oid.value()) {
+            return Ok(raw_tids.iter().map(|_| None).collect());
+        }
+        if self.sequence_rows.contains_key(&oid.value()) || self.virtual_rows.contains_key(&oid.value()) {
+            let rows = self.scan_rows_with_tids(oid, method, 0, 1024, command)?;
+            let by_tid: BTreeMap<u64, Vec<Datum>> =
+                rows.into_iter().map(|(row, tid)| (tid, row)).collect();
+            return Ok(raw_tids
+                .iter()
+                .map(|tid| by_tid.get(tid).cloned().map(|row| (row, *tid)))
+                .collect());
+        }
+        let mut out = Vec::with_capacity(raw_tids.len());
+        match method {
+            AccessMethod::Heap => {
+                let snapshot = self.snapshot.clone();
+                let clog = Arc::clone(&self.clog);
+                let xid = self.xid;
+                let mut fetched: Vec<Option<(Vec<Datum>, u64)>> = Vec::with_capacity(raw_tids.len());
+                {
+                    let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                    let TableStorage::Heap(table) = table else {
+                        return Err(wrong_storage());
+                    };
+                    for &raw in raw_tids {
+                        let block = (raw >> 16) as u32;
+                        let offset = (raw & 0xffff) as u16;
+                        let tid = Tid::new(block, offset);
+                        let row = table
+                            .fetch_visible(tid, &snapshot, &clog, xid)
+                            .map_err(heap_error)?
+                            .map(|tuple| (tuple.values, raw));
+                        fetched.push(row);
+                    }
+                }
+
+                self.stats
+                    .acquire_relation_lock(self.backend_pid, oid.value(), "AccessShareLock");
+                let has_virtual = self.virtual_generated_columns.contains_key(&oid.value());
+                let has_rls = self.rls.contains_key(&oid.value());
+                let row_lock = self.row_lock;
+                for item in &mut fetched {
+                    let Some((row, raw)) = item.as_mut() else {
+                        continue;
+                    };
+                    if has_virtual {
+                        self.compute_virtual_generated_columns(oid, row)?;
+                    }
+                    if has_rls {
+                        let visible = {
+                            let rls = self.rls.get(&oid.value()).expect("checked");
+                            rls_row_visible(rls, row, command)?
+                        };
+                        if !visible {
+                            *item = None;
+                            continue;
+                        }
+                    }
+                    if let Some(spec) = row_lock {
+                        if !self.acquire_row_lock(oid, *raw, spec)? {
+                            *item = None;
+                        }
+                    }
+                }
+                out = fetched;
+            }
+            AccessMethod::Columnar => {
+                let rows = self.scan_rows_with_tids(oid, method, 0, 1024, command)?;
+                let by_tid: BTreeMap<u64, Vec<Datum>> =
+                    rows.into_iter().map(|(row, tid)| (tid, row)).collect();
+                for tid in raw_tids {
+                    out.push(by_tid.get(tid).cloned().map(|row| (row, *tid)));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Filters scanned rows through the relation's row-level security
     /// `USING` policies for `command`.
     fn filter_rls_rows(
@@ -4167,24 +4255,16 @@ impl TableProvider for HeapProvider {
 
     fn fetch(&self, tids: &[ExecTid]) -> Result<Vec<Option<Vec<Datum>>>, ExecError> {
         let mut store = self.store.borrow_mut();
+        let raw_tids: Vec<u64> = tids.iter().map(|tid| tid.raw()).collect();
         let rows = store
-            .scan_rows_with_tids(
-                self.oid,
-                self.method,
-                self.schema.len(),
-                1024,
-                self.command,
-            )
+            .fetch_rows_with_tids(self.oid, self.method, &raw_tids, self.command)
             .map_err(exec_from_db)?;
-        let by_tid: BTreeMap<u64, Vec<Datum>> =
-            rows.into_iter().map(|(row, tid)| (tid, row)).collect();
-        Ok(tids
-            .iter()
-            .map(|tid| {
-                by_tid
-                    .get(&tid.raw())
-                    .cloned()
-                    .map(|row| project_row(row, &self.schema, &self.mapping, &self.defaults))
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                row.map(|(values, _)| {
+                    project_row(values, &self.schema, &self.mapping, &self.defaults)
+                })
             })
             .collect())
     }
