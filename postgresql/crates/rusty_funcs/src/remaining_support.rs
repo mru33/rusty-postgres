@@ -32,7 +32,8 @@ fn reg(
         Implementation::Scalar(ret_null),
     ) {
         Ok(_) => Ok(()),
-        Err(FuncError::InvalidArgument(msg)) if msg.contains("already registered") => Ok(()),
+        Err(FuncError::InvalidArgument(msg))
+            if msg.contains("already registered") || msg.contains("already exists") => Ok(()),
         Err(e) => Err(e),
     }
 }
