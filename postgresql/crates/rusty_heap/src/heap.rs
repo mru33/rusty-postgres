@@ -44,8 +44,9 @@ use crate::store::{PageCompression, PageStore, fork_path};
 use crate::toast::{ToastRelation, ToastStats};
 use crate::tuple::{
     HINT_XMAX_ABORTED, HINT_XMAX_COMMITTED, HINT_XMIN_ABORTED, HINT_XMIN_COMMITTED,
-    INVALID_CTID_BLOCK, decode_header, decode_tuple, decode_tuple_with, encode_tuple_with_checksums,
-    external_ids, overwrite_ctid, overwrite_header, set_hint_bits, tuple_ctid,
+    INVALID_CTID_BLOCK, decode_header, decode_values, decode_values_with,
+    encode_tuple_with_checksums, external_ids, overwrite_ctid, overwrite_header, set_hint_bits,
+    tuple_ctid,
 };
 use crate::vm::{VisibilityMap, VisibilitySnapshot};
 use crate::wal::{HEAP_RMID, HeapRecord, apply_record_to_page};
@@ -1660,11 +1661,15 @@ impl HeapTable {
         let count = page.item_count();
         let mut prune: Vec<(usize, Vec<u8>, u8)> = Vec::new();
         let mut tuples = Vec::with_capacity(count);
+        let has_redirects = meta.is_some();
         for index in 0..count {
             let id = page.item_id(index)?;
-            if id.is_unused()
-                || meta.as_ref().is_some_and(|meta| meta.history.contains(&index))
-                || hidden.contains(&index)
+            if id.is_unused() {
+                continue;
+            }
+            if has_redirects
+                && (meta.as_ref().is_some_and(|m| m.history.contains(&index))
+                    || hidden.contains(&index))
             {
                 continue;
             }
@@ -2506,7 +2511,27 @@ impl HeapTable {
         start: usize,
     ) -> Result<Vec<usize>, HeapError> {
         let count = page.item_count();
-        let mut versions = Vec::new();
+        if start >= count {
+            return Ok(Vec::new());
+        }
+        let id = page.item_id(start)?;
+        if id.is_unused() || id.flags() == LP_REDIRECT {
+            return Ok(Vec::new());
+        }
+        let bytes = page.get_item(start)?;
+        let next = match tuple_ctid(bytes)? {
+            Some((next_block, next_offset))
+                if next_block == block && usize::from(next_offset) < count =>
+            {
+                usize::from(next_offset)
+            }
+            _ => return Ok(vec![start]),
+        };
+        if next == start {
+            return Ok(vec![start]);
+        }
+
+        let mut versions = Vec::with_capacity(2);
         let mut seen = BTreeSet::new();
         let mut current = start;
         for _ in 0..count {
@@ -2551,13 +2576,13 @@ impl HeapTable {
     }
 
     fn decode_tuple_values(&self, bytes: &[u8]) -> Result<Vec<Datum>, HeapError> {
-        match decode_tuple(bytes) {
-            Ok((_header, values)) => Ok(values),
+        match decode_values(bytes) {
+            Ok(values) => Ok(values),
             Err(HeapError::Corrupt(msg))
                 if msg.contains("external value but no toast relation was given") =>
             {
                 let toast = lock(&self.toast);
-                Ok(decode_tuple_with(bytes, &*toast)?.1)
+                decode_values_with(bytes, &*toast)
             }
             Err(err) => Err(err),
         }

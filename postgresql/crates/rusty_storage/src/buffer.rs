@@ -828,7 +828,6 @@ impl BufferPool {
     {
         let shard = self.shard_for(tag);
         let checksums = *self.checksums.read();
-        let codec = *self.codec.read();
         {
             let mut inner = self.lock_shard(shard);
             if let Some(&index) = inner.index.get(&tag) {
@@ -844,6 +843,7 @@ impl BufferPool {
                     let slot = &inner.slots[index];
                     match &slot.compressed {
                         Some(bytes) => {
+                            let codec = *self.codec.read();
                             let codec = codec.ok_or_else(|| {
                                 StorageError::Corrupt(format!(
                                     "buffer {index} holds compressed bytes without a codec"
@@ -871,6 +871,7 @@ impl BufferPool {
                 "loaded page for {tag:?} failed its checksum"
             )));
         }
+        let codec = *self.codec.read();
         let compressed = match codec {
             Some(codec) => Some(codec.compress(page.as_bytes())?),
             None => None,
@@ -945,7 +946,6 @@ impl BufferPool {
     {
         let shard = self.shard_for(tag);
         let checksums = *self.checksums.read();
-        let codec = *self.codec.read();
         {
             let mut inner = self.lock_shard(shard);
             if let Some(&index) = inner.index.get(&tag) {
@@ -973,6 +973,7 @@ impl BufferPool {
                 "loaded page for {tag:?} failed its checksum"
             )));
         }
+        let codec = *self.codec.read();
         let compressed = match codec {
             Some(codec) => Some(codec.compress(page.as_bytes())?),
             None => None,
