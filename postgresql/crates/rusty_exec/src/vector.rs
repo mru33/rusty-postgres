@@ -441,34 +441,42 @@ impl Vector {
     /// Entries past the end of `mask` count as `false`.
     #[must_use]
     pub fn filter(&self, mask: &[bool]) -> Self {
+        let indices: Vec<usize> = (0..self.len())
+            .filter(|index| mask.get(*index).copied().unwrap_or(false))
+            .collect();
+        self.take_indices(&indices)
+    }
+
+    /// Keeps only the rows at the given indices.
+    #[must_use]
+    fn take_indices(&self, indices: &[usize]) -> Self {
         match self {
-            Self::Null(_) => Self::Null(mask.iter().filter(|keep| **keep).count()),
-            Self::Bool(values) => Self::Bool(select(values, mask)),
-            Self::Int2(values) => Self::Int2(select(values, mask)),
-            Self::Int4(values) => Self::Int4(select(values, mask)),
-            Self::Int8(values) => Self::Int8(select(values, mask)),
-            Self::Float4(values) => Self::Float4(select(values, mask)),
-            Self::Float8(values) => Self::Float8(select(values, mask)),
-            Self::Numeric(values) => Self::Numeric(select(values, mask)),
-            Self::Text(values) => Self::Text(select(values, mask)),
-            Self::Bytes(values) => Self::Bytes(select(values, mask)),
-            Self::Datum(values) => Self::Datum(select(values, mask)),
+            Self::Null(_) => Self::Null(indices.len()),
+            Self::Bool(values) => Self::Bool(select_indices(values, indices)),
+            Self::Int2(values) => Self::Int2(select_indices(values, indices)),
+            Self::Int4(values) => Self::Int4(select_indices(values, indices)),
+            Self::Int8(values) => Self::Int8(select_indices(values, indices)),
+            Self::Float4(values) => Self::Float4(select_indices(values, indices)),
+            Self::Float8(values) => Self::Float8(select_indices(values, indices)),
+            Self::Numeric(values) => Self::Numeric(select_indices(values, indices)),
+            Self::Text(values) => Self::Text(select_indices(values, indices)),
+            Self::Bytes(values) => Self::Bytes(select_indices(values, indices)),
+            Self::Datum(values) => Self::Datum(select_indices(values, indices)),
             Self::Dictionary { codes, values } => Self::Dictionary {
-                codes: select(codes, mask),
+                codes: select_indices(codes, indices),
                 values: values.clone(),
             },
         }
     }
 }
 
-/// Selects entries of a slice by a boolean mask.
-fn select<T: Clone>(values: &[Option<T>], mask: &[bool]) -> Vec<Option<T>> {
-    values
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| mask.get(*index).copied().unwrap_or(false))
-        .map(|(_, value)| value.clone())
-        .collect()
+/// Selects entries of a slice by explicit row indices.
+fn select_indices<T: Clone>(values: &[Option<T>], indices: &[usize]) -> Vec<Option<T>> {
+    let mut out = Vec::with_capacity(indices.len());
+    for &index in indices {
+        out.push(values.get(index).cloned().unwrap_or(None));
+    }
+    out
 }
 
 /// Collects datums with a per-value extractor, rejecting unconvertible
@@ -692,6 +700,39 @@ impl Batch {
         Self::try_new_with_len(columns, rows.len())
     }
 
+    /// Builds a batch from owned rows and their column type OIDs.
+    ///
+    /// This avoids cloning row values when the caller no longer needs them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::InvalidBatch`] for ragged rows and
+    /// [`ExecError::Type`] when a value cannot be represented as its column
+    /// type.
+    pub fn from_owned_rows(mut rows: Vec<Vec<Datum>>, types: &[u32]) -> Result<Self, ExecError> {
+        if let Some((index, row)) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.len() != types.len())
+        {
+            return Err(ExecError::InvalidBatch(format!(
+                "row {index} has {} values but the schema has {} columns",
+                row.len(),
+                types.len()
+            )));
+        }
+        let len = rows.len();
+        let mut columns = Vec::with_capacity(types.len());
+        for (column, type_oid) in types.iter().enumerate() {
+            let mut values = Vec::with_capacity(len);
+            for row in &mut rows {
+                values.push(std::mem::replace(&mut row[column], Datum::Null));
+            }
+            columns.push(Vector::try_from_datums(&values, *type_oid)?);
+        }
+        Self::try_new_with_len(columns, len)
+    }
+
     /// Returns a sub-range of rows, clamped to the batch.
     #[must_use]
     pub fn slice(&self, offset: usize, len: usize) -> Self {
@@ -714,23 +755,25 @@ impl Batch {
     /// Keeps only the rows whose mask entry is `true`.
     #[must_use]
     pub fn filter(&self, mask: &[bool]) -> Self {
-        let kept = (0..self.len)
+        let indices: Vec<usize> = (0..self.len)
             .filter(|index| mask.get(*index).copied().unwrap_or(false))
-            .count();
+            .collect();
         let tids = self.tids.as_ref().map(|tids| {
-            tids.iter()
-                .enumerate()
-                .filter(|(index, _)| mask.get(*index).copied().unwrap_or(false))
-                .map(|(_, tid)| *tid)
-                .collect()
+            let mut out = Vec::with_capacity(indices.len());
+            for &index in &indices {
+                if let Some(&tid) = tids.get(index) {
+                    out.push(tid);
+                }
+            }
+            out
         });
         Self {
             columns: self
                 .columns
                 .iter()
-                .map(|column| column.filter(mask))
+                .map(|column| column.take_indices(&indices))
                 .collect(),
-            len: kept,
+            len: indices.len(),
             tids,
         }
     }
