@@ -30073,6 +30073,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Call(_) => "CALL",
         Statement::Merge(_) => "MERGE",
         Statement::Empty(_) => "empty statement",
+        Statement::Error(_) => "invalid statement",
         _ => "statement",
     }
 }

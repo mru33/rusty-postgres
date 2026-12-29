@@ -96,6 +96,7 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::RollbackPrepared(_) => Ok(QueryResult::command("ROLLBACK PREPARED")),
         Statement::Call(_) => Ok(QueryResult::command("CALL")),
         Statement::Empty(_) => Ok(QueryResult::command("")),
+        Statement::Error(_) => Err(DbError::new("42601", "invalid or unsupported statement")),
         Statement::CreateTablespace(_) => Ok(QueryResult::command("CREATE TABLESPACE")),
         Statement::AlterTablespace(_) => Ok(QueryResult::command("ALTER TABLESPACE")),
         Statement::CreateCast(_) => Ok(QueryResult::command("CREATE CAST")),
