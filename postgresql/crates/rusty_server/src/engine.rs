@@ -27,7 +27,7 @@
 //! [`crate::error::DbError::feature_not_supported`].
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -2338,6 +2338,9 @@ struct IndexStorage {
     entry: IndexEntry,
     backing: IndexBacking,
     rows: Vec<IndexRow>,
+    tid_xmin: HashMap<u64, TransactionId>,
+    /// Equality lookup by encoded key bytes, preserving insertion order.
+    eq_lookup: HashMap<Vec<u8>, Vec<(u64, TransactionId)>>,
     key_specs: Vec<IndexKeySpec>,
     column_names: Vec<String>,
     is_columnar: bool,
@@ -2411,6 +2414,12 @@ impl IndexStorage {
                     .map_err(index_error)?;
             }
         }
+        let key_bytes = Self::key_bytes(&key);
+        self.eq_lookup
+            .entry(key_bytes)
+            .or_default()
+            .push((tid, xmin));
+        self.tid_xmin.insert(tid, xmin);
         self.rows.push(IndexRow { key, tid, xmin });
         Ok(())
     }
@@ -2444,6 +2453,16 @@ impl IndexStorage {
         {
             self.rows.remove(position);
         }
+        if let Some(entries) = self.eq_lookup.get_mut(&Self::key_bytes(key)) {
+            if let Some(pos) = entries.iter().position(|(entry_tid, _)| *entry_tid == tid) {
+                entries.remove(pos);
+            }
+            if entries.is_empty() {
+                let key_bytes = Self::key_bytes(key);
+                self.eq_lookup.remove(&key_bytes);
+            }
+        }
+        self.tid_xmin.remove(&tid);
         Ok(())
     }
 
@@ -2553,6 +2572,8 @@ impl IndexStorage {
             entry,
             backing,
             rows: Vec::new(),
+            tid_xmin: HashMap::new(),
+            eq_lookup: HashMap::new(),
             key_specs,
             column_names,
             is_columnar,
@@ -4447,6 +4468,60 @@ impl IndexProvider for ServerIndexProvider {
             };
             (pruning, gin_candidates)
         };
+
+        // Fast path for BTree equality/IN point lookups: use the per-key
+        // hash lookup instead of scanning every index row.
+        if pruning.is_none() && gin_candidates.is_none() && range.gin_conditions.is_empty() {
+            if let Some(values) = &range.equal {
+                let index = store
+                    .indexes
+                    .get(&self.oid.value())
+                    .ok_or_else(|| ExecError::Plan(format!("index {} is not open", self.oid.value())))?;
+                if matches!(index.backing, IndexBacking::BTree(_)) && index.key_specs.len() == 1 {
+                    let mut tids = Vec::new();
+                    if !values.is_empty() {
+                        let mut seen_keys = std::collections::HashSet::new();
+                        for value in values {
+                            if value.is_null() {
+                                continue;
+                            }
+                            let key_bytes = IndexStorage::key_bytes(std::slice::from_ref(value));
+                            if !seen_keys.insert(key_bytes.clone()) {
+                                continue;
+                            }
+                            if let Some(entries) = index.eq_lookup.get(&key_bytes) {
+                                for (tid, xmin) in entries {
+                                    if *xmin != store.xid && snapshot.xid_in_progress(*xmin) {
+                                        continue;
+                                    }
+                                    if store.clog.get_status(*xmin) == TransactionStatus::Aborted {
+                                        continue;
+                                    }
+                                    if (range.lower.is_some() || range.upper.is_some())
+                                        && !key_range_matches(
+                                            &range,
+                                            std::slice::from_ref(value),
+                                            &registry,
+                                        )?
+                                    {
+                                        continue;
+                                    }
+                                    tids.push(ExecTid::new(*tid));
+                                }
+                            }
+                        }
+                    }
+                    store
+                        .stats
+                        .record_index_scan(self.oid.value(), table_oid, tids.len() as u64);
+                    store
+                        .stats
+                        .acquire_relation_lock(store.backend_pid, table_oid, "AccessShareLock");
+                    return Ok(tids);
+                }
+            }
+        }
+
         let mut tids = Vec::new();
         {
             let index = store
@@ -12624,6 +12699,8 @@ impl EngineInner {
                     fastupdate,
                 )?;
                 index.rows.clear();
+            index.tid_xmin.clear();
+            index.eq_lookup.clear();
             }
         }
 
@@ -16076,6 +16153,8 @@ impl EngineInner {
                 fastupdate,
             )?;
             index.rows.clear();
+            index.tid_xmin.clear();
+            index.eq_lookup.clear();
             for (values, tid, xmin) in &rows {
                 if !index_row_matches(&index, values)? {
                     continue;
@@ -24583,6 +24662,8 @@ impl EngineInner {
             )?;
             let rows = self.relation_rows_for_index(index.entry.relation, snapshot, xid)?;
             index.rows.clear();
+            index.tid_xmin.clear();
+            index.eq_lookup.clear();
             for (values, tid, xmin) in rows {
                 if !index_row_matches(&index, &values)? {
                     continue;
