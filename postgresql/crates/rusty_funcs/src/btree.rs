@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_BOOL, OID_BPCHAR, OID_CHAR, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_NAME,
-    OID_OID, OID_OIDVECTOR, OID_TEXT, OID_TID,
+    OID_BOOL, OID_BPCHAR, OID_CHAR, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
+    OID_INTERNAL, OID_NAME, OID_OID, OID_OIDVECTOR, OID_TEXT, OID_TID, OID_VOID,
 };
 
 use crate::compare::{cmp, compare_values};
@@ -93,6 +93,10 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         btvarstrequalimage,
     )?;
+
+    for &name in BT_SUPPORT_FUNCS {
+        scalar(registry, name, &[OID_INTERNAL], OID_VOID, false, bt_support_stub)?;
+    }
     Ok(())
 }
 
@@ -221,10 +225,61 @@ fn btvarstrequalimage(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Bool(true))
 }
 
+/// B-tree sortsupport/skipsupport helper function names from PostgreSQL 18.
+///
+/// These take `(internal)` and return `void`. This project does not implement
+/// the full sort/skip support protocol, but registers the names so catalog
+/// lookups and direct calls do not fail.
+const BT_SUPPORT_FUNCS: &[&str] = &[
+    "bpchar_sortsupport",
+    "btboolskipsupport",
+    "btbpchar_pattern_sortsupport",
+    "btcharskipsupport",
+    "btfloat4sortsupport",
+    "btfloat8sortsupport",
+    "btint2skipsupport",
+    "btint2sortsupport",
+    "btint4skipsupport",
+    "btint4sortsupport",
+    "btint8skipsupport",
+    "btint8sortsupport",
+    "btnamesortsupport",
+    "btoidskipsupport",
+    "btoidsortsupport",
+    "bttext_pattern_sortsupport",
+    "bttextsortsupport",
+];
+
+fn bt_support_stub(_args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
 /// Extracts an `oid` argument.
 fn oid_arg(args: &[Datum], index: usize) -> Result<u32, FuncError> {
     match args.get(index) {
         Some(Datum::Oid(value)) => Ok(*value),
         other => Err(wrong_type("oid", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::function::Implementation;
+
+    #[test]
+    fn btree_support_functions_registered() {
+        let registry = Registry::bootstrap();
+        for &name in BT_SUPPORT_FUNCS {
+            let def = registry
+                .lookup(name, &[OID_INTERNAL])
+                .unwrap_or_else(|e| panic!("{name} not found: {e}"));
+            assert_eq!(def.ret, OID_VOID, "{name} ret");
+            let out = match &def.implementation {
+                Implementation::Scalar(f) => f(&[Datum::Null]).unwrap(),
+                _ => panic!("{name} not scalar"),
+            };
+            assert_eq!(out, Datum::Null, "{name} should return null/void");
+        }
     }
 }
