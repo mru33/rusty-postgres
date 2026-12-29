@@ -134,3 +134,15 @@ CARGO_TARGET_DIR="$HOME/rusty_postgres/verify-target" CARGO_INCREMENTAL=0 \
 | `scripts/` | Parity/benchmark/behavioral harness scripts |
 | `no_rust/` | Gitignored local Docker PostgreSQL reference state (no Rust source) |
 | `tmp/` | Gitignored scratch space |
+
+## Contributing
+
+- Prereqs: Linux/WSL2, Rust toolchain from `rust-toolchain.toml`, Docker Desktop for PG baseline.
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` must pass.
+- No third-party runtime crates (`std` only). No `unsafe` outside `rusty_sys`.
+- PostgreSQL behavior is the spec; add tests for behavior changes.
+- Commit messages should describe the functional change.
+
+## Security
+
+Report vulnerabilities privately via GitHub Security Advisories (not public issues). Only `main` is supported pre-release. The project uses memory-safe Rust, no third-party runtime crates, SCRAM-SHA-256 by default, constant-time secret handling, and input-length validation.
