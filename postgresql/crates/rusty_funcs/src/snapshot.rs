@@ -11,7 +11,9 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_BOOL, OID_INT8, OID_INT8_ARRAY, OID_TEXT};
+use rusty_types::oid::{
+    OID_BOOL, OID_INT4, OID_INT8, OID_INT8_ARRAY, OID_TEXT, OID_XID, OID_XID8,
+};
 
 use crate::error::FuncError;
 use crate::registry::{Registry, scalar};
@@ -94,6 +96,23 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         txid_status,
     )?;
+    for args in [
+        &[OID_XID8][..],
+        &[OID_INT8],
+        &[OID_INT4],
+        &[OID_XID],
+        &[OID_TEXT],
+    ] {
+        registry.register_builtin(
+            "pg_xact_status",
+            args,
+            OID_TEXT,
+            crate::function::FunctionKind::Scalar,
+            crate::function::Volatility::Volatile,
+            false,
+            crate::function::Implementation::Scalar(pg_xact_status),
+        )?;
+    }
     Ok(())
 }
 
@@ -241,6 +260,45 @@ fn txid_status(args: &[Datum]) -> Result<Datum, FuncError> {
         Some(status) => Ok(Datum::Text(status)),
         None => Ok(Datum::Text("committed".to_owned())),
     }
+}
+
+/// `pg_xact_status(xid8)`.
+///
+/// Returns the commit status of a transaction id known to the commit log,
+/// and `NULL` for invalid, out-of-range or future ids.
+fn pg_xact_status(args: &[Datum]) -> Result<Datum, FuncError> {
+    let xid: u64 = match args.first() {
+        Some(Datum::Xid8(value)) => value.0,
+        Some(Datum::Xid(value)) => u64::from(value.0),
+        Some(Datum::Int8(value)) if *value >= 0 => *value as u64,
+        Some(Datum::Int4(value)) if *value >= 0 => u64::from(*value as u32),
+        Some(Datum::Int2(value)) if *value >= 0 => u64::from(*value as u16),
+        Some(Datum::Text(value)) => value.trim().parse::<u64>().map_err(|_| {
+            FuncError::InvalidTextRepresentation(format!(
+                "invalid input syntax for type xid8: \"{value}\""
+            ))
+        })?,
+        Some(Datum::Int8(_)) | Some(Datum::Int4(_)) | Some(Datum::Int2(_)) => {
+            return Ok(Datum::Null);
+        }
+        Some(Datum::Null) | None => return Ok(Datum::Null),
+        Some(other) => {
+            return Err(FuncError::InvalidArgument(format!(
+                "expected xid8, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    if xid == 0 || xid > u64::from(u32::MAX) {
+        return Ok(Datum::Null);
+    }
+    let xid = xid as u32;
+    let status = TXID_STATUS_PROVIDER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|provider| provider(xid))
+    });
+    Ok(status.map_or(Datum::Null, Datum::Text))
 }
 
 /// Extracts a text argument.

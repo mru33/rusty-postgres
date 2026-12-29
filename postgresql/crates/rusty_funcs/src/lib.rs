@@ -147,6 +147,7 @@ mod snapshot;
 mod sha2;
 mod size;
 mod stat_funcs;
+mod stat_helpers;
 pub mod stats;
 mod text;
 mod textsearch;
@@ -201,4 +202,7 @@ pub use snapshot::{
 pub use stats::{
     DatabaseStat, RelationStat, SessionStat, StatsProvider, StatsSnapshot, set_stats_provider,
     stats_snapshot,
+};
+pub use stat_helpers::{
+    RelationRef, StatHelperProvider, StatHelperRequest, set_stat_helper_provider,
 };

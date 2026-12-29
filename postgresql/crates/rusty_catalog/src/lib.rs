@@ -80,7 +80,7 @@ pub use depend::{
 };
 pub use error::CatalogError;
 pub use function::{FunctionEntry, FunctionKind, Volatility};
-pub use index::IndexEntry;
+pub use index::{IndexColumnOption, IndexEntry};
 pub use introspect::{
     ColumnDescription, ConstraintDescription, IndexDescription, RelationDescription,
 };

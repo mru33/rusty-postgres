@@ -3656,6 +3656,66 @@ fn select_uses_function(select: &rusty_sql::ast::SelectStmt, target: &str) -> bo
     found
 }
 
+/// Whether a constant SELECT calls a statistics/catalog helper that needs the
+/// engine's live provider state.
+fn select_uses_stat_helper(select: &rusty_sql::ast::SelectStmt) -> bool {
+    use rusty_sql::ast::{ExprKind, Statement};
+
+    const NAMES: [&str; 34] = [
+        "pg_stat_reset",
+        "pg_stat_reset_single_table_counters",
+        "pg_stat_reset_single_function_counters",
+        "pg_stat_reset_shared",
+        "pg_stat_reset_slru",
+        "pg_stat_reset_replication_slot",
+        "pg_stat_reset_subscription_stats",
+        "pg_stat_reset_backend_stats",
+        "pg_stat_get_activity",
+        "pg_stat_get_archiver",
+        "pg_stat_get_io",
+        "pg_stat_get_wal",
+        "pg_stat_get_wal_receiver",
+        "pg_stat_get_wal_senders",
+        "pg_stat_get_slru",
+        "pg_stat_get_progress_info",
+        "pg_stat_get_recovery_prefetch",
+        "pg_stat_get_subscription",
+        "pg_stat_get_subscription_stats",
+        "pg_stat_get_replication_slot",
+        "pg_stat_get_backend_io",
+        "pg_stat_get_backend_subxact",
+        "pg_stat_get_backend_wal",
+        "pg_lock_status",
+        "pg_prepared_xact",
+        "pg_partition_tree",
+        "pg_sequence_parameters",
+        "pg_get_sequence_data",
+        "pg_index_has_property",
+        "pg_index_column_has_property",
+        "pg_indexam_has_property",
+        "pg_indexam_progress_phasename",
+        "pg_xact_status",
+        "pg_last_committed_xact",
+    ];
+    let mut probe = Statement::Select(select.clone());
+    let mut found = false;
+    let _ = crate::user_functions::walk_statement_mut(&mut probe, &mut |expr| {
+        if let ExprKind::Function(call) = &expr.kind
+            && let Some(part) = call.name.parts.last()
+        {
+            let name = part.value.to_ascii_lowercase();
+            if NAMES.contains(&name.as_str())
+                || name == "pg_safe_snapshot_blocking_pids"
+                || name == "pg_get_wait_events"
+            {
+                found = true;
+            }
+        }
+        Ok(())
+    });
+    found
+}
+
 /// Whether a constant SELECT needs the engine because it contains a
 /// `regclass` cast or `to_regclass` call that must resolve live relations.
 fn select_uses_regclass(select: &rusty_sql::ast::SelectStmt) -> bool {
@@ -3711,6 +3771,9 @@ fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
         return true;
     }
     if select_uses_function(select, "pg_get_acl") {
+        return true;
+    }
+    if select_uses_stat_helper(select) {
         return true;
     }
     if !select.order_by.is_empty() || select.limit.is_some() || select.offset.is_some() {

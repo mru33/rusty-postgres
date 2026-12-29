@@ -4,6 +4,15 @@ use crate::error::CatalogError;
 use crate::name::Ident;
 use crate::oid::Oid;
 
+/// Ordering options of one index key column (`pg_index.indoption` bits).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexColumnOption {
+    /// Whether the column sorts in descending order (`INDOPTION_DESC`).
+    pub descending: bool,
+    /// Whether nulls sort first (`INDOPTION_NULLS_FIRST`).
+    pub nulls_first: bool,
+}
+
 /// An index definition (`pg_index`, plus the index's own `pg_class` identity).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexEntry {
@@ -23,6 +32,10 @@ pub struct IndexEntry {
     pub primary: bool,
     /// Indexed attribute numbers (`indkey`); `0` marks an expression.
     pub columns: Vec<i16>,
+    /// Ordering options aligned with `columns`.
+    pub column_options: Vec<IndexColumnOption>,
+    /// Non-key columns included with `INCLUDE`.
+    pub include_columns: Vec<i16>,
     /// Expression texts for expression index columns (`indexprs`), as raw SQL.
     pub expressions: Vec<String>,
     /// Partial-index predicate (`indpred`) as raw SQL, if any.
@@ -56,6 +69,8 @@ impl IndexEntry {
             unique: false,
             primary: false,
             columns: Vec::new(),
+            column_options: Vec::new(),
+            include_columns: Vec::new(),
             expressions: Vec::new(),
             predicate: None,
             clustered: false,
@@ -78,6 +93,18 @@ impl IndexEntry {
     /// Sets the indexed attribute numbers.
     pub fn with_columns(mut self, columns: Vec<i16>) -> Self {
         self.columns = columns;
+        self
+    }
+
+    /// Sets the per-column ordering options, aligned with `columns`.
+    pub fn with_column_options(mut self, options: Vec<IndexColumnOption>) -> Self {
+        self.column_options = options;
+        self
+    }
+
+    /// Sets the non-key `INCLUDE` columns.
+    pub fn with_include_columns(mut self, columns: Vec<i16>) -> Self {
+        self.include_columns = columns;
         self
     }
 

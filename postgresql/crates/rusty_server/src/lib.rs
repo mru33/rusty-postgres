@@ -135,6 +135,7 @@ pub mod guc;
 pub mod server;
 mod session;
 mod srf_target;
+mod stat_helpers;
 pub mod state;
 mod stats;
 mod system_views;

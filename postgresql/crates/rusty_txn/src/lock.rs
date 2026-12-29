@@ -1009,6 +1009,32 @@ impl LockManager {
         rows
     }
 
+    /// Returns the sorted PIDs of sessions whose held or queued locks block a
+    /// waiter belonging to `pid`.
+    #[must_use]
+    pub fn blocking_pids(&self, pid: i32) -> Vec<i32> {
+        let state = self.lock_state();
+        let mut blockers = BTreeSet::new();
+        for (tag, queue) in &state.waiters {
+            for (position, waiter) in queue.iter().enumerate() {
+                if waiter.owner.pid != pid {
+                    continue;
+                }
+                for grant in state.holders(*tag) {
+                    if grant.owner.pid != pid && waiter.mode.conflicts(grant.mode, *tag) {
+                        blockers.insert(grant.owner.pid);
+                    }
+                }
+                for earlier in &queue[..position] {
+                    if earlier.owner.pid != pid && waiter.mode.conflicts(earlier.mode, *tag) {
+                        blockers.insert(earlier.owner.pid);
+                    }
+                }
+            }
+        }
+        blockers.into_iter().collect()
+    }
+
     /// Returns the current counters.
     #[must_use]
     pub fn stats(&self) -> LockStats {

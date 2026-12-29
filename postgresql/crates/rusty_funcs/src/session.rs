@@ -599,14 +599,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         Implementation::Scalar(pg_trigger_depth),
     )?;
-    let stat_reset_functions: [(&str, &[u32], bool); 4] = [
-        ("pg_stat_reset_shared", &[OID_TEXT], false),
-        (
-            "pg_stat_reset_single_function_counters",
-            &[OID_OID],
-            true,
-        ),
-        ("pg_stat_reset_backend_stats", &[OID_INT4], true),
+    let stat_reset_functions: [(&str, &[u32], bool); 1] = [
         ("pg_stat_force_next_flush", &[], false),
     ];
     for (name, args, strict) in stat_reset_functions {
