@@ -3308,10 +3308,10 @@ mod tests {
         let err = table
             .insert(
                 HeapTupleHeader::new(xid(10), cid(0)),
-                &[Datum::Array(vec![Datum::Int4(1)])],
+                &[Datum::Point(rusty_types::geometry::Point::new(1.0, 2.0))],
             )
             .unwrap_err();
-        assert!(matches!(err, HeapError::UnsupportedType(1007)), "{err}");
+        assert!(matches!(err, HeapError::UnsupportedType(_)), "{err}");
     }
 
     #[test]

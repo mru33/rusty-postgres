@@ -19,7 +19,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_catalog::{Catalog, ColumnStatistics};
-use rusty_types::oid::{OID_BOOL, OID_INT4};
+use rusty_types::oid::{
+    OID_BOOL, OID_BPCHAR, OID_INT4, OID_JSONB, OID_NAME, OID_TEXT, OID_VARCHAR,
+};
 
 use crate::cost::{
     Cost, CostModel, RelationStats, estimate_groups, join_selectivity_with_stats, selectivity,
@@ -467,19 +469,21 @@ impl<'a> Planner<'a> {
             }
             let condition_selectivity =
                 |expr: &Expr| self.selectivity_for(expr, rtable);
-            let matched = match_index(
-                &resolved,
-                rte.rte_index,
-                &filters,
-                &condition_selectivity,
-            )
-            .or_else(|| {
-                if !index.supports_ordering() {
-                    return None;
-                }
-                required_sort
-                    .and_then(|sort| match_order_only(&resolved, rte.rte_index, &rte.alias, sort))
-            });
+            let is_gin = index.is_gin();
+            let matched = if is_gin {
+                match_gin_index(&resolved, rte.rte_index, &filters)
+            } else {
+                match_index(&resolved, rte.rte_index, &filters, &condition_selectivity).or_else(
+                    || {
+                        if !index.supports_ordering() {
+                            return None;
+                        }
+                        required_sort.and_then(|sort| {
+                            match_order_only(&resolved, rte.rte_index, &rte.alias, sort)
+                        })
+                    },
+                )
+            };
             let Some(matched) = matched else {
                 continue;
             };
@@ -498,15 +502,16 @@ impl<'a> Planner<'a> {
             let index_rows = index_tuples * matched.selectivity;
             let heap_rows = relation_stats.tuples * matched.selectivity;
             let output_rows = heap_rows * residual_select;
-            let pathkeys = if index.supports_ordering() {
+            let pathkeys = if !index.supports_ordering() {
+                Vec::new()
+            } else {
                 resolved_pathkeys(
                     &resolved,
                     rte.rte_index,
                     &rte.alias,
                     matched.equality_prefix,
                 )
-            } else {
-                Vec::new()
+
             };
             let effective = |cost: Cost| -> f64 {
                 match required_sort {
@@ -2920,6 +2925,115 @@ struct IndexMatch {
     used: Vec<usize>,
     equality_prefix: usize,
     selectivity: f64,
+}
+
+/// The key domain of a GIN-indexed column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GinIndexKind {
+    Array,
+    Jsonb,
+    Text,
+}
+
+/// Maps an indexed column type to its default GIN operator class domain.
+fn gin_index_kind(type_oid: u32) -> Option<GinIndexKind> {
+    if type_oid == OID_JSONB {
+        Some(GinIndexKind::Jsonb)
+    } else if matches!(type_oid, OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME) {
+        Some(GinIndexKind::Text)
+    } else if rusty_types::typeio::array_element_oid(type_oid).is_some() {
+        Some(GinIndexKind::Array)
+    } else {
+        None
+    }
+}
+
+/// Matches `filters` against the leading column of a GIN index.
+///
+/// GIN supports the containment, overlap, existence and equality operators of
+/// each operator class. Only the leading index column is used, matching the
+/// bitmap search built by the executor.
+fn match_gin_index(
+    index: &ResolvedIndex,
+    rte_index: usize,
+    filters: &[Expr],
+) -> Option<IndexMatch> {
+    let column = index.columns.first()?;
+    let ResolvedIndexColumn::Column { attnum, type_oid, .. } = column else {
+        return None;
+    };
+    let kind = gin_index_kind(*type_oid)?;
+    let mut used = Vec::new();
+    let mut conditions = Vec::new();
+    let mut selectivity = 1.0;
+    for (position, filter) in filters.iter().enumerate() {
+        if gin_filter_matches(filter, rte_index, *attnum, kind) {
+            used.push(position);
+            conditions.push(filter.clone());
+            selectivity *= crate::cost::DEFAULT_EQ_SEL;
+        }
+    }
+    if conditions.is_empty() {
+        None
+    } else {
+        Some(IndexMatch {
+            conditions,
+            used,
+            equality_prefix: 0,
+            selectivity: crate::cost::clamp_selectivity(selectivity),
+        })
+    }
+}
+
+/// Returns whether `expr` is a constant-like operand.
+fn gin_operand_is_constant(expr: &Expr) -> bool {
+    expr.referenced_rtes().is_empty()
+}
+
+/// Returns whether `expr` references exactly the indexed column.
+fn gin_operand_is_column(expr: &Expr, rte_index: usize, attnum: i16) -> bool {
+    matches!(
+        expr,
+        Expr::Var(var)
+            if var.varlevelsup == 0 && var.varno == rte_index && var.varattno == attnum
+    )
+}
+
+/// Returns whether `expr` is a GIN-indexable predicate on `attnum`.
+fn gin_filter_matches(
+    expr: &Expr,
+    rte_index: usize,
+    attnum: i16,
+    kind: GinIndexKind,
+) -> bool {
+    let column_or_constant = |left: &Expr, right: &Expr| {
+        (gin_operand_is_column(left, rte_index, attnum) && gin_operand_is_constant(right))
+            || (gin_operand_is_constant(left) && gin_operand_is_column(right, rte_index, attnum))
+    };
+    match expr {
+        Expr::Op {
+            op: OpKind::Eq,
+            left,
+            right,
+            ..
+        } => column_or_constant(left, right),
+        Expr::Func { name, args, .. } if args.len() == 2 => match kind {
+            GinIndexKind::Array => match name.as_str() {
+                "@>" | "<@" | "&&" => column_or_constant(&args[0], &args[1]),
+                _ => false,
+            },
+            GinIndexKind::Jsonb => match name.as_str() {
+                "@>" | "<@" => column_or_constant(&args[0], &args[1]),
+                "?" | "?|" | "?&" => {
+                    gin_operand_is_column(&args[0], rte_index, attnum)
+                        && gin_operand_is_constant(&args[1])
+                }
+                _ => false,
+            },
+            GinIndexKind::Text => false,
+        },
+        _ => false,
+    }
 }
 
 /// Matches `filters` against the leading columns of `index`.

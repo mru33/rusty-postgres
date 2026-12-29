@@ -81,12 +81,14 @@
 //!
 //! Catalog changes made by DDL are not undone by `ROLLBACK`, and savepoints
 //! are rejected. `COPY` supports text and CSV from/to `STDIN`/`STDOUT` and,
-//! for superusers, server-side files (`COPY t FROM '/path'`). B-tree indexes
-//! back ordinary and bitmap heap scans on both access
-//! methods; index-only scans are rewritten to heap-fetching index scans because
-//! the index adapter does not store covering payloads. `CREATE INDEX
-//! CONCURRENTLY`, non-B-tree index methods, expression indexes and partial
-//! indexes return `0A000`. Set operations, subqueries and window functions
+//! for superusers, server-side files (`COPY t FROM '/path'`). B-tree and GIN
+//! indexes back ordinary and bitmap heap scans on both access methods;
+//! index-only scans are rewritten to heap-fetching index scans because the
+//! index adapter does not store covering payloads. GIN indexes support
+//! `array_ops`, `jsonb_ops` and `text_ops` equality/containment/existence
+//! operators. `CREATE INDEX CONCURRENTLY`, index methods other than btree,
+//! hash and gin, expression indexes and partial indexes return `0A000`. Set
+//! operations, subqueries and window functions
 //! also return `0A000`. `CREATE FUNCTION`, `CREATE VIEW`, `CREATE DOMAIN`,
 //! `CREATE ROLE` and `CREATE SCHEMA` return `0A000` because the
 //! statement forms are not modeled by the server engine.
@@ -129,6 +131,7 @@ pub mod dispatch;
 mod engine;
 pub mod error;
 mod extension;
+mod gin_support;
 mod notifications;
 pub mod exec;
 pub mod guc;

@@ -2263,7 +2263,7 @@ impl<'a> ExprCompiler<'a> {
                         .collect::<Result<Vec<_>, _>>()?,
                     element_type: *element_type,
                 },
-                *element_type,
+                rusty_types::typeio::array_type_oid(*element_type).unwrap_or(*element_type),
                 self.registry(),
             )),
             Expr::Default => Err(ExecError::Unsupported(

@@ -654,7 +654,9 @@ impl Expr {
             Self::Grouping { result_type, .. } => *result_type,
             Self::Cast { target_type, .. } => *target_type,
             Self::Subscript { result_type, .. } => *result_type,
-            Self::Array { element_type, .. } => *element_type,
+            Self::Array { element_type, .. } => {
+                rusty_types::typeio::array_type_oid(*element_type).unwrap_or(*element_type)
+            }
             Self::Row(_) => OID_RECORD,
             Self::Bool { .. }
             | Self::Not(_)

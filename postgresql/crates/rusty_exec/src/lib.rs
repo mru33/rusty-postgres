@@ -97,7 +97,9 @@ mod vector;
 
 pub use error::ExecError;
 pub use exec::{DEFAULT_BATCH_SIZE, ExecConfig, ExecNode, Executor};
-pub use index::{InMemoryIndex, IndexProvider, KeyBound, KeyRange, Tid, TidBitmap};
+pub use index::{
+    GinCondition, GinOperator, InMemoryIndex, IndexProvider, KeyBound, KeyRange, Tid, TidBitmap,
+};
 pub use lock::{InMemoryLockManager, LockManager, LockMode, LockOutcome, LockWaitPolicy};
 pub use merge::{MergeAction, MergePlan, MergeWhen};
 pub use metrics::{AnalyzedPlan, NodeMetrics};

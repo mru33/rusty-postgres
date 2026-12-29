@@ -28,7 +28,7 @@ use rusty_types::oid::OID_BYTEA;
 use crate::error::ExecError;
 use crate::exec::{Compiler, ExecNode};
 use crate::expr::{CompiledExpr, Layout, compare_values};
-use crate::index::{IndexProvider, KeyBound, KeyRange, Tid};
+use crate::index::{GinCondition, GinOperator, IndexProvider, KeyBound, KeyRange, Tid};
 use crate::memory::MemoryAccount;
 use crate::operators::predicate_mask;
 use crate::provider::TableProvider;
@@ -258,10 +258,100 @@ fn key_range(compiler: &Compiler, conditions: &[Expr]) -> Result<KeyRange, ExecE
                     }
                 }
             }
+            Expr::Func { name, args, .. }
+                if matches!(
+                    name.as_str(),
+                    "@>" | "<@" | "&&" | "?" | "?|" | "?&"
+                ) && args.len() == 2 =>
+            {
+                if let Some((operator, value_expr, column)) = gin_condition_parts(name, args) {
+                    let value = eval_constant(compiler, value_expr)?;
+                    if value.is_null() {
+                        range.equal = Some(Vec::new());
+                        continue;
+                    }
+                    range.gin_conditions.push(GinCondition {
+                        column,
+                        operator,
+                        value,
+                    });
+                }
+            }
             _ => {}
         }
     }
     Ok(range)
+}
+
+/// Extracts a plain column attribute number from an expression.
+fn column_attnum(expr: &Expr) -> Option<i16> {
+    match expr {
+        Expr::Var(var) if var.varlevelsup == 0 => Some(var.varattno),
+        _ => None,
+    }
+}
+
+/// Turns a GIN operator call into its operator, constant operand and column.
+///
+/// The constant is oriented to the right side of the operator: `const @> col`
+/// becomes `col <@ const` and `const <@ col` becomes `col @> const`.
+fn gin_condition_parts<'a>(
+    name: &str,
+    args: &'a [Expr],
+) -> Option<(GinOperator, &'a Expr, i16)> {
+    let left = &args[0];
+    let right = &args[1];
+    match name {
+        "@>" => {
+            if let Some(column) = column_attnum(left)
+                && is_constant(right)
+            {
+                Some((GinOperator::Contains, right, column))
+            } else if let Some(column) = column_attnum(right)
+                && is_constant(left)
+            {
+                Some((GinOperator::ContainedBy, left, column))
+            } else {
+                None
+            }
+        }
+        "<@" => {
+            if let Some(column) = column_attnum(left)
+                && is_constant(right)
+            {
+                Some((GinOperator::ContainedBy, right, column))
+            } else if let Some(column) = column_attnum(right)
+                && is_constant(left)
+            {
+                Some((GinOperator::Contains, left, column))
+            } else {
+                None
+            }
+        }
+        "&&" => {
+            if let Some(column) = column_attnum(left)
+                && is_constant(right)
+            {
+                Some((GinOperator::Overlaps, right, column))
+            } else if let Some(column) = column_attnum(right)
+                && is_constant(left)
+            {
+                Some((GinOperator::Overlaps, left, column))
+            } else {
+                None
+            }
+        }
+        "?" => column_attnum(left)
+            .filter(|_| is_constant(right))
+            .map(|column| (GinOperator::Exists, right, column)),
+        "?|" => column_attnum(left)
+            .filter(|_| is_constant(right))
+            .map(|column| (GinOperator::ExistsAny, right, column)),
+        "?&" => column_attnum(left)
+            .filter(|_| is_constant(right))
+            .map(|column| (GinOperator::ExistsAll, right, column)),
+        _ => None,
+    }
 }
 
 /// Applies every compiled predicate in turn.

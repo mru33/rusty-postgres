@@ -133,16 +133,22 @@ impl IndexDescriptor {
         self.access_method == rusty_catalog::BRIN_AM
     }
 
+    /// Returns `true` when the index uses the GIN access method.
+    #[must_use]
+    pub fn is_gin(&self) -> bool {
+        self.access_method == rusty_catalog::GIN_AM
+    }
+
     /// Returns `true` when the index can produce ordered output.
     #[must_use]
     pub fn supports_ordering(&self) -> bool {
-        !self.is_brin()
+        !self.is_brin() && !self.is_gin()
     }
 
     /// Returns `true` when the index can answer a query without heap fetches.
     #[must_use]
     pub fn supports_index_only(&self) -> bool {
-        !self.is_brin()
+        !self.is_brin() && !self.is_gin()
     }
 
     /// Sets the index/heap correlation.

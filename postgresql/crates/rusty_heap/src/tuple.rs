@@ -32,8 +32,8 @@ use rusty_types::datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME,
-    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSVECTOR,
+    OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_NUMERIC, OID_OID, OID_TEXT,
+    OID_TEXT_ARRAY, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSVECTOR,
 };
 use rusty_types::tsvector::TsVector;
 
@@ -251,12 +251,61 @@ fn encode_datum(datum: &Datum) -> Result<(u32, Vec<u8>), HeapError> {
         Datum::Json(value) => Ok((OID_JSON, value.as_bytes().to_vec())),
         Datum::Jsonb(value) => Ok((OID_JSONB, value.as_bytes().to_vec())),
         Datum::TsVector(value) => Ok((OID_TSVECTOR, value.to_string().into_bytes())),
+        Datum::Array(items) => {
+            // Arrays have no element type field of their own when empty or
+            // all-NULL; use a representative array OID because every array
+            // OID decodes through the same element-tagged payload.
+            let type_oid = match datum.type_oid() {
+                OID_INVALID => OID_TEXT_ARRAY,
+                oid => oid,
+            };
+            let mut payload = Vec::new();
+            let count = u32::try_from(items.len()).map_err(|_| HeapError::TooLarge)?;
+            payload.extend_from_slice(&count.to_le_bytes());
+            for item in items {
+                let (item_oid, item_bytes) = encode_datum(item)?;
+                payload.extend_from_slice(&item_oid.to_le_bytes());
+                let len = u32::try_from(item_bytes.len()).map_err(|_| HeapError::TooLarge)?;
+                payload.extend_from_slice(&len.to_le_bytes());
+                payload.extend_from_slice(&item_bytes);
+            }
+            Ok((type_oid, payload))
+        }
         other => Err(HeapError::UnsupportedType(other.type_oid())),
     }
 }
 
 /// Decodes one attribute payload given its type OID.
 fn decode_datum(type_oid: u32, payload: &[u8]) -> Result<Datum, HeapError> {
+    if rusty_types::typeio::array_element_oid(type_oid).is_some() {
+        let count = usize::try_from(read_u32(payload, 0)?)
+            .map_err(|_| HeapError::Corrupt("array length does not fit".into()))?;
+        let mut offset = 4usize;
+        let mut items = Vec::with_capacity(count.min(payload.len() / 8));
+        for _ in 0..count {
+            let item_oid = read_u32(payload, offset)?;
+            offset = offset.saturating_add(4);
+            let len = usize::try_from(read_u32(payload, offset)?)
+                .map_err(|_| HeapError::Corrupt("array element length does not fit".into()))?;
+            offset = offset.saturating_add(4);
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| corrupt("array element length overflow"))?;
+            let bytes = payload
+                .get(offset..end)
+                .ok_or_else(|| corrupt("array element runs past the end of the payload"))?;
+            offset = end;
+            if item_oid == OID_INVALID {
+                items.push(Datum::Null);
+            } else {
+                items.push(decode_datum(item_oid, bytes)?);
+            }
+        }
+        if offset != payload.len() {
+            return Err(corrupt("trailing bytes after array elements"));
+        }
+        return Ok(Datum::Array(items));
+    }
     let expect = |len: usize| -> Result<(), HeapError> {
         if payload.len() == len {
             Ok(())
@@ -460,7 +509,7 @@ fn validate_fixed(bytes: &[u8]) -> Result<u16, HeapError> {
 ///
 /// Returns [`HeapError::TooLarge`] when the tuple or an attribute length does
 /// not fit the encoding, and [`HeapError::UnsupportedType`] for a datum the
-/// codec cannot represent (arrays today).
+/// codec cannot represent.
 pub fn encode_tuple(header: &HeapTupleHeader, values: &[Datum]) -> Result<Vec<u8>, HeapError> {
     encode_tuple_external(header, values, usize::MAX, &mut NoToastWriter)
 }
@@ -1105,9 +1154,15 @@ mod tests {
     }
 
     #[test]
-    fn arrays_are_rejected_as_unsupported() {
-        let err = encode_tuple(&header(), &[Datum::Array(vec![Datum::Int4(1)])]).unwrap_err();
-        assert!(matches!(err, HeapError::UnsupportedType(1007)), "{err}");
+    fn arrays_roundtrip() {
+        let values = vec![
+            Datum::Array(vec![Datum::Int4(1), Datum::Null, Datum::Int4(3)]),
+            Datum::Array(Vec::new()),
+            Datum::Array(vec![Datum::Text("x".into())]),
+        ];
+        let bytes = encode_tuple(&header(), &values).unwrap();
+        let (_, decoded) = decode_tuple(&bytes).unwrap();
+        assert_eq!(decoded, values);
     }
 
     #[test]
@@ -1442,10 +1497,7 @@ mod tests {
         assert_eq!(attribute_size(&Datum::Int4(7)).unwrap(), 4);
         assert_eq!(attribute_size(&Datum::Int8(7)).unwrap(), 8);
         assert_eq!(attribute_size(&Datum::Text("abc".into())).unwrap(), 3);
-        assert!(matches!(
-            attribute_size(&Datum::Array(vec![Datum::Int4(1)])),
-            Err(HeapError::UnsupportedType(1007))
-        ));
+        assert!(attribute_size(&Datum::Array(vec![Datum::Int4(1)])).unwrap() > 0);
     }
 
     #[test]

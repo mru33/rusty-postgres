@@ -80,12 +80,42 @@ impl KeyBound {
     }
 }
 
+/// The operator of one GIN index condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GinOperator {
+    /// `@>`: the indexed document contains the constant document.
+    Contains,
+    /// `<@`: the indexed document is contained by the constant document.
+    ContainedBy,
+    /// `&&`: the indexed document overlaps the constant document.
+    Overlaps,
+    /// `?`: the indexed document has the given object key or array string.
+    Exists,
+    /// `?|`: the indexed document has any of the given keys.
+    ExistsAny,
+    /// `?&`: the indexed document has all of the given keys.
+    ExistsAll,
+}
+
+/// One GIN predicate carried from the planner to the index provider.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GinCondition {
+    /// Attribute number of the indexed column.
+    pub column: i16,
+    /// The GIN operator.
+    pub operator: GinOperator,
+    /// The constant operand.
+    pub value: Datum,
+}
+
 /// A range of index keys: optional lower and upper bounds plus an optional
 /// equality set.
 ///
 /// `equal` models `=` and `IN`: when it is `Some`, a key must equal one of the
 /// values in addition to satisfying the bounds. An empty equality set matches
-/// nothing.
+/// nothing. `gin_conditions` carries the GIN operators that have no ordered
+/// range representation; a GIN provider turns them into key queries and the
+/// executor still rechecks the exact predicates.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeyRange {
     /// Lower bound.
@@ -94,6 +124,8 @@ pub struct KeyRange {
     pub upper: Option<KeyBound>,
     /// Allowed equality values, when the condition is an equality or `IN`.
     pub equal: Option<Vec<Datum>>,
+    /// GIN predicates, combined with AND with the bounds and equality set.
+    pub gin_conditions: Vec<GinCondition>,
 }
 
 impl KeyRange {
