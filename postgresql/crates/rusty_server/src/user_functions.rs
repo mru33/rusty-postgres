@@ -730,6 +730,7 @@ impl Expander<'_, '_> {
                         span,
                     },
                     columns: Vec::new(),
+                    column_types: Vec::new(),
                     span,
                 });
                 let callee_user = self.callee_user(&meta);
@@ -1748,6 +1749,7 @@ fn apply_srf_column_names_to_body(
                         alias: Some(Alias {
                             name: alias_ident,
                             columns: Vec::new(),
+                            column_types: Vec::new(),
                             span,
                         }),
                     },

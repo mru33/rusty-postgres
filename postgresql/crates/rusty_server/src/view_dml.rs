@@ -1323,6 +1323,7 @@ fn build_view_select(
     let alias = alias.map(|name| Alias {
         name,
         columns: Vec::new(),
+        column_types: Vec::new(),
         span: Span::default(),
     });
     SelectStmt {

@@ -896,6 +896,18 @@ pub fn render_expr(expr: &Expr) -> String {
             render_expr(context),
             render_expr(path)
         ),
+        Expr::JsonRecord { call, .. } => {
+            let mut parts = Vec::new();
+            if let Some(base) = &call.base {
+                parts.push(render_expr(base));
+            }
+            parts.push(render_expr(&call.json));
+            format!(
+                "{}({})",
+                call.kind.function_name(call.is_jsonb),
+                parts.join(", ")
+            )
+        }
         Expr::Default => "DEFAULT".to_owned(),
     }
 }

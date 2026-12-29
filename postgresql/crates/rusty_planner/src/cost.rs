@@ -994,7 +994,10 @@ where
         },
         Expr::Like { .. } => DEFAULT_MATCH_SEL,
         Expr::Cast { expr, .. } => selectivity_with_stats(expr, lookup),
-        Expr::Func { .. } | Expr::Aggregate(_) | Expr::JsonFunction { .. } => DEFAULT_FUNCTION_SEL,
+        Expr::Func { .. }
+        | Expr::Aggregate(_)
+        | Expr::JsonFunction { .. }
+        | Expr::JsonRecord { .. } => DEFAULT_FUNCTION_SEL,
         Expr::Case { .. }
         | Expr::Coalesce { .. }
         | Expr::NullIf { .. }

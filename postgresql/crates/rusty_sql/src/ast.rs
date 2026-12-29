@@ -45,12 +45,18 @@ impl ObjectName {
 }
 
 /// A relation alias, optionally with a column alias list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Alias {
     /// The alias name.
     pub name: Ident,
     /// Optional parenthesized column aliases.
     pub columns: Vec<Ident>,
+    /// Optional declared type of each column alias, aligned with
+    /// [`Alias::columns`].
+    ///
+    /// A `FROM` function alias may carry a column definition list such as
+    /// `AS t(a int, b text)`; entries are `None` when no type was written.
+    pub column_types: Vec<Option<TypeName>>,
     /// Source span of the alias.
     pub span: Span,
 }

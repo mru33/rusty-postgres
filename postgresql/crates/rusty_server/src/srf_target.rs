@@ -41,6 +41,21 @@ pub(crate) fn is_set_returning_name(name: &str) -> bool {
             | "jsonb_object_keys"
             | "jsonb_path_query"
             | "jsonb_path_query_tz"
+            | "json_populate_recordset"
+            | "jsonb_populate_recordset"
+            | "json_to_recordset"
+            | "jsonb_to_recordset"
+    )
+}
+
+/// Returns whether `name` is a JSON recordset conversion function.
+fn is_recordset_name(name: &str) -> bool {
+    matches!(
+        name,
+        "json_populate_recordset"
+            | "jsonb_populate_recordset"
+            | "json_to_recordset"
+            | "jsonb_to_recordset"
     )
 }
 
@@ -199,7 +214,75 @@ fn rewrite_simple(simple: &mut rusty_sql::ast::SimpleSelect) -> Result<(), DbErr
         })
         .collect();
 
-    if !srf_indexes.is_empty() {
+    let single_recordset = if srf_indexes.len() == 1 {
+        let index = srf_indexes[0];
+        match &simple.targets[index].kind {
+            SelectItemKind::Expr(expr) => direct_srf_call(expr).is_some_and(|call| {
+                call.name
+                    .last()
+                    .is_some_and(|part| is_recordset_name(&part.value.to_ascii_lowercase()))
+            }),
+            SelectItemKind::Wildcard { .. } => false,
+        }
+    } else {
+        false
+    };
+
+    if single_recordset {
+        let index = srf_indexes[0];
+        let item = &simple.targets[index];
+        let SelectItemKind::Expr(expr) = &item.kind else {
+            unreachable!("recordset target is an expression");
+        };
+        let basename = match &expr.kind {
+            ExprKind::Function(call) => call
+                .name
+                .last()
+                .map(|part| part.value.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let output_ident = match &item.alias {
+            Some(alias) => alias.clone(),
+            None => Ident {
+                value: basename,
+                quoted: false,
+                span: item.span,
+            },
+        };
+        let alias_name = unique_from_alias(&simple.from);
+        let alias_ident = Ident {
+            value: alias_name,
+            quoted: false,
+            span: simple.span,
+        };
+        let alias = Alias {
+            name: alias_ident.clone(),
+            columns: Vec::new(),
+            column_types: Vec::new(),
+            span: simple.span,
+        };
+        simple.from.push(FromItem {
+            relation: FromRelation::Function {
+                call: expr.clone(),
+                with_ordinality: false,
+                lateral: true,
+                alias: Some(alias),
+            },
+            joins: Vec::new(),
+            span: expr.span,
+        });
+        simple.targets[index] = SelectItem {
+            kind: SelectItemKind::Expr(Expr {
+                kind: ExprKind::ColumnRef(ColumnRef {
+                    parts: vec![alias_ident],
+                }),
+                span: expr.span,
+            }),
+            alias: Some(output_ident),
+            span: item.span,
+        };
+    } else if !srf_indexes.is_empty() {
         let alias_name = unique_from_alias(&simple.from);
         let alias_ident = Ident {
             value: alias_name,
@@ -247,6 +330,7 @@ fn rewrite_simple(simple: &mut rusty_sql::ast::SimpleSelect) -> Result<(), DbErr
         let alias = Alias {
             name: alias_ident.clone(),
             columns: column_aliases,
+            column_types: Vec::new(),
             span: simple.span,
         };
         let call_span = calls.first().map_or(simple.span, |call| call.span);

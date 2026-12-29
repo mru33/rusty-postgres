@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use rusty_funcs::Registry;
+use rusty_funcs::{JsonRecordKind, RecordField, Registry, json_record_rows};
 use rusty_planner::plan::{FunctionScanPlan, PlanColumn};
 use rusty_types::datum::Datum;
 
@@ -15,6 +15,16 @@ use crate::vector::Batch;
 struct CompiledFunctionCall {
     name: String,
     args: Vec<CompiledExpr>,
+    record: Option<CompiledRecordCall>,
+}
+
+/// One compiled JSON record conversion in a `FROM` item.
+struct CompiledRecordCall {
+    kind: JsonRecordKind,
+    is_jsonb: bool,
+    base: Option<CompiledExpr>,
+    json: CompiledExpr,
+    fields: Vec<RecordField>,
 }
 
 /// Evaluates one or more set-returning functions once and expands their
@@ -31,6 +41,29 @@ struct FunctionScanNode {
 impl FunctionScanNode {
     fn evaluate(&self) -> Result<Vec<Vec<Datum>>, ExecError> {
         let batch = Batch::try_new_with_len(Vec::new(), 1)?;
+        if self.functions.len() == 1
+            && let Some(record) = &self.functions[0].record
+        {
+            let base = match &record.base {
+                Some(base) => Some(base.eval(&batch)?.get(0).unwrap_or(Datum::Null)),
+                None => None,
+            };
+            let json = record.json.eval(&batch)?.get(0).unwrap_or(Datum::Null);
+            let mut rows = json_record_rows(
+                record.kind,
+                record.is_jsonb,
+                &record.fields,
+                base.as_ref(),
+                &json,
+            )
+            .map_err(ExecError::Function)?;
+            if self.with_ordinality {
+                for (index, row) in rows.iter_mut().enumerate() {
+                    row.push(Datum::Int8(i64::try_from(index + 1).unwrap_or(i64::MAX)));
+                }
+            }
+            return Ok(rows);
+        }
         let mut outputs: Vec<Vec<Datum>> = Vec::with_capacity(self.functions.len());
         for function in &self.functions {
             let mut args = Vec::with_capacity(function.args.len());
@@ -95,9 +128,27 @@ pub(crate) fn compile(
                 .iter()
                 .map(|arg| compiler.expr(&layout, arg))
                 .collect::<Result<Vec<_>, _>>()?;
+            let record = call
+                .record
+                .as_ref()
+                .map(|record| -> Result<CompiledRecordCall, ExecError> {
+                    Ok(CompiledRecordCall {
+                        kind: record.kind,
+                        is_jsonb: record.is_jsonb,
+                        base: record
+                            .base
+                            .as_ref()
+                            .map(|base| compiler.expr(&layout, base))
+                            .transpose()?,
+                        json: compiler.expr(&layout, &record.json)?,
+                        fields: record.fields.clone(),
+                    })
+                })
+                .transpose()?;
             Ok(CompiledFunctionCall {
                 name: call.name.clone(),
                 args,
+                record,
             })
         })
         .collect::<Result<Vec<_>, ExecError>>()?;

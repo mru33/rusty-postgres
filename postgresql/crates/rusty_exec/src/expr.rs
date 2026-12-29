@@ -12,8 +12,8 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use rusty_funcs::{
-    AggregateKind, JsonBehaviorKind, JsonFuncKind, Registry, ResolvedJsonOutcome, cast,
-    eval_json_function, resolve_json_outcome,
+    AggregateKind, JsonBehaviorKind, JsonFuncKind, JsonRecordKind, RecordField, Registry,
+    ResolvedJsonOutcome, cast, eval_json_function, eval_json_record, resolve_json_outcome,
 };
 use rusty_planner::plan::{GroupingPlan, PlanColumn, WindowAggPlan};
 use rusty_planner::query::{
@@ -482,6 +482,13 @@ enum ExprKind {
         path: Box<CompiledExpr>,
         on_empty: CompiledJsonBehavior,
         on_error: CompiledJsonBehavior,
+    },
+    JsonRecord {
+        kind: JsonRecordKind,
+        is_jsonb: bool,
+        base: Option<Box<CompiledExpr>>,
+        json: Box<CompiledExpr>,
+        fields: Vec<RecordField>,
     },
 }
 
@@ -1123,6 +1130,33 @@ impl CompiledExpr {
                     }
                 }
                 Vector::try_from_datums(&out, OID_BOOL)
+            }
+            ExprKind::JsonRecord {
+                kind,
+                is_jsonb,
+                base,
+                json,
+                fields,
+            } => {
+                let base_vector = base.as_ref().map(|base| base.eval(batch)).transpose()?;
+                let json_vector = json.eval(batch)?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let base_value = base_vector
+                        .as_ref()
+                        .and_then(|vector| vector.get(row));
+                    let json_value = json_vector.get(row).unwrap_or(Datum::Null);
+                    let value = eval_json_record(
+                        *kind,
+                        *is_jsonb,
+                        fields,
+                        base_value.as_ref(),
+                        &json_value,
+                    )
+                    .map_err(ExecError::Function)?;
+                    out.push(value);
+                }
+                Vector::try_from_datums(&out, self.type_oid)
             }
             ExprKind::JsonFunction {
                 kind,
@@ -2126,6 +2160,24 @@ impl<'a> ExprCompiler<'a> {
                     path: Box::new(self.compile(path)?),
                     on_empty: self.compile_json_behavior(on_empty)?,
                     on_error: self.compile_json_behavior(on_error)?,
+                },
+                *result_type,
+                self.registry(),
+            )),
+            Expr::JsonRecord {
+                call,
+                result_type,
+            } => Ok(CompiledExpr::new(
+                ExprKind::JsonRecord {
+                    kind: call.kind,
+                    is_jsonb: call.is_jsonb,
+                    base: call
+                        .base
+                        .as_ref()
+                        .map(|base| self.compile(base).map(Box::new))
+                        .transpose()?,
+                    json: Box::new(self.compile(&call.json)?),
+                    fields: call.fields.clone(),
                 },
                 *result_type,
                 self.registry(),

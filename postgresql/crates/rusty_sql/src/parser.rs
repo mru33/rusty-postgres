@@ -1733,29 +1733,36 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_ident()?
         };
-        let columns = if self.eat_punct(Punct::LeftParen) {
+        let (columns, column_types) = if self.eat_punct(Punct::LeftParen) {
             let mut columns = Vec::new();
+            let mut column_types = Vec::new();
             if !self.check_punct(Punct::RightParen) {
                 loop {
                     columns.push(self.parse_name_ident()?);
-                    // A table-function alias may declare column types; the raw
-                    // tree keeps only the names.
-                    if !self.check_punct(Punct::Comma) && !self.check_punct(Punct::RightParen) {
-                        self.parse_type_name()?;
-                    }
+                    // A table-function alias may declare column types, as in
+                    // `AS t(a int, b text)`.
+                    let column_type =
+                        if !self.check_punct(Punct::Comma) && !self.check_punct(Punct::RightParen)
+                        {
+                            Some(self.parse_type_name()?)
+                        } else {
+                            None
+                        };
+                    column_types.push(column_type);
                     if !self.eat_punct(Punct::Comma) {
                         break;
                     }
                 }
             }
             self.expect_punct(Punct::RightParen)?;
-            columns
+            (columns, column_types)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         Ok(Some(Alias {
             name,
             columns,
+            column_types,
             span: self.span_from(start),
         }))
     }

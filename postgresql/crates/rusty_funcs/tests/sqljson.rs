@@ -1,7 +1,10 @@
 //! Integration tests for the SQL/JSON constructors, JSONPath queries and
 //! jsonb mutation/subscript helpers.
 
-use rusty_funcs::{FuncError, Registry};
+use rusty_funcs::{
+    FuncError, JsonRecordKind, RecordField, RecordFieldType, Registry, eval_json_record,
+    json_record_rows,
+};
 use rusty_types::datum::Datum;
 
 /// Builds a text datum.
@@ -369,20 +372,83 @@ fn set_lax_respects_create_if_missing() {
 }
 
 #[test]
-fn populate_record_and_to_record_are_stubs() {
+fn populate_record_and_to_record_are_registered() {
     let registry = Registry::bootstrap();
-    assert!(matches!(
-        call_err(
-            &registry,
-            "jsonb_populate_record",
-            &[Datum::Int4(1), jsonb("{}")]
+    for (name, args) in [
+        ("json_populate_record", vec![Datum::Int4(1), json("{}")]),
+        ("jsonb_populate_record", vec![Datum::Int4(1), jsonb("{}")]),
+        ("json_populate_recordset", vec![Datum::Int4(1), json("[]")]),
+        ("jsonb_populate_recordset", vec![Datum::Int4(1), jsonb("[]")]),
+        (
+            "jsonb_populate_record_valid",
+            vec![Datum::Int4(1), jsonb("{}")],
         ),
-        FuncError::Unsupported(_)
-    ));
-    assert!(matches!(
-        call_err(&registry, "jsonb_to_record", &[jsonb("{}")]),
-        FuncError::Unsupported(_)
-    ));
+        ("json_to_record", vec![json("{}")]),
+        ("jsonb_to_record", vec![jsonb("{}")]),
+        ("json_to_recordset", vec![json("[]")]),
+        ("jsonb_to_recordset", vec![jsonb("[]")]),
+    ] {
+        let oids: Vec<u32> = args.iter().map(Datum::type_oid).collect();
+        assert!(registry.lookup(name, &oids).is_ok(), "{name}");
+    }
+
+    let error = call_err(
+        &registry,
+        "jsonb_populate_record",
+        &[Datum::Int4(1), jsonb("{}")],
+    );
+    assert_eq!(error.sqlstate(), "42804");
+    assert_eq!(
+        error.to_string(),
+        "first argument of jsonb_populate_record must be a row type"
+    );
+
+    let error = call_err(&registry, "jsonb_to_record", &[jsonb("{}")]);
+    assert_eq!(error.sqlstate(), "42601");
+    assert_eq!(
+        error.to_string(),
+        "a column definition list is required for functions returning \"record\""
+    );
+
+    let fields = vec![
+        RecordField {
+            name: "a".to_owned(),
+            field_type: RecordFieldType::Scalar {
+                type_oid: rusty_types::oid::OID_INT4,
+            },
+        },
+        RecordField {
+            name: "b".to_owned(),
+            field_type: RecordFieldType::Scalar {
+                type_oid: rusty_types::oid::OID_TEXT,
+            },
+        },
+    ];
+    let populated = eval_json_record(
+        JsonRecordKind::PopulateRecord,
+        true,
+        &fields,
+        Some(&text("(5,base)")),
+        &jsonb(r#"{"b":"new","extra":1}"#),
+    )
+    .expect("populate_record converts fields");
+    assert_eq!(populated, text("(5,new)"));
+
+    let recordset = json_record_rows(
+        JsonRecordKind::ToRecordSet,
+        false,
+        &fields,
+        None,
+        &json(r#"[{"a":1,"b":"x"},{"a":2}]"#),
+    )
+    .expect("to_recordset converts rows");
+    assert_eq!(
+        recordset,
+        vec![
+            vec![Datum::Int4(1), text("x")],
+            vec![Datum::Int4(2), Datum::Null],
+        ]
+    );
 }
 
 #[test]

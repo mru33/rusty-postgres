@@ -97,8 +97,9 @@
 //! `json_object` enforces unique keys, and the `jsonb_*` variants select
 //! `RETURNING jsonb`. The `_tz` JSONPath variants are timezone-agnostic, JSON
 //! path queries return arrays instead of rows, and duplicate-key errors use
-//! SQLSTATE `22023`. `jsonb_populate_record` and `jsonb_to_record` report
-//! [`FuncError::Unsupported`].
+//! SQLSTATE `22023`. JSON record conversion functions resolve their target
+//! fields from composite types and from column definition lists in `FROM`
+//! aliases; composite values are carried as PostgreSQL composite text.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -125,6 +126,7 @@ mod hooks;
 mod introspect;
 mod introspection;
 mod json_query;
+mod json_record;
 mod jsonb;
 mod jsonpath;
 mod keywords;
@@ -184,6 +186,10 @@ pub use hooks::{
 pub use json_query::{
     JsonBehaviorKind, JsonFuncKind, JsonFuncOutcome, ResolvedJsonOutcome, eval_json_function,
     resolve_json_outcome,
+};
+pub use json_record::{
+    JsonRecordKind, RecordField, RecordFieldType, eval_json_record, json_record_rows,
+    populate_record_valid,
 };
 pub use oid_names::{OID_JSONB_ARRAY, OID_TEXT_ARRAY, type_name};
 pub use privilege::{

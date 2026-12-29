@@ -18,6 +18,7 @@ use crate::geometry;
 use crate::hash;
 use crate::hooks;
 use crate::introspection;
+use crate::json_record;
 use crate::jsonb;
 use crate::jsonpath;
 use crate::keywords;
@@ -62,6 +63,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     array::register(registry)?;
     bitstring::register(registry)?;
     jsonb::register(registry)?;
+    json_record::register(registry)?;
     jsonpath::register(registry)?;
     textsearch::register(registry)?;
     money::register(registry)?;
