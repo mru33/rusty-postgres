@@ -677,7 +677,10 @@ macro_rules! reject_fns {
         fn $in_name(_args: &[Datum]) -> Result<Datum, FuncError> {
             reject_input($label)
         }
-        fn $out_name(_args: &[Datum]) -> Result<Datum, FuncError> {
+        fn $out_name(args: &[Datum]) -> Result<Datum, FuncError> {
+            if matches!(args.first(), Some(Datum::Null)) {
+                return Ok(Datum::Null);
+            }
             reject_output($label)
         }
     };
@@ -698,7 +701,10 @@ fn shell_in_void(_args: &[Datum]) -> Result<Datum, FuncError> {
     reject_input("shell type")
 }
 
-fn shell_out_void(_args: &[Datum]) -> Result<Datum, FuncError> {
+fn shell_out_void(args: &[Datum]) -> Result<Datum, FuncError> {
+    if matches!(args.first(), Some(Datum::Null)) {
+        return Ok(Datum::Null);
+    }
     reject_output("shell type")
 }
 
@@ -818,7 +824,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "unknownin", &[OID_CSTRING], OID_UNKNOWN, true, passthrough_in)?;
     scalar(registry, "unknownout", &[OID_UNKNOWN], OID_CSTRING, true, passthrough_out)?;
     scalar(registry, "void_in", &[OID_CSTRING], OID_VOID, true, void_in_fn)?;
-    scalar(registry, "void_out", &[OID_VOID], OID_CSTRING, true, void_out_fn)?;
+    scalar(registry, "void_out", &[OID_VOID], OID_CSTRING, false, void_out_fn)?;
 
     // Pseudotypes that reject direct SQL I/O.
     scalar(registry, "internal_in", &[OID_CSTRING], OID_INTERNAL, false, internal_in_fn)?;

@@ -384,7 +384,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "unknownrecv", ARG_BYTEA, OID_UNKNOWN, true, passthrough_recv)?;
     scalar(registry, "unknownsend", &[OID_UNKNOWN], OID_BYTEA, true, passthrough_send)?;
     scalar(registry, "void_recv", ARG_BYTEA, OID_VOID, true, void_recv_fn)?;
-    scalar(registry, "void_send", &[OID_VOID], OID_BYTEA, true, void_send_fn)?;
+    scalar(registry, "void_send", &[OID_VOID], OID_BYTEA, false, void_send_fn)?;
 
     scalar(registry, "pg_ddl_command_recv", ARG_BYTEA, OID_PG_DDL_COMMAND, true, passthrough_recv)?;
     scalar(registry, "pg_ddl_command_send", &[OID_PG_DDL_COMMAND], OID_BYTEA, true, passthrough_send)?;
