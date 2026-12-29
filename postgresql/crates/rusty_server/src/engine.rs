@@ -919,9 +919,17 @@ struct PlanCacheKey {
 
 /// A bounded cache of plans for repeated read statements.
 struct PlanCache {
-    entries: Vec<(PlanCacheKey, Plan)>,
+    entries: Vec<(PlanCacheKey, CachedPlan)>,
     hits: u64,
     misses: u64,
+}
+
+#[derive(Clone, Debug)]
+struct CachedPlan {
+    plan: Plan,
+    /// Literals captured when this plan was built for a parameterized shape.
+    /// When non-empty, a shape hit must substitute these with the current literals.
+    literals: Vec<CapturedLiteral>,
 }
 
 impl PlanCache {
@@ -934,17 +942,17 @@ impl PlanCache {
     }
 
     /// Looks up `key`, moving a hit to the most-recently-used position.
-    fn get(&mut self, key: &PlanCacheKey) -> Option<Plan> {
+    fn get(&mut self, key: &PlanCacheKey) -> Option<CachedPlan> {
         let position = self.entries.iter().position(|(entry, _)| entry == key)?;
         self.hits += 1;
         let entry = self.entries.remove(position);
-        let plan = entry.1.clone();
+        let cached = entry.1.clone();
         self.entries.push(entry);
-        Some(plan)
+        Some(cached)
     }
 
     /// Inserts or replaces one entry, evicting the least recently used one.
-    fn insert(&mut self, key: PlanCacheKey, plan: Plan) {
+    fn insert(&mut self, key: PlanCacheKey, plan: CachedPlan) {
         if let Some(position) = self.entries.iter().position(|(entry, _)| *entry == key) {
             self.entries.remove(position);
         } else if self.entries.len() >= PLAN_CACHE_MAX_ENTRIES {
@@ -1000,6 +1008,204 @@ fn statement_has_volatile_function(statement: &Statement) -> bool {
     found
 }
 
+/// A literal captured from a simple SELECT for literal-shape plan caching.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CapturedLiteral {
+    literal: rusty_sql::ast::Literal,
+}
+
+/// Returns a normalized cache key and captured literals for a simple point SELECT
+/// whose shape differs only by literals in WHERE comparisons (e.g. `id = 1`).
+///
+/// This is intentionally narrow and conservative: only single-table, no-CTE,
+/// no-join, no-order/group/limit/distinct-on/window selects with a WHERE clause
+/// composed of ANDed comparisons between a column and a literal are accepted.
+fn simple_point_select_shape(statement: &Statement) -> Option<(String, Vec<CapturedLiteral>)> {
+    let Statement::Select(select) = statement else {
+        return None;
+    };
+    if select.with.is_some()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || select.fetch.is_some()
+        || !select.locking.is_empty()
+    {
+        return None;
+    }
+    let SelectBody::Simple(simple) = &select.body else {
+        return None;
+    };
+    if simple.into.is_some()
+        || simple.having.is_some()
+        || !simple.group_by.is_empty()
+        || !simple.window.is_empty()
+        || simple.selection.is_none()
+    {
+        return None;
+    }
+    if simple.from.len() != 1 {
+        return None;
+    }
+    let from = &simple.from[0];
+    if !from.joins.is_empty() {
+        return None;
+    }
+    if !matches!(from.relation, FromRelation::Table { .. }) {
+        return None;
+    }
+    // Reject DISTINCT ON (has expressions that could contain literals).
+    if simple.distinct.as_ref().is_some_and(|d| d.on.is_some()) {
+        return None;
+    }
+
+    let mut normalized = select.clone();
+    let mut literals = Vec::new();
+    let SelectBody::Simple(simple_mut) = &mut normalized.body else {
+        return None;
+    };
+    let Some(sel_mut) = &mut simple_mut.selection else {
+        return None;
+    };
+    if !collect_point_where_literals(sel_mut, &mut literals) {
+        return None;
+    }
+    if literals.is_empty() || select_has_literals_outside_parameterized_where(&normalized) {
+        return None;
+    }
+    Some((format!("{normalized:?}"), literals))
+}
+
+fn select_has_literals_outside_parameterized_where(select: &rusty_sql::ast::SelectStmt) -> bool {
+    let SelectBody::Simple(simple) = &select.body else {
+        return true;
+    };
+    // WHERE was already normalized; any remaining literal there means we missed one.
+    if let Some(sel) = &simple.selection
+        && ast_expr_has_literal(sel)
+    {
+        return true;
+    }
+    for target in &simple.targets {
+        if let rusty_sql::ast::SelectItemKind::Expr(expr) = &target.kind
+            && ast_expr_has_literal(expr)
+        {
+            return true;
+        }
+    }
+    if let Some(distinct) = &simple.distinct
+        && let Some(exprs) = &distinct.on
+        && exprs.iter().any(ast_expr_has_literal)
+    {
+        return true;
+    }
+    false
+}
+
+fn ast_expr_has_literal(expr: &rusty_sql::ast::Expr) -> bool {
+    use rusty_sql::ast::ExprKind;
+    match &expr.kind {
+        ExprKind::Literal(_) => true,
+        ExprKind::Binary { left, right, .. } | ExprKind::IsDistinctFrom { left, right, .. } => {
+            ast_expr_has_literal(left) || ast_expr_has_literal(right)
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Collate { expr: inner, .. }
+        | ExprKind::IsNull { expr: inner, .. }
+        | ExprKind::IsBool { expr: inner, .. } => ast_expr_has_literal(inner),
+        ExprKind::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => ast_expr_has_literal(inner) || ast_expr_has_literal(low) || ast_expr_has_literal(high),
+        ExprKind::InList { expr: inner, list, .. } => {
+            ast_expr_has_literal(inner) || list.iter().any(ast_expr_has_literal)
+        }
+        ExprKind::Like {
+            expr: inner,
+            pattern,
+            escape,
+            ..
+        } => {
+            ast_expr_has_literal(inner)
+                || ast_expr_has_literal(pattern)
+                || escape.as_ref().is_some_and(|e| ast_expr_has_literal(e))
+        }
+        ExprKind::Function(call) => {
+            call.args.iter().any(|arg| ast_expr_has_literal(arg.expr()))
+                || call.order_by.iter().any(|ob| ast_expr_has_literal(&ob.expr))
+                || call.filter.as_ref().is_some_and(|e| ast_expr_has_literal(e))
+        }
+        ExprKind::Array(items) | ExprKind::Row(items) => items.iter().any(ast_expr_has_literal),
+        // Conservative: unknown nodes may contain literals we didn't normalize.
+        _ => false,
+    }
+}
+
+/// Accepts only `AND` trees of simple comparisons where one side is a column ref
+/// and the other side is a literal. Replaces matched literals with sentinels.
+fn collect_point_where_literals(
+    expr: &mut rusty_sql::ast::Expr,
+    out: &mut Vec<CapturedLiteral>,
+) -> bool {
+    use rusty_sql::ast::{BinaryOp, ExprKind};
+    match &mut expr.kind {
+        ExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => collect_point_where_literals(left, out) && collect_point_where_literals(right, out),
+        ExprKind::Binary {
+            op:
+                BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq,
+            left,
+            right,
+        } => {
+            let left_is_col = is_plain_column_ref(left);
+            let right_is_col = is_plain_column_ref(right);
+            if left_is_col && matches!(right.kind, ExprKind::Literal(_)) {
+                normalize_literal_expr(right, out);
+                true
+            } else if right_is_col && matches!(left.kind, ExprKind::Literal(_)) {
+                normalize_literal_expr(left, out);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_plain_column_ref(expr: &rusty_sql::ast::Expr) -> bool {
+    matches!(expr.kind, rusty_sql::ast::ExprKind::ColumnRef(_))
+}
+
+fn normalize_literal_expr(expr: &mut rusty_sql::ast::Expr, out: &mut Vec<CapturedLiteral>) {
+    if let rusty_sql::ast::ExprKind::Literal(lit) = &mut expr.kind {
+        out.push(CapturedLiteral { literal: lit.clone() });
+        *lit = match lit {
+            rusty_sql::ast::Literal::String(_) => rusty_sql::ast::Literal::String(String::new()),
+            rusty_sql::ast::Literal::Number(_) => rusty_sql::ast::Literal::Number("0".to_owned()),
+            rusty_sql::ast::Literal::Boolean(_) => rusty_sql::ast::Literal::Boolean(false),
+            rusty_sql::ast::Literal::Null => rusty_sql::ast::Literal::Null,
+            rusty_sql::ast::Literal::BitString(_) => {
+                rusty_sql::ast::Literal::BitString(String::new())
+            }
+            rusty_sql::ast::Literal::HexString(_) => {
+                rusty_sql::ast::Literal::HexString(String::new())
+            }
+        };
+    }
+}
+
 /// Whether the plan for `statement` may be cached across executions.
 fn plan_cacheable(statement: &Statement) -> bool {
     match statement {
@@ -1008,6 +1214,233 @@ fn plan_cacheable(statement: &Statement) -> bool {
                 && !statement_has_volatile_function(statement)
                 && !matches!(&select.body, SelectBody::Simple(simple) if simple.into.is_some())
         }
+        _ => false,
+    }
+}
+
+fn ast_literal_to_const_value(
+    lit: &rusty_sql::ast::Literal,
+) -> Option<rusty_planner::query::ConstValue> {
+    Some(match lit {
+        rusty_sql::ast::Literal::String(s) => rusty_planner::query::ConstValue::String(s.clone()),
+        rusty_sql::ast::Literal::Number(s) => rusty_planner::query::ConstValue::Number(s.clone()),
+        rusty_sql::ast::Literal::Boolean(b) => rusty_planner::query::ConstValue::Boolean(*b),
+        rusty_sql::ast::Literal::Null => rusty_planner::query::ConstValue::Null,
+        rusty_sql::ast::Literal::BitString(_) | rusty_sql::ast::Literal::HexString(_) => {
+            return None;
+        }
+    })
+}
+
+fn substitute_plan_literals(
+    plan: &Plan,
+    old: &[CapturedLiteral],
+    new: &[CapturedLiteral],
+) -> Option<Plan> {
+    if old.len() != new.len() || old.is_empty() {
+        return None;
+    }
+    let mut cloned = plan.clone();
+    let mut idx = 0usize;
+    if !substitute_plan_consts(&mut cloned, old, new, &mut idx) {
+        return None;
+    }
+    if idx != old.len() {
+        return None;
+    }
+    Some(cloned)
+}
+
+fn substitute_plan_consts(
+    plan: &mut Plan,
+    old: &[CapturedLiteral],
+    new: &[CapturedLiteral],
+    idx: &mut usize,
+) -> bool {
+    match plan {
+        Plan::SeqScan(scan) => {
+            if let Some(filter) = &mut scan.filter {
+                return substitute_expr_consts(filter, old, new, idx);
+            }
+            true
+        }
+        Plan::IndexScan(scan) => {
+            for cond in &mut scan.index_cond {
+                if !substitute_expr_consts(cond, old, new, idx) {
+                    return false;
+                }
+            }
+            if let Some(filter) = &mut scan.filter {
+                if !substitute_expr_consts(filter, old, new, idx) {
+                    return false;
+                }
+            }
+            true
+        }
+        Plan::IndexOnlyScan(scan) => {
+            for cond in &mut scan.index_cond {
+                if !substitute_expr_consts(cond, old, new, idx) {
+                    return false;
+                }
+            }
+            if let Some(filter) = &mut scan.filter {
+                if !substitute_expr_consts(filter, old, new, idx) {
+                    return false;
+                }
+            }
+            true
+        }
+        Plan::BitmapIndexScan(scan) => {
+            for cond in &mut scan.index_cond {
+                if !substitute_expr_consts(cond, old, new, idx) {
+                    return false;
+                }
+            }
+            true
+        }
+        Plan::BitmapHeapScan(scan) => {
+            if !substitute_plan_consts(&mut scan.input, old, new, idx) {
+                return false;
+            }
+            if let Some(recheck) = &mut scan.recheck_cond {
+                if !substitute_expr_consts(recheck, old, new, idx) {
+                    return false;
+                }
+            }
+            if let Some(filter) = &mut scan.filter {
+                if !substitute_expr_consts(filter, old, new, idx) {
+                    return false;
+                }
+            }
+            true
+        }
+        Plan::Filter(node) => {
+            if !substitute_expr_consts(&mut node.predicate, old, new, idx) {
+                return false;
+            }
+            substitute_plan_consts(&mut node.input, old, new, idx)
+        }
+        Plan::Project(node) => {
+            for item in &mut node.target_list {
+                if !substitute_expr_consts(&mut item.expr, old, new, idx) {
+                    return false;
+                }
+            }
+            substitute_plan_consts(&mut node.input, old, new, idx)
+        }
+        Plan::Result(node) => {
+            if let Some(filter) = &mut node.filter {
+                if !substitute_expr_consts(filter, old, new, idx) {
+                    return false;
+                }
+            }
+            for item in &mut node.target_list {
+                if !substitute_expr_consts(&mut item.expr, old, new, idx) {
+                    return false;
+                }
+            }
+            true
+        }
+        Plan::Limit(node) => substitute_plan_consts(&mut node.input, old, new, idx),
+        Plan::Sort(node) => substitute_plan_consts(&mut node.input, old, new, idx),
+        Plan::Unique(node) => substitute_plan_consts(&mut node.input, old, new, idx),
+        // Conservative fallback: unknown/complex plan shapes are not substituted.
+        _ => false,
+    }
+}
+
+fn substitute_expr_consts(
+    expr: &mut rusty_planner::query::Expr,
+    old: &[CapturedLiteral],
+    new: &[CapturedLiteral],
+    idx: &mut usize,
+) -> bool {
+    use rusty_planner::query::Expr as PExpr;
+    match expr {
+        PExpr::Const(c) => {
+            let Some(expected) = old.get(*idx) else {
+                return false;
+            };
+            let Some(expected_val) = ast_literal_to_const_value(&expected.literal) else {
+                return false;
+            };
+            if c.value != expected_val {
+                return false;
+            }
+            let Some(new_val) = ast_literal_to_const_value(&new[*idx].literal) else {
+                return false;
+            };
+            c.value = new_val;
+            *idx += 1;
+            true
+        }
+        PExpr::Var(_) | PExpr::Param(_) => true,
+        PExpr::Op { left, right, .. } => {
+            substitute_expr_consts(left, old, new, idx)
+                && substitute_expr_consts(right, old, new, idx)
+        }
+        PExpr::Unary { expr: inner, .. }
+        | PExpr::Not(inner)
+        | PExpr::Cast { expr: inner, .. } => substitute_expr_consts(inner, old, new, idx),
+        PExpr::Bool { args, .. } => {
+            for arg in args {
+                if !substitute_expr_consts(arg, old, new, idx) {
+                    return false;
+                }
+            }
+            true
+        }
+        PExpr::IsNull { expr: inner, .. } | PExpr::IsBool { expr: inner, .. } => {
+            substitute_expr_consts(inner, old, new, idx)
+        }
+        PExpr::IsDistinctFrom { left, right, .. } | PExpr::NullIf { left, right, .. } => {
+            substitute_expr_consts(left, old, new, idx)
+                && substitute_expr_consts(right, old, new, idx)
+        }
+        PExpr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            substitute_expr_consts(inner, old, new, idx)
+                && substitute_expr_consts(low, old, new, idx)
+                && substitute_expr_consts(high, old, new, idx)
+        }
+        PExpr::InList { expr: inner, list, .. } => {
+            if !substitute_expr_consts(inner, old, new, idx) {
+                return false;
+            }
+            for item in list {
+                if !substitute_expr_consts(item, old, new, idx) {
+                    return false;
+                }
+            }
+            true
+        }
+        PExpr::Like {
+            expr: inner,
+            pattern,
+            escape,
+            ..
+        } => {
+            substitute_expr_consts(inner, old, new, idx)
+                && substitute_expr_consts(pattern, old, new, idx)
+                && escape
+                    .as_mut()
+                    .map_or(true, |e| substitute_expr_consts(e, old, new, idx))
+        }
+        PExpr::Coalesce { args, .. }
+        | PExpr::Greatest { args, .. }
+        | PExpr::Least { args, .. } => {
+            for item in args {
+                if !substitute_expr_consts(item, old, new, idx) {
+                    return false;
+                }
+            }
+            true
+        }
+        // Unknown expr kinds: safe fallback.
         _ => false,
     }
 }
@@ -11358,21 +11791,50 @@ impl EngineInner {
 
     /// Plans a statement with the session's indexes visible to the planner.
     fn plan(&self, statement: &Statement, session_id: i32) -> Result<Plan, DbError> {
-        let cache_key = if plan_cacheable(statement) {
-            Some(PlanCacheKey {
-                statement: format!("{statement:?}"),
-                session_id,
-                search_path: self.catalog.search_path().join(","),
-            })
+        let (cache_key, literal_shape) = if plan_cacheable(statement) {
+            let search_path = self.catalog.search_path().join(",");
+            if let Some((shape, literals)) = simple_point_select_shape(statement) {
+                (
+                    Some(PlanCacheKey {
+                        statement: shape,
+                        session_id,
+                        search_path,
+                    }),
+                    Some(literals),
+                )
+            } else {
+                (
+                    Some(PlanCacheKey {
+                        statement: format!("{statement:?}"),
+                        session_id,
+                        search_path,
+                    }),
+                    None,
+                )
+            }
         } else {
-            None
+            (None, None)
         };
         if let Some(key) = &cache_key {
             let cached = self.plan_cache.borrow_mut().get(key);
-            if let Some(plan) = cached {
-                return Ok(plan);
+            if let Some(cached) = cached {
+                if let Some(new_literals) = &literal_shape {
+                    if !cached.literals.is_empty() {
+                        if let Some(plan) =
+                            substitute_plan_literals(&cached.plan, &cached.literals, new_literals)
+                        {
+                            return Ok(plan);
+                        }
+                        // Substitution failed; fall through to a fresh plan.
+                    } else {
+                        return Ok(cached.plan);
+                    }
+                } else {
+                    return Ok(cached.plan);
+                }
+            } else {
+                self.plan_cache.borrow_mut().record_miss();
             }
-            self.plan_cache.borrow_mut().record_miss();
         }
         let expanded = self.expand_statement_views(statement)?;
         let mut rewritten = self.rewrite_introspection_statement(&expanded);
@@ -11408,7 +11870,13 @@ impl EngineInner {
             .plan(&query)
             .map_err(planner_error)?;
         if let Some(key) = cache_key {
-            self.plan_cache.borrow_mut().insert(key, plan.clone());
+            self.plan_cache.borrow_mut().insert(
+                key,
+                CachedPlan {
+                    plan: plan.clone(),
+                    literals: literal_shape.unwrap_or_default(),
+                },
+            );
         }
         Ok(plan)
     }
