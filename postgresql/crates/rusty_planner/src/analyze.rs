@@ -5130,7 +5130,16 @@ fn analyze_function(
 
     // Scalar functions.
     let mut args = Vec::new();
-    for arg in &call.args {
+    for (index, arg) in call.args.iter().enumerate() {
+        if call.variadic
+            && index + 1 == call.args.len()
+            && let rusty_sql::ast::ExprKind::Array(elements) = &arg.expr().kind
+        {
+            for element in elements {
+                args.push(analyze_expr(element, ctx, allow_aggregates)?);
+            }
+            continue;
+        }
         args.push(analyze_expr(arg.expr(), ctx, allow_aggregates)?);
     }
     if call.star {

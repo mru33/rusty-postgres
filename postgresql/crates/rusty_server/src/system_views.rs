@@ -1044,7 +1044,7 @@ pub(crate) fn pg_prepared_xacts_rows(
 
 /// Builds the rows of `pg_available_extensions` from the built-in extension
 /// definitions and the installed extension metadata.
-fn pg_available_extensions_rows(ddl: &DdlState) -> Vec<Vec<Datum>> {
+pub(crate) fn pg_available_extensions_rows(ddl: &DdlState) -> Vec<Vec<Datum>> {
     crate::extension::BUILTIN_EXTENSIONS
         .iter()
         .map(|extension| {
@@ -1258,7 +1258,7 @@ fn prefix_netmask(address: &str, prefix: u32) -> String {
 }
 
 /// Builds the rows of `pg_hba_file_rules` from `pg_hba.conf`.
-fn pg_hba_file_rules_rows() -> Vec<Vec<Datum>> {
+pub(crate) fn pg_hba_file_rules_rows() -> Vec<Vec<Datum>> {
     let Some(path) = hba_file_path() else {
         return Vec::new();
     };
@@ -1343,7 +1343,7 @@ fn pg_hba_file_rules_rows() -> Vec<Vec<Datum>> {
 }
 
 /// Builds the rows of `pg_ident_file_mappings` from `pg_ident.conf`.
-fn pg_ident_file_mappings_rows() -> Vec<Vec<Datum>> {
+pub(crate) fn pg_ident_file_mappings_rows() -> Vec<Vec<Datum>> {
     let Some(path) = ident_file_path() else {
         return Vec::new();
     };

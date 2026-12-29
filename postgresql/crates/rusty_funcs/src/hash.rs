@@ -959,6 +959,11 @@ fn hash_datum_64(value: &Datum, seed: u64) -> Result<u64, FuncError> {
     }
 }
 
+/// Extended 64-bit hash of one datum, used by hash partitioning.
+pub(crate) fn hash_datum_extended(value: &Datum, seed: u64) -> Result<u64, FuncError> {
+    hash_datum_64(value, seed)
+}
+
 // ---------------------------------------------------------------------------
 // Range and multirange hashing
 // ---------------------------------------------------------------------------

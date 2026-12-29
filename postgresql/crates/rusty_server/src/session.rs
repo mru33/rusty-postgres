@@ -3692,7 +3692,7 @@ fn select_uses_json_record_function(select: &rusty_sql::ast::SelectStmt) -> bool
 fn select_uses_stat_helper(select: &rusty_sql::ast::SelectStmt) -> bool {
     use rusty_sql::ast::{ExprKind, Statement};
 
-    const NAMES: [&str; 47] = [
+    const NAMES: [&str; 61] = [
         "pg_stat_reset",
         "pg_stat_reset_single_table_counters",
         "pg_stat_reset_single_function_counters",
@@ -3740,6 +3740,20 @@ fn select_uses_stat_helper(select: &rusty_sql::ast::SelectStmt) -> bool {
         "pg_show_all_file_settings",
         "pg_xact_commit_timestamp",
         "pg_xact_commit_timestamp_origin",
+        "pg_available_extensions",
+        "pg_hba_file_rules",
+        "pg_ident_file_mappings",
+        "pg_tablespace_databases",
+        "pg_nextoid",
+        "satisfies_hash_partition",
+        "postgresql_fdw_validator",
+        "fmgr_sql_validator",
+        "fmgr_internal_validator",
+        "fmgr_c_validator",
+        "amvalidate",
+        "pg_available_wal_summaries",
+        "pg_wal_summary_contents",
+        "pg_get_wal_summarizer_state",
     ];
     let mut probe = Statement::Select(select.clone());
     let mut found = false;
