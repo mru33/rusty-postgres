@@ -3759,7 +3759,13 @@ fn analyze_expr(
         ExprKind::NullIf { left, right } => {
             let left = analyze_expr(left, ctx, allow_aggregates)?;
             let right = analyze_expr(right, ctx, allow_aggregates)?;
-            let (left, right, result_type) = coerce_pair(left, right, position(expr.span))?;
+            let (left, right, mut result_type) = coerce_pair(left, right, position(expr.span))?;
+            if result_type == OID_UNKNOWN {
+                // PostgreSQL resolves NULLIF(NULL,NULL) to text.
+                result_type = OID_TEXT;
+            }
+            let left = coerce_to(left, result_type, position(expr.span))?;
+            let right = coerce_to(right, result_type, position(expr.span))?;
             Ok(Expr::NullIf {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -4383,7 +4389,13 @@ fn common_type_of(exprs: &[Expr], span: Span) -> Result<u32, PlannerError> {
                 position: position(span),
             })?;
     }
-    Ok(common)
+    if common == OID_UNKNOWN {
+        // PostgreSQL resolves an all-unknown result (e.g. COALESCE(NULL,NULL))
+        // to text.
+        Ok(OID_TEXT)
+    } else {
+        Ok(common)
+    }
 }
 
 fn analyze_case(
@@ -4395,24 +4407,52 @@ fn analyze_case(
         Some(operand) => Some(analyze_expr(operand, ctx, allow_aggregates)?),
         None => None,
     };
-    let mut whens = Vec::with_capacity(case.whens.len());
+    let mut raw_whens = Vec::with_capacity(case.whens.len());
     for when in &case.whens {
         let condition = analyze_expr(&when.condition, ctx, allow_aggregates)?;
-        let condition = match &operand {
-            Some(operand) => {
-                let (_, condition, _) =
-                    coerce_pair(operand.clone(), condition, position(when.span))?;
-                condition
-            }
-            None => analyze_boolean(condition, when.condition.span, "CASE/WHEN")?,
-        };
         let result = analyze_expr(&when.result, ctx, allow_aggregates)?;
-        whens.push((condition, result));
+        raw_whens.push((condition, result, when.span));
     }
     let else_result = match &case.else_result {
         Some(else_result) => Some(analyze_expr(else_result, ctx, allow_aggregates)?),
         None => None,
     };
+
+    // Simple CASE (CASE x WHEN y ...) compares the operand against each WHEN
+    // value. PostgreSQL resolves a single common type across the operand and
+    // all WHEN values, then coerces all of them to it.
+    let operand = match operand {
+        Some(operand) => {
+            let mut cmp_type = operand.expr_type();
+            for (condition, _, span) in &raw_whens {
+                cmp_type = common_type(cmp_type, condition.expr_type()).ok_or_else(|| {
+                    PlannerError::TypeMismatch {
+                        message: format!(
+                            "CASE types {} and {} cannot be matched",
+                            type_name(cmp_type),
+                            type_name(condition.expr_type())
+                        ),
+                        position: position(*span),
+                    }
+                })?;
+            }
+            if cmp_type == OID_UNKNOWN {
+                cmp_type = OID_TEXT;
+            }
+            Some(coerce_to(operand, cmp_type, None)?)
+        }
+        None => None,
+    };
+
+    let mut whens = Vec::with_capacity(raw_whens.len());
+    for (condition, result, span) in raw_whens {
+        let condition = match &operand {
+            Some(operand) => coerce_to(condition, operand.expr_type(), position(span))?,
+            None => analyze_boolean(condition, span, "CASE/WHEN")?,
+        };
+        whens.push((condition, result));
+    }
+
     let mut result_type = OID_UNKNOWN;
     for (_, result) in &whens {
         result_type = common_type(result_type, result.expr_type()).ok_or_else(|| {
@@ -4438,6 +4478,11 @@ fn analyze_case(
             }
         })?;
     }
+    if result_type == OID_UNKNOWN {
+        // PostgreSQL resolves an all-unknown CASE result to text.
+        result_type = OID_TEXT;
+    }
+
     let whens = whens
         .into_iter()
         .map(|(condition, result)| Ok((condition, coerce_to(result, result_type, None)?)))
@@ -9336,5 +9381,43 @@ mod tests {
             err.to_string()
                 .starts_with("invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
         );
+    }
+
+    #[test]
+    fn coalesce_all_nulls_resolves_to_text() {
+        let catalog = catalog();
+        let query = select(&catalog, "SELECT COALESCE(NULL, NULL)");
+        assert_eq!(query.target_list[0].expr.expr_type(), OID_TEXT);
+    }
+
+    #[test]
+    fn nullif_all_nulls_resolves_to_text() {
+        let catalog = catalog();
+        let query = select(&catalog, "SELECT NULLIF(NULL, NULL)");
+        assert_eq!(query.target_list[0].expr.expr_type(), OID_TEXT);
+    }
+
+    #[test]
+    fn case_all_null_results_resolve_to_text() {
+        let catalog = catalog();
+        let query = select(&catalog, "SELECT CASE WHEN true THEN NULL ELSE NULL END");
+        assert_eq!(query.target_list[0].expr.expr_type(), OID_TEXT);
+    }
+
+    #[test]
+    fn simple_case_coerces_operand_to_common_type() {
+        let catalog = catalog();
+        let query = select(
+            &catalog,
+            "SELECT CASE 1::smallint WHEN 1::integer THEN 'ok' ELSE 'bad' END",
+        );
+        match &query.target_list[0].expr {
+            Expr::Case { operand, whens, .. } => {
+                let operand = operand.as_ref().expect("simple CASE operand");
+                assert_eq!(operand.expr_type(), OID_INT4);
+                assert_eq!(whens[0].0.expr_type(), OID_INT4);
+            }
+            other => panic!("expected CASE, got {other:?}"),
+        }
     }
 }
