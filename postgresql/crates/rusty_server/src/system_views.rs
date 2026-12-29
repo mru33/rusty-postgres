@@ -14,7 +14,7 @@ use rusty_catalog::{
 };
 use rusty_types::Datum;
 use rusty_types::catalog::{RegProc, RegType, Xid};
-use rusty_types::datetime::TimestampTz;
+use rusty_types::datetime::{Interval, TimestampTz};
 use rusty_types::oid;
 
 use crate::ddl::DdlState;
@@ -35,6 +35,13 @@ const PG_STATS_OID: u32 = 13_411;
 const PG_PREPARED_XACTS_OID: u32 = 13_412;
 const PG_AVAILABLE_EXTENSIONS_OID: u32 = 13_413;
 const PG_EVENT_TRIGGER_OID: u32 = 13_414;
+const PG_CONFIG_OID: u32 = 13_420;
+const PG_PREPARED_STATEMENTS_OID: u32 = 13_421;
+const PG_TIMEZONE_NAMES_OID: u32 = 13_422;
+const PG_TIMEZONE_ABBREVS_OID: u32 = 13_423;
+const PG_CURSORS_OID: u32 = 13_424;
+const PG_HBA_FILE_RULES_OID: u32 = 13_425;
+const PG_IDENT_FILE_MAPPINGS_OID: u32 = 13_426;
 
 /// One column of a virtual catalog view.
 struct ViewColumn {
@@ -231,6 +238,68 @@ const PG_EVENT_TRIGGER_COLUMNS: &[ViewColumn] = &[
     column("evttags", oid::OID_TEXT_ARRAY),
 ];
 
+const PG_CONFIG_COLUMNS: &[ViewColumn] = &[
+    column("name", oid::OID_TEXT),
+    column("setting", oid::OID_TEXT),
+];
+
+const PG_PREPARED_STATEMENTS_COLUMNS: &[ViewColumn] = &[
+    column("name", oid::OID_TEXT),
+    column("statement", oid::OID_TEXT),
+    column("prepare_time", oid::OID_TIMESTAMPTZ),
+    column("parameter_types", oid::OID_TEXT_ARRAY),
+    column("result_types", oid::OID_TEXT_ARRAY),
+    column("from_sql", oid::OID_BOOL),
+    column("generic_plans", oid::OID_INT8),
+    column("custom_plans", oid::OID_INT8),
+];
+
+const PG_TIMEZONE_NAMES_COLUMNS: &[ViewColumn] = &[
+    column("name", oid::OID_TEXT),
+    column("abbrev", oid::OID_TEXT),
+    column("utc_offset", oid::OID_INTERVAL),
+    column("is_dst", oid::OID_BOOL),
+];
+
+const PG_TIMEZONE_ABBREVS_COLUMNS: &[ViewColumn] = &[
+    column("abbrev", oid::OID_TEXT),
+    column("utc_offset", oid::OID_INTERVAL),
+    column("is_dst", oid::OID_BOOL),
+];
+
+const PG_CURSORS_COLUMNS: &[ViewColumn] = &[
+    column("name", oid::OID_TEXT),
+    column("statement", oid::OID_TEXT),
+    column("is_holdable", oid::OID_BOOL),
+    column("is_binary", oid::OID_BOOL),
+    column("is_scrollable", oid::OID_BOOL),
+    column("creation_time", oid::OID_TIMESTAMPTZ),
+];
+
+const PG_HBA_FILE_RULES_COLUMNS: &[ViewColumn] = &[
+    column("rule_number", oid::OID_INT4),
+    column("file_name", oid::OID_TEXT),
+    column("line_number", oid::OID_INT4),
+    column("type", oid::OID_TEXT),
+    column("database", oid::OID_TEXT_ARRAY),
+    column("user_name", oid::OID_TEXT_ARRAY),
+    column("address", oid::OID_TEXT),
+    column("netmask", oid::OID_TEXT),
+    column("auth_method", oid::OID_TEXT),
+    column("options", oid::OID_TEXT_ARRAY),
+    column("error", oid::OID_TEXT),
+];
+
+const PG_IDENT_FILE_MAPPINGS_COLUMNS: &[ViewColumn] = &[
+    column("map_number", oid::OID_INT4),
+    column("file_name", oid::OID_TEXT),
+    column("line_number", oid::OID_INT4),
+    column("map_name", oid::OID_TEXT),
+    column("sys_name", oid::OID_TEXT),
+    column("pg_username", oid::OID_TEXT),
+    column("error", oid::OID_TEXT),
+];
+
 /// PostgreSQL 18's complete set of operator names, used to pick operator
 /// function definitions out of the built-in registry.
 const PG18_OPERATOR_NAMES: &[&str] = &[
@@ -316,6 +385,41 @@ const VIEW_RELATIONS: &[ViewRelation] = &[
         oid: PG_EVENT_TRIGGER_OID,
         name: "pg_event_trigger",
         columns: PG_EVENT_TRIGGER_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_CONFIG_OID,
+        name: "pg_config",
+        columns: PG_CONFIG_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_PREPARED_STATEMENTS_OID,
+        name: "pg_prepared_statements",
+        columns: PG_PREPARED_STATEMENTS_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_TIMEZONE_NAMES_OID,
+        name: "pg_timezone_names",
+        columns: PG_TIMEZONE_NAMES_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_TIMEZONE_ABBREVS_OID,
+        name: "pg_timezone_abbrevs",
+        columns: PG_TIMEZONE_ABBREVS_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_CURSORS_OID,
+        name: "pg_cursors",
+        columns: PG_CURSORS_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_HBA_FILE_RULES_OID,
+        name: "pg_hba_file_rules",
+        columns: PG_HBA_FILE_RULES_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_IDENT_FILE_MAPPINGS_OID,
+        name: "pg_ident_file_mappings",
+        columns: PG_IDENT_FILE_MAPPINGS_COLUMNS,
     },
 ];
 
@@ -818,6 +922,11 @@ fn pg_stats_rows(catalog: &Catalog, ddl: &DdlState) -> Vec<Vec<Datum>> {
     entries.into_iter().map(|entry| entry.3).collect()
 }
 
+/// Converts an optional text field into a text datum or NULL.
+fn optional_text_datum(value: Option<String>) -> Datum {
+    value.map_or(Datum::Null, Datum::Text)
+}
+
 /// Converts seconds since the Unix epoch to a `timestamptz` datum.
 fn timestamp_datum(seconds: u64) -> Datum {
     const POSTGRES_EPOCH_UNIX_SECS: i64 = 946_684_800;
@@ -919,6 +1028,299 @@ fn pg_event_trigger_rows(ddl: &DdlState) -> Vec<Vec<Datum>> {
             ]
         })
         .collect()
+}
+
+/// Builds the rows of `pg_config`.
+fn pg_config_rows() -> Vec<Vec<Datum>> {
+    rusty_funcs::server_config_entries()
+        .into_iter()
+        .map(|entry| vec![Datum::Text(entry.name), Datum::Text(entry.setting)])
+        .collect()
+}
+
+/// Builds the rows of `pg_prepared_statements`.
+fn pg_prepared_statements_rows(context: Option<&rusty_funcs::SessionContext>) -> Vec<Vec<Datum>> {
+    let Some(context) = context else {
+        return Vec::new();
+    };
+    context
+        .prepared_statements
+        .iter()
+        .map(|entry| {
+            vec![
+                Datum::Text(entry.name.clone()),
+                Datum::Text(entry.statement.clone()),
+                timestamp_datum(entry.prepare_time),
+                Datum::Array(
+                    entry
+                        .parameter_types
+                        .iter()
+                        .cloned()
+                        .map(Datum::Text)
+                        .collect(),
+                ),
+                entry.result_types.as_ref().map_or(Datum::Null, |types| {
+                    Datum::Array(types.iter().cloned().map(Datum::Text).collect())
+                }),
+                Datum::Bool(entry.from_sql),
+                Datum::Int8(entry.generic_plans),
+                Datum::Int8(entry.custom_plans),
+            ]
+        })
+        .collect()
+}
+
+/// Builds the rows of `pg_timezone_names`.
+fn pg_timezone_names_rows() -> Vec<Vec<Datum>> {
+    rusty_funcs::timezone_names()
+        .into_iter()
+        .map(|entry| {
+            vec![
+                Datum::Text(entry.name),
+                Datum::Text(entry.abbrev),
+                Datum::Interval(Interval::new(
+                    0,
+                    0,
+                    i64::from(entry.utc_offset).saturating_mul(1_000_000),
+                )),
+                Datum::Bool(entry.is_dst),
+            ]
+        })
+        .collect()
+}
+
+/// Builds the rows of `pg_timezone_abbrevs`.
+fn pg_timezone_abbrevs_rows() -> Vec<Vec<Datum>> {
+    rusty_funcs::timezone_abbrevs()
+        .into_iter()
+        .map(|entry| {
+            vec![
+                Datum::Text(entry.abbrev),
+                Datum::Interval(Interval::new(
+                    0,
+                    0,
+                    i64::from(entry.utc_offset).saturating_mul(1_000_000),
+                )),
+                Datum::Bool(entry.is_dst),
+            ]
+        })
+        .collect()
+}
+
+/// Builds the rows of `pg_cursors`.
+fn pg_cursors_rows(context: Option<&rusty_funcs::SessionContext>) -> Vec<Vec<Datum>> {
+    let Some(context) = context else {
+        return Vec::new();
+    };
+    context
+        .cursors
+        .iter()
+        .map(|entry| {
+            vec![
+                Datum::Text(entry.name.clone()),
+                Datum::Text(entry.statement.clone()),
+                Datum::Bool(entry.is_holdable),
+                Datum::Bool(entry.is_binary),
+                Datum::Bool(entry.is_scrollable),
+                timestamp_datum(entry.creation_time),
+            ]
+        })
+        .collect()
+}
+
+/// Returns the configured `hba_file` path, or `PGDATA/pg_hba.conf`.
+fn hba_file_path() -> Option<std::path::PathBuf> {
+    let configured = rusty_funcs::session_context()
+        .and_then(|context| context.setting("hba_file").map(str::to_owned))
+        .filter(|value| !value.is_empty());
+    match configured {
+        Some(path) => Some(std::path::PathBuf::from(path)),
+        None => rusty_funcs::data_directory().map(|dir| {
+            std::path::Path::new(&dir).join("pg_hba.conf")
+        }),
+    }
+}
+
+/// Returns the path of `PGDATA/pg_ident.conf`.
+fn ident_file_path() -> Option<std::path::PathBuf> {
+    rusty_funcs::data_directory()
+        .map(|dir| std::path::Path::new(&dir).join("pg_ident.conf"))
+}
+
+/// Splits a comma-separated HBA name list into a text array datum.
+fn hba_name_list(field: &str) -> Datum {
+    Datum::Array(
+        field
+            .split(',')
+            .map(|part| Datum::Text(part.trim().to_owned()))
+            .collect(),
+    )
+}
+
+/// Converts a CIDR prefix length to a printable netmask.
+fn prefix_netmask(address: &str, prefix: u32) -> String {
+    if address.contains(':') {
+        let mut groups = [0u16; 8];
+        let mut remaining = prefix;
+        for group in &mut groups {
+            if remaining >= 16 {
+                *group = 0xffff;
+                remaining -= 16;
+            } else if remaining > 0 {
+                *group = 0xffffu16 << (16 - remaining);
+                remaining = 0;
+            }
+        }
+        groups
+            .iter()
+            .map(|group| format!("{group:x}"))
+            .collect::<Vec<_>>()
+            .join(":")
+    } else if prefix >= 32 {
+        "255.255.255.255".to_owned()
+    } else if prefix == 0 {
+        "0.0.0.0".to_owned()
+    } else {
+        let mask = u32::MAX << (32 - prefix);
+        format!(
+            "{}.{}.{}.{}",
+            mask >> 24,
+            (mask >> 16) & 0xff,
+            (mask >> 8) & 0xff,
+            mask & 0xff
+        )
+    }
+}
+
+/// Builds the rows of `pg_hba_file_rules` from `pg_hba.conf`.
+fn pg_hba_file_rules_rows() -> Vec<Vec<Datum>> {
+    let Some(path) = hba_file_path() else {
+        return Vec::new();
+    };
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let file_name = path.to_string_lossy().into_owned();
+    let mut rows = Vec::new();
+    let mut rule_number = 0i32;
+    for (index, raw) in contents.lines().enumerate() {
+        let stripped = raw.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        rule_number += 1;
+        let line_number = i32::try_from(index + 1).unwrap_or(i32::MAX);
+        let fields: Vec<&str> = stripped.split_whitespace().collect();
+        let kind = fields[0].to_ascii_lowercase();
+        let mut database = Datum::Null;
+        let mut user_name = Datum::Null;
+        let mut address = Datum::Null;
+        let mut netmask = Datum::Null;
+        let mut auth_method = Datum::Null;
+        let mut options = Datum::Null;
+        let mut error = Datum::Null;
+        if kind == "local" && fields.len() >= 4 {
+            database = hba_name_list(fields[1]);
+            user_name = hba_name_list(fields[2]);
+            auth_method = Datum::Text(fields[3].to_owned());
+            if fields.len() > 4 {
+                options = Datum::Array(
+                    fields[4..]
+                        .iter()
+                        .map(|value| Datum::Text((*value).to_owned()))
+                        .collect(),
+                );
+            }
+        } else if matches!(kind.as_str(), "host" | "hostssl" | "hostnossl") && fields.len() >= 5 {
+            database = hba_name_list(fields[1]);
+            user_name = hba_name_list(fields[2]);
+            let (addr, mask) = match fields[3].split_once('/') {
+                Some((addr, prefix)) => {
+                    let prefix = prefix.parse::<u32>().ok();
+                    (
+                        addr.to_owned(),
+                        prefix.map(|prefix| prefix_netmask(addr, prefix)),
+                    )
+                }
+                None => (fields[3].to_owned(), None),
+            };
+            address = Datum::Text(addr);
+            netmask = mask.map_or(Datum::Null, Datum::Text);
+            auth_method = Datum::Text(fields[4].to_owned());
+            if fields.len() > 5 {
+                options = Datum::Array(
+                    fields[5..]
+                        .iter()
+                        .map(|value| Datum::Text((*value).to_owned()))
+                        .collect(),
+                );
+            }
+        } else {
+            error = Datum::Text(format!(
+                "invalid pg_hba.conf line {line_number}: expected TYPE DATABASE USER ADDRESS METHOD"
+            ));
+        }
+        rows.push(vec![
+            Datum::Int4(rule_number),
+            Datum::Text(file_name.clone()),
+            Datum::Int4(line_number),
+            Datum::Text(kind),
+            database,
+            user_name,
+            address,
+            netmask,
+            auth_method,
+            options,
+            error,
+        ]);
+    }
+    rows
+}
+
+/// Builds the rows of `pg_ident_file_mappings` from `pg_ident.conf`.
+fn pg_ident_file_mappings_rows() -> Vec<Vec<Datum>> {
+    let Some(path) = ident_file_path() else {
+        return Vec::new();
+    };
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let file_name = path.to_string_lossy().into_owned();
+    let mut rows = Vec::new();
+    let mut map_number = 0i32;
+    for (index, raw) in contents.lines().enumerate() {
+        let stripped = raw.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        map_number += 1;
+        let line_number = i32::try_from(index + 1).unwrap_or(i32::MAX);
+        let fields: Vec<&str> = stripped.split_whitespace().collect();
+        if fields.len() < 3 {
+            rows.push(vec![
+                Datum::Int4(map_number),
+                Datum::Text(file_name.clone()),
+                Datum::Int4(line_number),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Text(format!(
+                    "invalid pg_ident.conf line {line_number}: expected MAPNAME SYSTEM-USERNAME PG-USERNAME"
+                )),
+            ]);
+        } else {
+            rows.push(vec![
+                Datum::Int4(map_number),
+                Datum::Text(file_name.clone()),
+                Datum::Int4(line_number),
+                Datum::Text(fields[0].to_owned()),
+                Datum::Text(fields[1].to_owned()),
+                Datum::Text(fields[2].to_owned()),
+                Datum::Null,
+            ]);
+        }
+    }
+    rows
 }
 
 /// Generates the rows of every virtual `pg_catalog` view.
@@ -1081,35 +1483,67 @@ pub(crate) fn rows(
         .map(|def| def.name.to_owned())
         .collect();
     setting_names.extend(session_settings.keys().cloned());
-    let settings_rows = setting_names
-        .into_iter()
-        .map(|name| {
-            let setting = session_settings
-                .get(&name)
-                .cloned()
-                .or_else(|| guc_definition(&name).map(|def| def.default_value.to_owned()))
-                .unwrap_or_default();
-            vec![
-                Datum::Text(name),
-                Datum::Text(setting.clone()),
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
-                Datum::Text("user".to_owned()),
-                Datum::Text("string".to_owned()),
-                Datum::Text("default".to_owned()),
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
-                Datum::Text(setting.clone()),
-                Datum::Text(setting),
-                Datum::Null,
-                Datum::Null,
-                Datum::Bool(false),
-            ]
-        })
-        .collect();
+    let setting_details = rusty_funcs::session_setting_details();
+    let settings_rows = if setting_details.is_empty() {
+        setting_names
+            .into_iter()
+            .map(|name| {
+                let setting = session_settings
+                    .get(&name)
+                    .cloned()
+                    .or_else(|| guc_definition(&name).map(|def| def.default_value.to_owned()))
+                    .unwrap_or_default();
+                vec![
+                    Datum::Text(name),
+                    Datum::Text(setting.clone()),
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Text("user".to_owned()),
+                    Datum::Text("string".to_owned()),
+                    Datum::Text("default".to_owned()),
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Text(setting.clone()),
+                    Datum::Text(setting),
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Bool(false),
+                ]
+            })
+            .collect()
+    } else {
+        setting_details
+            .into_iter()
+            .map(|detail| {
+                vec![
+                    Datum::Text(detail.name),
+                    Datum::Text(detail.setting),
+                    optional_text_datum(detail.unit),
+                    optional_text_datum(detail.category),
+                    optional_text_datum(detail.short_desc),
+                    optional_text_datum(detail.extra_desc),
+                    optional_text_datum(detail.context),
+                    optional_text_datum(detail.vartype),
+                    optional_text_datum(detail.source),
+                    optional_text_datum(detail.min_val),
+                    optional_text_datum(detail.max_val),
+                    detail.enumvals.map_or(Datum::Null, |values| {
+                        Datum::Array(values.into_iter().map(Datum::Text).collect())
+                    }),
+                    optional_text_datum(detail.boot_val),
+                    optional_text_datum(detail.reset_val),
+                    optional_text_datum(detail.sourcefile),
+                    detail
+                        .sourceline
+                        .map_or(Datum::Null, |line| Datum::Int4(line)),
+                    Datum::Bool(detail.pending_restart),
+                ]
+            })
+            .collect()
+    };
     out.insert(PG_SETTINGS_OID, settings_rows);
 
     let mut sequence_rows: Vec<(String, String, Vec<Datum>)> = Vec::new();
@@ -1162,5 +1596,19 @@ pub(crate) fn rows(
         pg_available_extensions_rows(ddl),
     );
     out.insert(PG_EVENT_TRIGGER_OID, pg_event_trigger_rows(ddl));
+    let session = rusty_funcs::session_context();
+    out.insert(PG_CONFIG_OID, pg_config_rows());
+    out.insert(
+        PG_PREPARED_STATEMENTS_OID,
+        pg_prepared_statements_rows(session.as_ref()),
+    );
+    out.insert(PG_TIMEZONE_NAMES_OID, pg_timezone_names_rows());
+    out.insert(PG_TIMEZONE_ABBREVS_OID, pg_timezone_abbrevs_rows());
+    out.insert(PG_CURSORS_OID, pg_cursors_rows(session.as_ref()));
+    out.insert(PG_HBA_FILE_RULES_OID, pg_hba_file_rules_rows());
+    out.insert(
+        PG_IDENT_FILE_MAPPINGS_OID,
+        pg_ident_file_mappings_rows(),
+    );
     out
 }

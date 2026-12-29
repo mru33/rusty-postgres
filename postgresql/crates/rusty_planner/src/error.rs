@@ -61,6 +61,8 @@ pub enum SqlState {
     /// `22P02`: malformed text representation, for example invalid JSON or a
     /// malformed literal cast.
     InvalidTextRepresentation,
+    /// `58P01`: a server-side file or directory could not be opened.
+    UndefinedFile,
     /// `22023`: a function argument value is invalid.
     InvalidParameterValue,
     /// `0A000`: the feature is not implemented by this planner.
@@ -88,6 +90,7 @@ impl SqlState {
             Self::UndefinedFunction => "42883",
             Self::WrongObjectType => "42809",
             Self::InvalidTextRepresentation => "22P02",
+            Self::UndefinedFile => "58P01",
             Self::InvalidParameterValue => "22023",
             Self::FeatureNotSupported => "0A000",
             Self::SyntaxError => "42601",
@@ -112,6 +115,7 @@ impl SqlState {
             Self::UndefinedFunction => "undefined_function",
             Self::WrongObjectType => "wrong_object_type",
             Self::InvalidTextRepresentation => "invalid_text_representation",
+            Self::UndefinedFile => "undefined_file",
             Self::InvalidParameterValue => "invalid_parameter_value",
             Self::FeatureNotSupported => "feature_not_supported",
             Self::SyntaxError => "syntax_error",

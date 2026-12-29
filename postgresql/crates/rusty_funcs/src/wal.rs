@@ -29,7 +29,7 @@ use crate::registry::Registry;
 const CURRENT_LSN: PgLsn = PgLsn(0x016B_6C50);
 
 /// Default WAL segment size in bytes (16 MiB), matching PostgreSQL.
-const WAL_SEGMENT_SIZE: u64 = 16 * 1024 * 1024;
+pub(crate) const WAL_SEGMENT_SIZE: u64 = 16 * 1024 * 1024;
 
 /// Number of WAL segments in a 4 GiB logical log.
 const XLOG_SEGMENTS_PER_LOG: u64 = 0x1_0000_0000 / WAL_SEGMENT_SIZE;

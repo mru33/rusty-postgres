@@ -17,6 +17,7 @@ use crate::function::{FunctionKind, Implementation, Volatility, WindowKind};
 use crate::geometry;
 use crate::hash;
 use crate::hooks;
+use crate::introspection;
 use crate::jsonb;
 use crate::jsonpath;
 use crate::keywords;
@@ -76,6 +77,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     misc::register(registry)?;
     crate::pg_catalog_intro::register(registry)?;
     wal::register(registry)?;
+    introspection::register(registry)?;
     session::register(registry)?;
     crate::snapshot::register(registry)?;
     advisory::register(registry)?;

@@ -98,10 +98,10 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
 }
 
 /// A parsed `xmin:xmax:xip1,xip2,...` snapshot.
-struct ParsedSnapshot {
-    xmin: u32,
-    xmax: u32,
-    xip: Vec<u32>,
+pub(crate) struct ParsedSnapshot {
+    pub(crate) xmin: u32,
+    pub(crate) xmax: u32,
+    pub(crate) xip: Vec<u32>,
 }
 
 /// Builds the invalid-syntax error for snapshot text.
@@ -112,7 +112,7 @@ fn invalid_snapshot(text: &str) -> FuncError {
 }
 
 /// Parses and validates snapshot text.
-fn parse_snapshot(text: &str) -> Result<ParsedSnapshot, FuncError> {
+pub(crate) fn parse_snapshot(text: &str) -> Result<ParsedSnapshot, FuncError> {
     let trimmed = text.trim();
     let mut parts = trimmed.split(':');
     let xmin_text = parts.next().ok_or_else(|| invalid_snapshot(text))?;

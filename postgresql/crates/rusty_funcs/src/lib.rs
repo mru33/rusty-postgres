@@ -123,6 +123,7 @@ mod geometry;
 mod hash;
 mod hooks;
 mod introspect;
+mod introspection;
 mod json_query;
 mod jsonb;
 mod jsonpath;
@@ -164,6 +165,16 @@ pub use cast::{cast, cast_with_typmod};
 pub use error::FuncError;
 pub use function::{FunctionDef, FunctionKind, Implementation, ScalarFn, Volatility, WindowKind};
 pub use introspect::{CatalogIntrospectData, catalog_introspect, set_catalog_introspect, set_catalog_introspect_provider};
+pub use introspection::{
+    AclExplodedItem, AclProvider, ConfigEntry, ControlCheckpointInfo, ControlInitInfo,
+    ControlRecoveryInfo, ControlSystemInfo, FileStat, TimezoneAbbrev, TimezoneName,
+    control_checkpoint_info, control_init_info, control_recovery_info, explode_acl,
+    interval_from_offset, prepared_statement_row, server_config_entries,
+    session_setting_details, set_acl_provider, setting_detail_row, split_walfile_name,
+    stat_file, timestamp_from_unix, timezone_abbrev_row, timezone_abbrevs,
+    timezone_abbrevs_zone, timezone_name_row, timezone_names, visible_in_snapshot,
+    wal_file_name_for,
+};
 pub use hooks::{
     DomainTypeResolver, EnumTypeResolver, RelationOidResolver, cast_to_domain,
     set_domain_type_resolver, set_enum_type_resolver, set_relation_oid_resolver,
@@ -180,8 +191,9 @@ pub use privilege::{
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};
 pub use sequence::{SequenceProvider, set_sequence_provider};
 pub use session_context::{
-    BackendControl, NotifyProvider, SessionContext, data_directory, is_cancelled, session_context,
-    set_cancel_flag, set_data_directory, set_session_context,
+    BackendControl, CursorInfo, NotifyProvider, PreparedStatementInfo, SessionContext, SettingDetail,
+    data_directory, is_cancelled, session_context, set_cancel_flag, set_data_directory,
+    set_session_context,
 };
 pub use snapshot::{
     TxidStatusProvider, current_snapshot_text, set_current_snapshot, set_txid_status_provider,
