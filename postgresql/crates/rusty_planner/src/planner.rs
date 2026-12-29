@@ -946,10 +946,15 @@ impl<'a> Planner<'a> {
 
     fn relation_stats(&self, rte: &RangeTblEntry) -> RelationStats {
         match self.catalog.relation_by_oid(rte.relation_oid) {
-            Ok(relation) => match self.catalog.relation_statistics(rte.relation_oid) {
-                Some(statistics) => RelationStats::from_statistics(relation, statistics),
-                None => RelationStats::placeholder(relation),
-            },
+            Ok(relation) => {
+                if relation.reltuples < 0.0 {
+                    return RelationStats::placeholder(relation);
+                }
+                match self.catalog.relation_statistics(rte.relation_oid) {
+                    Some(statistics) => RelationStats::from_statistics(relation, statistics),
+                    None => RelationStats::from_relation(relation),
+                }
+            }
             Err(_) => RelationStats::new(
                 crate::cost::DEFAULT_TABLE_PAGES,
                 crate::cost::DEFAULT_TABLE_TUPLES,

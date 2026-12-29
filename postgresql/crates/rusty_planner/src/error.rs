@@ -77,6 +77,9 @@ pub enum SqlState {
     ObjectInUse,
     /// `55000`: an object is not in a state that allows the operation.
     ObjectNotInPrerequisiteState,
+    /// `39P03`: an event trigger helper function was called outside the
+    /// matching event trigger event.
+    EventTriggerProtocolViolated,
 }
 
 impl SqlState {
@@ -106,6 +109,7 @@ impl SqlState {
             Self::InvalidName => "42602",
             Self::ObjectInUse => "55006",
             Self::ObjectNotInPrerequisiteState => "55000",
+            Self::EventTriggerProtocolViolated => "39P03",
         }
     }
 
@@ -135,6 +139,7 @@ impl SqlState {
             Self::InvalidName => "invalid_name",
             Self::ObjectInUse => "object_in_use",
             Self::ObjectNotInPrerequisiteState => "object_not_in_prerequisite_state",
+            Self::EventTriggerProtocolViolated => "event_trigger_protocol_violated",
         }
     }
 }

@@ -2800,6 +2800,7 @@ fn from_function_error(error: rusty_funcs::FuncError, position: Option<usize>) -
         "42602" => SqlState::InvalidName,
         "55006" => SqlState::ObjectInUse,
         "55000" => SqlState::ObjectNotInPrerequisiteState,
+        "39P03" => SqlState::EventTriggerProtocolViolated,
         "0A000" => SqlState::FeatureNotSupported,
         _ => SqlState::FeatureNotSupported,
     };

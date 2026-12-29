@@ -535,6 +535,10 @@ pub struct Relation {
     pub relpages: i32,
     /// Estimated number of live rows (`pg_class.reltuples`).
     pub reltuples: f32,
+    /// Estimated number of all-visible pages (`pg_class.relallvisible`).
+    pub relallvisible: i32,
+    /// Estimated number of all-frozen pages (`pg_class.relallfrozen`).
+    pub relallfrozen: i32,
 }
 
 impl Relation {
@@ -569,6 +573,8 @@ impl Relation {
             force_row_security: false,
             relpages: 0,
             reltuples: -1.0,
+            relallvisible: 0,
+            relallfrozen: 0,
         })
     }
 

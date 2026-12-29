@@ -190,6 +190,8 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("relforcerowsecurity", BOOL, true),
             col("relpages", INT4, true),
             col("reltuples", FLOAT4, true),
+            col("relallvisible", INT4, true),
+            col("relallfrozen", INT4, true),
         ],
     },
     SystemRelation {
@@ -1469,6 +1471,8 @@ impl CatalogRow {
                     Datum::Bool(relation.force_row_security),
                     Datum::Int4(relation.relpages),
                     Datum::Float4(relation.reltuples),
+                    Datum::Int4(relation.relallvisible),
+                    Datum::Int4(relation.relallfrozen),
                 ]
             }
             Self::Attribute {
@@ -1756,6 +1760,14 @@ impl CatalogRow {
                     None | Some(Datum::Null) => -1.0,
                     Some(Datum::Float4(value)) => *value,
                     Some(_) => return Err(field_error(relation, "reltuples", get(values, 16))),
+                };
+                entry.relallvisible = match values.get(17) {
+                    None | Some(Datum::Null) => 0,
+                    Some(_) => req_i32(values, 17, relation, "relallvisible")?,
+                };
+                entry.relallfrozen = match values.get(18) {
+                    None | Some(Datum::Null) => 0,
+                    Some(_) => req_i32(values, 18, relation, "relallfrozen")?,
                 };
                 Ok(Self::Relation(entry))
             }

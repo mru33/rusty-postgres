@@ -851,6 +851,9 @@ fn pg_policies_rows(catalog: &Catalog, ddl: &DdlState) -> Vec<Vec<Datum>> {
 
 /// Estimates the average stored width of a column from its statistics.
 fn estimated_width(column: &ColumnStatistics) -> i32 {
+    if let Some(width) = column.avg_width {
+        return width;
+    }
     let total_weight: f64 = column
         .common_values
         .iter()
@@ -972,7 +975,7 @@ fn pg_stats_rows(catalog: &Catalog, ddl: &DdlState) -> Vec<Vec<Datum>> {
                 mcv_values(column).map_or(Datum::Null, Datum::Text),
                 mcv_frequencies(column).map_or(Datum::Null, Datum::Text),
                 histogram_bounds(column).map_or(Datum::Null, Datum::Text),
-                Datum::Null,
+                column.correlation.map_or(Datum::Null, |value| Datum::Float4(value as f32)),
                 Datum::Null,
                 Datum::Null,
                 Datum::Null,

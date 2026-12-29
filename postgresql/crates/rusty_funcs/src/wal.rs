@@ -243,9 +243,14 @@ fn oid_like_arg(args: &[Datum], index: usize) -> Result<u32, FuncError> {
     }
 }
 
+/// The current WAL write position used by WAL position and backup functions.
+pub(crate) const fn current_wal_lsn() -> PgLsn {
+    CURRENT_LSN
+}
+
 /// `pg_current_wal_lsn()`: current WAL write position.
 fn pg_current_wal_lsn(_: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::PgLsn(CURRENT_LSN))
+    Ok(Datum::PgLsn(current_wal_lsn()))
 }
 
 /// `pg_current_wal_insert_lsn()`: current WAL insertion position.
