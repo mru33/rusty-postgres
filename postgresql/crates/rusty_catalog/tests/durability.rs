@@ -57,7 +57,7 @@ fn create_writes_header_and_bootstrap_rows() {
     assert_eq!(store.catalog().namespaces().count(), 4);
     assert_eq!(store.catalog().relations().count(), SYSTEM_RELATIONS.len());
     assert!(store.catalog().type_by_oid(Oid::new(23)).is_ok());
-    assert_eq!(store.access_methods().len(), 4);
+    assert_eq!(store.access_methods().len(), 5);
     store.close().expect("close store");
 }
 

@@ -474,6 +474,9 @@ impl<'a> Planner<'a> {
                 &condition_selectivity,
             )
             .or_else(|| {
+                if !index.supports_ordering() {
+                    return None;
+                }
                 required_sort
                     .and_then(|sort| match_order_only(&resolved, rte.rte_index, &rte.alias, sort))
             });
@@ -495,12 +498,16 @@ impl<'a> Planner<'a> {
             let index_rows = index_tuples * matched.selectivity;
             let heap_rows = relation_stats.tuples * matched.selectivity;
             let output_rows = heap_rows * residual_select;
-            let pathkeys = resolved_pathkeys(
-                &resolved,
-                rte.rte_index,
-                &rte.alias,
-                matched.equality_prefix,
-            );
+            let pathkeys = if index.supports_ordering() {
+                resolved_pathkeys(
+                    &resolved,
+                    rte.rte_index,
+                    &rte.alias,
+                    matched.equality_prefix,
+                )
+            } else {
+                Vec::new()
+            };
             let effective = |cost: Cost| -> f64 {
                 match required_sort {
                     Some(sort)
@@ -541,7 +548,9 @@ impl<'a> Planner<'a> {
                     });
                 }
 
-                if index_covers(needed, rte.rte_index, &resolved) {
+                if index.supports_index_only()
+                    && index_covers(needed, rte.rte_index, &resolved)
+                {
                     let mut cost = self.model.index_only_scan(
                         relation_stats,
                         matched.selectivity,
@@ -3062,19 +3071,34 @@ fn index_condition_matches(
     column: &ResolvedIndexColumn,
     class: IndexOpClass,
 ) -> bool {
-    let Expr::Op {
-        op, left, right, ..
-    } = expr
-    else {
-        return false;
-    };
-    let operator_ok = match class {
-        IndexOpClass::Equality => *op == OpKind::Eq,
-        IndexOpClass::Range => matches!(op, OpKind::Lt | OpKind::LtEq | OpKind::Gt | OpKind::GtEq),
-    };
-    operator_ok
-        && ((column_side_matches(left, rte_index, column) && is_constant_like(right))
-            || (column_side_matches(right, rte_index, column) && is_constant_like(left)))
+    match expr {
+        Expr::Op {
+            op, left, right, ..
+        } => {
+            let operator_ok = match class {
+                IndexOpClass::Equality => *op == OpKind::Eq,
+                IndexOpClass::Range => {
+                    matches!(op, OpKind::Lt | OpKind::LtEq | OpKind::Gt | OpKind::GtEq)
+                }
+            };
+            operator_ok
+                && ((column_side_matches(left, rte_index, column) && is_constant_like(right))
+                    || (column_side_matches(right, rte_index, column) && is_constant_like(left)))
+        }
+        Expr::Between {
+            expr: target,
+            low,
+            high,
+            negated: false,
+            ..
+        } => {
+            class == IndexOpClass::Range
+                && column_side_matches(target, rte_index, column)
+                && is_constant_like(low)
+                && is_constant_like(high)
+        }
+        _ => false,
+    }
 }
 
 fn column_side_matches(expr: &Expr, rte_index: usize, column: &ResolvedIndexColumn) -> bool {
