@@ -890,6 +890,8 @@ pub(crate) struct EngineInner {
     autovacuum_marks: BTreeMap<u32, AutoVacuumMarks>,
     /// Bounded cache of plans for repeated read statements.
     plan_cache: RefCell<PlanCache>,
+    /// Cached `information_schema` rows (DDL-dependent only). Cleared with the plan cache.
+    virtual_rows_cache: RefCell<Option<Arc<BTreeMap<u32, Vec<Vec<Datum>>>>>>,
     /// Cancellation flag of the request currently executing, threaded into
     /// the executor so running operators stop promptly.
     current_cancel: Option<Arc<AtomicBool>>,
@@ -1314,6 +1316,7 @@ impl Engine {
             pending_view_checks: Vec::new(),
             autovacuum_marks: BTreeMap::new(),
             plan_cache: RefCell::new(PlanCache::new()),
+            virtual_rows_cache: RefCell::new(None),
             current_cancel: None,
             pending_logical: BTreeMap::new(),
             _wal: wal,
@@ -11133,6 +11136,7 @@ impl EngineInner {
     /// Drops every cached plan.
     fn invalidate_plan_cache(&self) {
         self.plan_cache.borrow_mut().clear();
+        *self.virtual_rows_cache.borrow_mut() = None;
     }
 
     /// Number of plans currently in the plan cache.
@@ -11176,24 +11180,35 @@ impl EngineInner {
         crate::srf_target::rewrite_statement(&mut rewritten)?;
         let statement = &rewritten;
         let registry = self.index_registry();
-        let mut catalog = self.catalog.clone();
-        for relation in self.pending_relations.keys() {
-            let oid = Oid::new(*relation);
-            if !self.relation_visible(oid) {
-                let _ = catalog.drop_relation(oid);
+        let needs_overlay = !self.pending_relations.is_empty()
+            || self.temp_namespaces.contains_key(&session_id)
+            || !self.ddl.types.is_empty()
+            || !self.ddl.declared_types.is_empty();
+        let plan = if needs_overlay {
+            let mut catalog = self.catalog.clone();
+            for relation in self.pending_relations.keys() {
+                let oid = Oid::new(*relation);
+                if !self.relation_visible(oid) {
+                    let _ = catalog.drop_relation(oid);
+                }
             }
-        }
-        if let Some(namespace) = self.temp_namespaces.get(&session_id) {
-            let mut path = vec![namespace.clone()];
-            path.extend(catalog.search_path().to_vec());
-            let path: Vec<&str> = path.iter().map(String::as_str).collect();
-            catalog.set_search_path(&path).map_err(catalog_error)?;
-        }
-        apply_type_metadata_to_catalog(&mut catalog, &self.ddl);
-        let query = analyze(&catalog, statement).map_err(planner_error)?;
-        let plan = Planner::with_indexes(&catalog, &registry)
-            .plan(&query)
-            .map_err(planner_error)?;
+            if let Some(namespace) = self.temp_namespaces.get(&session_id) {
+                let mut path = vec![namespace.clone()];
+                path.extend(catalog.search_path().to_vec());
+                let path: Vec<&str> = path.iter().map(String::as_str).collect();
+                catalog.set_search_path(&path).map_err(catalog_error)?;
+            }
+            apply_type_metadata_to_catalog(&mut catalog, &self.ddl);
+            let query = analyze(&catalog, statement).map_err(planner_error)?;
+            Planner::with_indexes(&catalog, &registry)
+                .plan(&query)
+                .map_err(planner_error)?
+        } else {
+            let query = analyze(&self.catalog, statement).map_err(planner_error)?;
+            Planner::with_indexes(&self.catalog, &registry)
+                .plan(&query)
+                .map_err(planner_error)?
+        };
         if let Some(key) = cache_key {
             self.plan_cache.borrow_mut().insert(key, plan.clone());
         }
@@ -26722,6 +26737,7 @@ impl EngineInner {
             pending_logical: BTreeMap::new(),
             autovacuum_marks: BTreeMap::new(),
             plan_cache: RefCell::new(PlanCache::new()),
+            virtual_rows_cache: RefCell::new(None),
             current_cancel: source.current_cancel.clone(),
             _wal: None,
             _buffers: BufferPool::new(0),
@@ -26753,7 +26769,14 @@ impl EngineInner {
                 )
             })
             .collect();
-        let mut virtual_rows = self.information_schema_rows();
+        let info = if let Some(cached) = self.virtual_rows_cache.borrow().as_ref() {
+            Arc::clone(cached)
+        } else {
+            let built = Arc::new(self.information_schema_rows());
+            *self.virtual_rows_cache.borrow_mut() = Some(Arc::clone(&built));
+            built
+        };
+        let mut virtual_rows = (*info).clone();
         let publication_snapshot = self.publication_snapshot(snapshot, xid);
         virtual_rows.extend(crate::system_views::rows(
             &self.catalog,
@@ -26834,40 +26857,49 @@ impl EngineInner {
             user,
         )));
         let plan = rewrite_index_only(plan.clone());
-        let runtime = Arc::new(Mutex::new(SequenceRuntime {
-            sequences: self.ddl.sequences.clone(),
-            names: self
+        let has_sequences = !self.ddl.sequences.is_empty()
+            || self
                 .catalog
                 .relations()
-                .filter(|relation| relation.relkind == RelKind::Sequence)
-                .map(|relation| (relation.oid.value(), relation.name.clone()))
-                .collect(),
-            sessions: self.sequence_sessions.clone(),
-            session_id: backend_pid,
-            dirty: false,
-        }));
-        let provider_runtime = Arc::clone(&runtime);
-        let provider: rusty_funcs::SequenceProvider = Arc::new(move |name, args| {
-            provider_runtime
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .call(name, args)
-        });
-        rusty_funcs::set_sequence_provider(Some(provider));
-        let catalog = self.catalog.clone();
-        let cancel = self.current_cancel.clone();
-        let initial_command_counter = self.current_command_id;
-        let placeholder = Self::placeholder(self);
-        let real_engine = std::mem::replace(self, placeholder);
-        let engine_state = Rc::new(RefCell::new(real_engine));
-        let user_functions: Option<Rc<dyn rusty_exec::UserFunctionProvider>> =
-            if engine_state.borrow().ddl.functions.is_empty() {
-                None
-            } else {
-                let functions = engine_state.borrow().ddl.functions.clone();
-                let database = rusty_funcs::session_context()
-                    .map(|context| context.database)
-                    .unwrap_or_else(|| "postgres".to_owned());
+                .any(|relation| relation.relkind == RelKind::Sequence);
+        let runtime = if has_sequences {
+            let runtime = Arc::new(Mutex::new(SequenceRuntime {
+                sequences: self.ddl.sequences.clone(),
+                names: self
+                    .catalog
+                    .relations()
+                    .filter(|relation| relation.relkind == RelKind::Sequence)
+                    .map(|relation| (relation.oid.value(), relation.name.clone()))
+                    .collect(),
+                sessions: self.sequence_sessions.clone(),
+                session_id: backend_pid,
+                dirty: false,
+            }));
+            let provider_runtime = Arc::clone(&runtime);
+            let provider: rusty_funcs::SequenceProvider = Arc::new(move |name, args| {
+                provider_runtime
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .call(name, args)
+            });
+            rusty_funcs::set_sequence_provider(Some(provider));
+            Some(runtime)
+        } else {
+            None
+        };
+        let has_user_functions = !self.ddl.functions.is_empty();
+        let result = if has_user_functions {
+            let catalog = self.catalog.clone();
+            let cancel = self.current_cancel.clone();
+            let initial_command_counter = self.current_command_id;
+            let placeholder = Self::placeholder(self);
+            let real_engine = std::mem::replace(self, placeholder);
+            let engine_state = Rc::new(RefCell::new(real_engine));
+            let functions = engine_state.borrow().ddl.functions.clone();
+            let database = rusty_funcs::session_context()
+                .map(|context| context.database)
+                .unwrap_or_else(|| "postgres".to_owned());
+            let user_functions: Option<Rc<dyn rusty_exec::UserFunctionProvider>> =
                 Some(Rc::new(EngineUserFunctionProvider {
                     engine: Rc::clone(&engine_state),
                     store: Rc::clone(&store),
@@ -26879,31 +26911,44 @@ impl EngineInner {
                     session_id: backend_pid,
                     user: user.to_owned(),
                     database,
-                }))
+                }));
+            let result = run_executor(
+                &catalog,
+                &plan,
+                Rc::clone(&store),
+                batch_size,
+                sink_oid,
+                params,
+                capture,
+                cancel,
+                user_functions,
+            );
+            let real_engine = match Rc::try_unwrap(engine_state) {
+                Ok(engine) => engine.into_inner(),
+                Err(_) => {
+                    return Err(DbError::new(
+                        sqlstate::INTERNAL_ERROR,
+                        "executor kept a reference to the engine",
+                    ));
+                }
             };
-        let result = run_executor(
-            &catalog,
-            &plan,
-            Rc::clone(&store),
-            batch_size,
-            sink_oid,
-            params,
-            capture,
-            cancel,
-            user_functions,
-        );
-        rusty_funcs::set_sequence_provider(None);
-        let real_engine = match Rc::try_unwrap(engine_state) {
-            Ok(engine) => engine.into_inner(),
-            Err(_) => {
-                return Err(DbError::new(
-                    sqlstate::INTERNAL_ERROR,
-                    "executor kept a reference to the engine",
-                ));
-            }
+            *self = real_engine;
+            result
+        } else {
+            run_executor(
+                &self.catalog,
+                &plan,
+                Rc::clone(&store),
+                batch_size,
+                sink_oid,
+                params,
+                capture,
+                self.current_cancel.clone(),
+                None,
+            )
         };
-        *self = real_engine;
-        let (sequences, sessions, dirty) = {
+        rusty_funcs::set_sequence_provider(None);
+        let sequence_state = runtime.map(|runtime| {
             let guard = runtime
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -26912,7 +26957,7 @@ impl EngineInner {
                 guard.sessions.clone(),
                 guard.dirty,
             )
-        };
+        });
         let heap = match Rc::try_unwrap(store) {
             Ok(heap) => heap.into_inner(),
             Err(_) => {
@@ -26925,12 +26970,14 @@ impl EngineInner {
         self.relations = heap.relations;
         self.indexes = heap.indexes;
         self.clog = heap.clog;
-        if dirty {
-            self.ddl.sequences = sequences;
-            self.sequence_sessions = sessions;
-            self.persist_ddl()?;
-        } else {
-            self.sequence_sessions = sessions;
+        if let Some((sequences, sessions, dirty)) = sequence_state {
+            if dirty {
+                self.ddl.sequences = sequences;
+                self.sequence_sessions = sessions;
+                self.persist_ddl()?;
+            } else {
+                self.sequence_sessions = sessions;
+            }
         }
         let counts = Counts {
             inserted: heap.inserted,
