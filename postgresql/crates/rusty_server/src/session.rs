@@ -598,6 +598,7 @@ pub fn run<Stream: Connection + 'static>(
         let _ = engine.drop_temporary(session.state.backend_pid);
     }
     rusty_funcs::replication::cleanup_temporary_slots(session.state.backend_pid);
+    rusty_funcs::origin::cleanup_origin_session(session.state.backend_pid);
     session
         .transactions
         .unregister_backend(session.state.backend_pid);
@@ -3866,6 +3867,9 @@ fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
         return true;
     }
     if select_uses_function(select, "pg_get_publication_tables") {
+        return true;
+    }
+    if select_uses_function(select, "pg_replication_origin_xact_setup") {
         return true;
     }
     if select_uses_json_record_function(select) {

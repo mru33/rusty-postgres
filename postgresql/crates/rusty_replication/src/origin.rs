@@ -19,8 +19,8 @@ use crate::error::ReplicationError;
 /// File name of the persisted origin catalog.
 pub const ORIGIN_FILE: &str = "pg_replication_origin";
 
-/// Longest accepted origin name.
-pub const MAX_ORIGIN_NAME_LEN: usize = 63;
+/// Longest accepted origin name, matching PostgreSQL's `MAX_RONAME_LEN`.
+pub const MAX_ORIGIN_NAME_LEN: usize = 512;
 
 const ORIGIN_MAGIC: [u8; 8] = *b"RPORIG01";
 const ORIGIN_VERSION: u32 = 1;

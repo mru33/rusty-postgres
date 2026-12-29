@@ -57,6 +57,18 @@ pub fn function_arg_names(name: &str) -> Option<&'static [&'static str]> {
         "pg_drop_replication_slot" => Some(&["name"]),
         "pg_replication_slot_advance" => Some(&["slot_name", "upto_lsn"]),
         "pg_logical_emit_message" => Some(&["transactional", "prefix", "content"]),
+        "pg_logical_slot_get_changes" | "pg_logical_slot_peek_changes"
+        | "pg_logical_slot_get_binary_changes" | "pg_logical_slot_peek_binary_changes" => {
+            Some(&["slot_name", "upto_lsn", "upto_nchanges", "options"])
+        }
+        "pg_replication_origin_create"
+        | "pg_replication_origin_drop"
+        | "pg_replication_origin_oid"
+        | "pg_replication_origin_session_setup" => Some(&["node_name"]),
+        "pg_replication_origin_advance" => Some(&["node_name", "pos"]),
+        "pg_replication_origin_session_progress" => Some(&["flush"]),
+        "pg_replication_origin_xact_setup" => Some(&["origin_lsn", "origin_timestamp"]),
+        "pg_replication_origin_progress" => Some(&["node_name", "flush"]),
         "pg_get_publication_tables" => Some(&["pubname"]),
         "json_populate_record"
         | "jsonb_populate_record"

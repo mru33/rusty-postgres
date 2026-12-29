@@ -44,6 +44,8 @@ const PG_HBA_FILE_RULES_OID: u32 = 13_425;
 const PG_IDENT_FILE_MAPPINGS_OID: u32 = 13_426;
 const PG_REPLICATION_SLOTS_OID: u32 = 13_427;
 const PG_PUBLICATION_TABLES_OID: u32 = 13_428;
+const PG_REPLICATION_ORIGIN_OID: u32 = 13_429;
+const PG_REPLICATION_ORIGIN_STATUS_OID: u32 = 13_430;
 
 /// One column of a virtual catalog view.
 struct ViewColumn {
@@ -327,6 +329,18 @@ const PG_PUBLICATION_TABLES_COLUMNS: &[ViewColumn] = &[
     column("tablename", oid::OID_NAME),
 ];
 
+const PG_REPLICATION_ORIGIN_COLUMNS: &[ViewColumn] = &[
+    column("roident", oid::OID_OID),
+    column("roname", oid::OID_TEXT),
+];
+
+const PG_REPLICATION_ORIGIN_STATUS_COLUMNS: &[ViewColumn] = &[
+    column("local_id", oid::OID_OID),
+    column("external_id", oid::OID_TEXT),
+    column("remote_lsn", oid::OID_PG_LSN),
+    column("local_lsn", oid::OID_PG_LSN),
+];
+
 /// PostgreSQL 18's complete set of operator names, used to pick operator
 /// function definitions out of the built-in registry.
 const PG18_OPERATOR_NAMES: &[&str] = &[
@@ -457,6 +471,16 @@ const VIEW_RELATIONS: &[ViewRelation] = &[
         oid: PG_PUBLICATION_TABLES_OID,
         name: "pg_publication_tables",
         columns: PG_PUBLICATION_TABLES_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_REPLICATION_ORIGIN_OID,
+        name: "pg_replication_origin",
+        columns: PG_REPLICATION_ORIGIN_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_REPLICATION_ORIGIN_STATUS_OID,
+        name: "pg_replication_origin_status",
+        columns: PG_REPLICATION_ORIGIN_STATUS_COLUMNS,
     },
 ];
 
@@ -1808,6 +1832,14 @@ pub(crate) fn rows(
                 ]
             })
             .collect(),
+    );
+    out.insert(
+        PG_REPLICATION_ORIGIN_OID,
+        rusty_funcs::origin::origin_view_rows().unwrap_or_default(),
+    );
+    out.insert(
+        PG_REPLICATION_ORIGIN_STATUS_OID,
+        rusty_funcs::origin::origin_status_rows().unwrap_or_default(),
     );
     out
 }

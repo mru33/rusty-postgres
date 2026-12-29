@@ -2788,6 +2788,7 @@ fn from_function_error(error: rusty_funcs::FuncError, position: Option<usize>) -
     let sqlstate = match error.sqlstate() {
         "22P02" => SqlState::InvalidTextRepresentation,
         "22023" => SqlState::InvalidParameterValue,
+        "22004" => SqlState::NullValueNotAllowed,
         "42704" => SqlState::UndefinedObject,
         "42804" => SqlState::DatatypeMismatch,
         "42846" => SqlState::DatatypeMismatch,

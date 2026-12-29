@@ -94,6 +94,8 @@ name = "rusty_funcs"
 version = "0.1.0"
 dependencies = [
  "rusty_encoding",
+ "rusty_heap",
+ "rusty_mvcc",
  "rusty_regex",
  "rusty_replication",
  "rusty_types",

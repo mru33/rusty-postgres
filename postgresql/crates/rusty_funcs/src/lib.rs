@@ -137,6 +137,7 @@ mod money;
 mod network;
 mod numeric_ops;
 mod oid_names;
+pub mod origin;
 mod pattern;
 mod pg_catalog_intro;
 mod privilege;

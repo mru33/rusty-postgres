@@ -7,6 +7,8 @@ rust-version.workspace = true
 
 [dependencies]
 rusty_encoding = { path = "../rusty_encoding" }
+rusty_heap = { path = "../rusty_heap" }
+rusty_mvcc = { path = "../rusty_mvcc" }
 rusty_replication = { path = "../rusty_replication" }
 rusty_regex = { path = "../rusty_regex" }
 rusty_types = { path = "../rusty_types" }
