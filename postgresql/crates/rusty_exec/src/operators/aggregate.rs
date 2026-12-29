@@ -168,10 +168,11 @@ impl Aggregator {
         if matches!(self.mode, AggregateMode::Spilled { .. }) {
             return self.spill_batch(batch);
         }
-        let bytes: usize = batch.rows().iter().map(|row| row_width(row)).sum();
+        let rows = batch.rows();
+        let bytes: usize = rows.iter().map(|row| row_width(row)).sum();
         match self.memory.reserve(bytes) {
             Ok(()) => {
-                self.pending.extend(batch.rows());
+                self.pending.extend(rows);
                 Ok(())
             }
             Err(ExecError::OutOfMemory { .. }) => self.start_spill(batch),

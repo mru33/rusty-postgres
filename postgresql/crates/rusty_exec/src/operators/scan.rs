@@ -231,7 +231,13 @@ impl ExecNode for ScanNode {
                         None => batch.with_tids(tids),
                         Some(filter) => match filter.eval(&batch) {
                             Ok(predicate) => match predicate_mask(&predicate) {
-                                Ok(mask) => batch.with_tids(tids).filter(&mask),
+                                Ok(mask) => {
+                                    if mask.len() == batch.len() && mask.iter().all(|&keep| keep) {
+                                        batch.with_tids(tids)
+                                    } else {
+                                        batch.with_tids(tids).filter(&mask)
+                                    }
+                                }
                                 Err(error) => return Some(Err(error)),
                             },
                             Err(error) => return Some(Err(error)),

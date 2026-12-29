@@ -390,11 +390,50 @@ impl Vector {
     /// Selects rows by index, materializing dictionary vectors.
     #[must_use]
     pub fn take(&self, indices: &[usize]) -> Self {
-        let datums: Vec<Datum> = indices
-            .iter()
-            .map(|index| self.get(*index).unwrap_or(Datum::Null))
-            .collect();
-        Self::from_datums(&datums, self.type_oid())
+        match self {
+            Self::Null(_) => Self::Null(indices.len()),
+            Self::Bool(values) => Self::Bool(indices.iter().map(|&i| values.get(i).copied().unwrap_or(None)).collect()),
+            Self::Int2(values) => Self::Int2(indices.iter().map(|&i| values.get(i).copied().unwrap_or(None)).collect()),
+            Self::Int4(values) => Self::Int4(indices.iter().map(|&i| values.get(i).copied().unwrap_or(None)).collect()),
+            Self::Int8(values) => Self::Int8(indices.iter().map(|&i| values.get(i).copied().unwrap_or(None)).collect()),
+            Self::Float4(values) => Self::Float4(indices.iter().map(|&i| values.get(i).copied().unwrap_or(None)).collect()),
+            Self::Float8(values) => Self::Float8(indices.iter().map(|&i| values.get(i).copied().unwrap_or(None)).collect()),
+            Self::Numeric(values) => Self::Numeric(indices.iter().map(|&i| values.get(i).cloned().unwrap_or(None)).collect()),
+            Self::Text(values) => Self::Text(indices.iter().map(|&i| values.get(i).cloned().unwrap_or(None)).collect()),
+            Self::Bytes(values) => Self::Bytes(indices.iter().map(|&i| values.get(i).cloned().unwrap_or(None)).collect()),
+            Self::Datum(values) => Self::Datum(indices.iter().map(|&i| values.get(i).cloned().unwrap_or(None)).collect()),
+            Self::Dictionary { .. } => {
+                let datums: Vec<Datum> = indices
+                    .iter()
+                    .map(|index| self.get(*index).unwrap_or(Datum::Null))
+                    .collect();
+                Self::from_datums(&datums, self.type_oid())
+            }
+        }
+    }
+
+    /// Returns a contiguous sub-range of rows, clamped to the vector.
+    #[must_use]
+    pub fn slice(&self, offset: usize, len: usize) -> Self {
+        let start = offset.min(self.len());
+        let end = start.saturating_add(len).min(self.len());
+        match self {
+            Self::Null(_) => Self::Null(end - start),
+            Self::Bool(values) => Self::Bool(values[start..end].to_vec()),
+            Self::Int2(values) => Self::Int2(values[start..end].to_vec()),
+            Self::Int4(values) => Self::Int4(values[start..end].to_vec()),
+            Self::Int8(values) => Self::Int8(values[start..end].to_vec()),
+            Self::Float4(values) => Self::Float4(values[start..end].to_vec()),
+            Self::Float8(values) => Self::Float8(values[start..end].to_vec()),
+            Self::Numeric(values) => Self::Numeric(values[start..end].to_vec()),
+            Self::Text(values) => Self::Text(values[start..end].to_vec()),
+            Self::Bytes(values) => Self::Bytes(values[start..end].to_vec()),
+            Self::Datum(values) => Self::Datum(values[start..end].to_vec()),
+            Self::Dictionary { codes, values } => Self::Dictionary {
+                codes: codes[start..end].to_vec(),
+                values: values.clone(),
+            },
+        }
     }
 
     /// Keeps only the rows whose mask entry is `true`.
@@ -658,21 +697,16 @@ impl Batch {
     pub fn slice(&self, offset: usize, len: usize) -> Self {
         let start = offset.min(self.len);
         let end = start.saturating_add(len).min(self.len);
-        let indices: Vec<usize> = (start..end).collect();
+        let out_len = end - start;
         let columns = self
             .columns
             .iter()
-            .map(|column| column.take(&indices))
+            .map(|column| column.slice(start, out_len))
             .collect();
-        let tids = self.tids.as_ref().map(|tids| {
-            indices
-                .iter()
-                .map(|index| tids.get(*index).copied().unwrap_or(Tid::INVALID))
-                .collect()
-        });
+        let tids = self.tids.as_ref().map(|tids| tids[start..end].to_vec());
         Self {
             columns,
-            len: indices.len(),
+            len: out_len,
             tids,
         }
     }

@@ -27,14 +27,43 @@ use crate::vector::Vector;
 ///
 /// SQL `NULL` is not true, so it drops the row.
 pub(crate) fn predicate_mask(vector: &Vector) -> Result<Vec<bool>, ExecError> {
-    (0..vector.len())
-        .map(|row| match vector.get(row).unwrap_or(Datum::Null) {
-            Datum::Bool(value) => Ok(value),
-            Datum::Null => Ok(false),
-            other => Err(ExecError::Type(format!(
-                "filter predicate must be boolean, got {}",
-                other.type_name()
-            ))),
-        })
-        .collect()
+    match vector {
+        Vector::Bool(values) => Ok(values
+            .iter()
+            .map(|value| matches!(value, Some(true)))
+            .collect()),
+        Vector::Null(len) => Ok(vec![false; *len]),
+        Vector::Dictionary { .. } => {
+            let mut mask = Vec::with_capacity(vector.len());
+            for row in 0..vector.len() {
+                match vector.get(row).unwrap_or(Datum::Null) {
+                    Datum::Bool(value) => mask.push(value),
+                    Datum::Null => mask.push(false),
+                    other => {
+                        return Err(ExecError::Type(format!(
+                            "filter predicate must be boolean, got {}",
+                            other.type_name()
+                        )));
+                    }
+                }
+            }
+            Ok(mask)
+        }
+        _ => {
+            let mut mask = Vec::with_capacity(vector.len());
+            for row in 0..vector.len() {
+                match vector.get(row).unwrap_or(Datum::Null) {
+                    Datum::Bool(value) => mask.push(value),
+                    Datum::Null => mask.push(false),
+                    other => {
+                        return Err(ExecError::Type(format!(
+                            "filter predicate must be boolean, got {}",
+                            other.type_name()
+                        )));
+                    }
+                }
+            }
+            Ok(mask)
+        }
+    }
 }
