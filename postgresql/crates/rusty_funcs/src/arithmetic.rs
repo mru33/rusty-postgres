@@ -805,17 +805,35 @@ struct FloatOps {
 
 /// `float4` addition.
 fn float4pl(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Float4(float4_arg(args, 0)? + float4_arg(args, 1)?))
+    let left = float4_arg(args, 0)?;
+    let right = float4_arg(args, 1)?;
+    let result = left + right;
+    if result.is_infinite() && left.is_finite() && right.is_finite() {
+        return Err(FuncError::OutOfRange("value out of range: overflow".into()));
+    }
+    Ok(Datum::Float4(result))
 }
 
 /// `float4` subtraction.
 fn float4mi(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Float4(float4_arg(args, 0)? - float4_arg(args, 1)?))
+    let left = float4_arg(args, 0)?;
+    let right = float4_arg(args, 1)?;
+    let result = left - right;
+    if result.is_infinite() && left.is_finite() && right.is_finite() {
+        return Err(FuncError::OutOfRange("value out of range: overflow".into()));
+    }
+    Ok(Datum::Float4(result))
 }
 
 /// `float4` multiplication.
 fn float4mul(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Float4(float4_arg(args, 0)? * float4_arg(args, 1)?))
+    let left = float4_arg(args, 0)?;
+    let right = float4_arg(args, 1)?;
+    let result = left * right;
+    if result.is_infinite() && left.is_finite() && right.is_finite() {
+        return Err(FuncError::OutOfRange("value out of range: overflow".into()));
+    }
+    Ok(Datum::Float4(result))
 }
 
 /// `float4` division, rejecting a zero divisor.
@@ -825,7 +843,11 @@ fn float4div(args: &[Datum]) -> Result<Datum, FuncError> {
     if right == 0.0 {
         return Err(FuncError::DivisionByZero);
     }
-    Ok(Datum::Float4(left / right))
+    let result = left / right;
+    if result.is_infinite() && left.is_finite() && right.is_finite() {
+        return Err(FuncError::OutOfRange("value out of range: overflow".into()));
+    }
+    Ok(Datum::Float4(result))
 }
 
 /// `float4` unary minus.
@@ -835,17 +857,35 @@ fn float4um(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `float8` addition.
 fn float8pl(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Float8(float8_arg(args, 0)? + float8_arg(args, 1)?))
+    let left = float8_arg(args, 0)?;
+    let right = float8_arg(args, 1)?;
+    let result = left + right;
+    if result.is_infinite() && left.is_finite() && right.is_finite() {
+        return Err(FuncError::OutOfRange("value out of range: overflow".into()));
+    }
+    Ok(Datum::Float8(result))
 }
 
 /// `float8` subtraction.
 fn float8mi(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Float8(float8_arg(args, 0)? - float8_arg(args, 1)?))
+    let left = float8_arg(args, 0)?;
+    let right = float8_arg(args, 1)?;
+    let result = left - right;
+    if result.is_infinite() && left.is_finite() && right.is_finite() {
+        return Err(FuncError::OutOfRange("value out of range: overflow".into()));
+    }
+    Ok(Datum::Float8(result))
 }
 
 /// `float8` multiplication.
 fn float8mul(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Float8(float8_arg(args, 0)? * float8_arg(args, 1)?))
+    let left = float8_arg(args, 0)?;
+    let right = float8_arg(args, 1)?;
+    let result = left * right;
+    if result.is_infinite() && left.is_finite() && right.is_finite() {
+        return Err(FuncError::OutOfRange("value out of range: overflow".into()));
+    }
+    Ok(Datum::Float8(result))
 }
 
 /// `float8` division, rejecting a zero divisor.
@@ -855,7 +895,11 @@ fn float8div(args: &[Datum]) -> Result<Datum, FuncError> {
     if right == 0.0 {
         return Err(FuncError::DivisionByZero);
     }
-    Ok(Datum::Float8(left / right))
+    let result = left / right;
+    if result.is_infinite() && left.is_finite() && right.is_finite() {
+        return Err(FuncError::OutOfRange("value out of range: overflow".into()));
+    }
+    Ok(Datum::Float8(result))
 }
 
 /// `float8` unary minus.
