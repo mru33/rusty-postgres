@@ -6931,9 +6931,16 @@ impl EngineInner {
             }
             Statement::CreateCollation(_) => Ok(QueryResult::command("CREATE COLLATION")),
             Statement::AlterCollation(_) => Ok(QueryResult::command("ALTER COLLATION")),
-            Statement::Select(_) => {
-                self.select(statement, params, snapshot, xid, batch_size, session_id, user)
-            }
+            Statement::Select(_) => self.select(
+                statement,
+                params,
+                snapshot,
+                xid,
+                batch_size,
+                session_id,
+                access_method,
+                user,
+            ),
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
                 self.modify(
                     statement,
@@ -7097,6 +7104,7 @@ impl EngineInner {
                 command_id,
                 batch_size,
                 session_id,
+                access_method,
                 user,
             ),
             Statement::Utility(utility) if utility.kind == "REFRESH" => {
@@ -19072,9 +19080,18 @@ impl EngineInner {
             user: user.to_owned(),
             database: database.to_owned(),
         };
-        function
+        let previous_context = rusty_funcs::session_context();
+        if let Some(mut session_context) = previous_context.clone()
+            && session_context.user != user
+        {
+            session_context.user = user.to_owned();
+            rusty_funcs::set_session_context(Some(session_context));
+        }
+        let result = function
             .call_with_resolver(args, &mut spi, &mut resolver)
-            .map_err(plpgsql_to_db)
+            .map_err(plpgsql_to_db);
+        rusty_funcs::set_session_context(previous_context);
+        result
     }
 
     fn call_procedure(
@@ -22178,6 +22195,7 @@ impl EngineInner {
                 command_id,
                 batch_size,
                 session_id,
+                access_method,
                 user,
             )?
         } else {
@@ -22369,6 +22387,7 @@ impl EngineInner {
                 command_id,
                 batch_size,
                 session_id,
+                access_method,
                 user,
             )?;
             self.insert_rows_into_storage(oid, &rows, xid, command_id)?;
@@ -22385,6 +22404,7 @@ impl EngineInner {
         command_id: CommandId,
         batch_size: usize,
         session_id: i32,
+        access_method: &str,
         user: &str,
     ) -> Result<Vec<Vec<Datum>>, DbError> {
         let query = self.rewrite_sequence_statement(&Statement::Select(query.clone()), session_id)?;
@@ -22398,6 +22418,7 @@ impl EngineInner {
             batch_size.max(1),
             None,
             session_id,
+            access_method,
             user,
         )?;
         Ok(batch_rows(&batches))
@@ -22444,6 +22465,7 @@ impl EngineInner {
         command_id: CommandId,
         batch_size: usize,
         session_id: i32,
+        access_method: &str,
         user: &str,
     ) -> Result<QueryResult, DbError> {
         if stmt.concurrently && matches!(stmt.with_data, Some(false)) {
@@ -22489,6 +22511,7 @@ impl EngineInner {
                 command_id,
                 batch_size,
                 session_id,
+                access_method,
                 user,
             )?;
             self.insert_rows_into_storage(relation.oid, &rows, xid, command_id)?;
@@ -24079,6 +24102,7 @@ impl EngineInner {
         xid: TransactionId,
         batch_size: usize,
         session_id: i32,
+        access_method: &str,
         user: &str,
     ) -> Result<QueryResult, DbError> {
         let statement = self.rewrite_sequence_statement(statement, session_id)?;
@@ -24097,6 +24121,7 @@ impl EngineInner {
             batch_size,
             None,
             session_id,
+            access_method,
             user,
         );
         self.current_row_lock = previous_row_lock;
@@ -24412,6 +24437,7 @@ impl EngineInner {
                         batch_size,
                         None,
                         session_id,
+                        access_method,
                         user,
                     )?;
                     actual_rows = Some(batch_rows(&batches).len());
@@ -24446,6 +24472,7 @@ impl EngineInner {
                         batch_size,
                         None,
                         session_id,
+                        access_method,
                         user,
                     )?;
                     let rows = batch_rows(&batches).len();
@@ -24640,6 +24667,7 @@ impl EngineInner {
             batch_size,
             Some(relation_oid),
             session_id,
+            access_method,
             user,
         )?;
         let tag = match &plan {
@@ -24791,6 +24819,7 @@ impl EngineInner {
             batch_size,
             Some(relation_oid),
             session_id,
+            access_method,
             user,
             Some(Rc::clone(&capture)),
         )?;
@@ -26086,10 +26115,20 @@ impl EngineInner {
         batch_size: usize,
         sink_oid: Option<Oid>,
         backend_pid: i32,
+        access_method: &str,
         user: &str,
     ) -> Result<(Vec<Batch>, Counts), DbError> {
         self.execute_plan_impl(
-            plan, params, snapshot, xid, command_id, batch_size, sink_oid, backend_pid, user,
+            plan,
+            params,
+            snapshot,
+            xid,
+            command_id,
+            batch_size,
+            sink_oid,
+            backend_pid,
+            access_method,
+            user,
             None,
         )
     }
@@ -26151,6 +26190,53 @@ impl EngineInner {
             );
         }
         out
+    }
+
+    /// Builds a lightweight placeholder carrying the shared handles of
+    /// `source`, used while the real engine is moved into a shared cell for
+    /// executor callbacks.
+    fn placeholder(source: &Self) -> Self {
+        Self {
+            data_dir: PathBuf::new(),
+            stats: Arc::clone(&source.stats),
+            catalog: source.catalog.clone(),
+            transactions: Arc::clone(&source.transactions),
+            relations: BTreeMap::new(),
+            indexes: BTreeMap::new(),
+            clog: Arc::new(Clog::in_memory()),
+            next_xid: TransactionId::INVALID,
+            last_committed_xact: None,
+            active: BTreeSet::new(),
+            temporary: BTreeMap::new(),
+            temp_namespaces: BTreeMap::new(),
+            temp_on_commit: BTreeMap::new(),
+            temp_create_xids: BTreeMap::new(),
+            pending_relations: BTreeMap::new(),
+            ddl_transactions: BTreeMap::new(),
+            ddl_undo_suppressed: false,
+            current_command_id: 0,
+            current_row_lock: None,
+            current_lock_level: 0,
+            undo: Rc::clone(&source.undo),
+            track_undo: false,
+            current_xid: TransactionId::INVALID,
+            session_search_path: Vec::new(),
+            sequence_sessions: BTreeMap::new(),
+            next_xid_path: PathBuf::new(),
+            relations_path: PathBuf::new(),
+            ddl_path: PathBuf::new(),
+            ddl: DdlState::default(),
+            transforms: BTreeSet::new(),
+            event_trigger_depth: 0,
+            operators: BTreeSet::new(),
+            trigger_depth: 0,
+            pending_view_checks: Vec::new(),
+            autovacuum_marks: BTreeMap::new(),
+            plan_cache: RefCell::new(PlanCache::new()),
+            current_cancel: source.current_cancel.clone(),
+            _wal: None,
+            _buffers: BufferPool::new(0),
+        }
     }
 
     /// Moves the engine's live storage into a [`HeapStore`] for executor use.
@@ -26244,6 +26330,7 @@ impl EngineInner {
         batch_size: usize,
         sink_oid: Option<Oid>,
         backend_pid: i32,
+        access_method: &str,
         user: &str,
         capture: Option<Rc<RefCell<CaptureLog>>>,
     ) -> Result<(Vec<Batch>, Counts), DbError> {
@@ -26277,17 +26364,55 @@ impl EngineInner {
                 .call(name, args)
         });
         rusty_funcs::set_sequence_provider(Some(provider));
+        let catalog = self.catalog.clone();
+        let cancel = self.current_cancel.clone();
+        let initial_command_counter = self.current_command_id;
+        let placeholder = Self::placeholder(self);
+        let real_engine = std::mem::replace(self, placeholder);
+        let engine_state = Rc::new(RefCell::new(real_engine));
+        let user_functions: Option<Rc<dyn rusty_exec::UserFunctionProvider>> =
+            if engine_state.borrow().ddl.functions.is_empty() {
+                None
+            } else {
+                let functions = engine_state.borrow().ddl.functions.clone();
+                let database = rusty_funcs::session_context()
+                    .map(|context| context.database)
+                    .unwrap_or_else(|| "postgres".to_owned());
+                Some(Rc::new(EngineUserFunctionProvider {
+                    engine: Rc::clone(&engine_state),
+                    store: Rc::clone(&store),
+                    functions,
+                    xid,
+                    command_counter: Rc::new(RefCell::new(initial_command_counter)),
+                    batch_size: batch_size.max(1),
+                    access_method: access_method.to_owned(),
+                    session_id: backend_pid,
+                    user: user.to_owned(),
+                    database,
+                }))
+            };
         let result = run_executor(
-            &self.catalog,
+            &catalog,
             &plan,
             Rc::clone(&store),
             batch_size,
             sink_oid,
             params,
             capture,
-            self.current_cancel.clone(),
+            cancel,
+            user_functions,
         );
         rusty_funcs::set_sequence_provider(None);
+        let real_engine = match Rc::try_unwrap(engine_state) {
+            Ok(engine) => engine.into_inner(),
+            Err(_) => {
+                return Err(DbError::new(
+                    sqlstate::INTERNAL_ERROR,
+                    "executor kept a reference to the engine",
+                ));
+            }
+        };
+        *self = real_engine;
         let (sequences, sessions, dirty) = {
             let guard = runtime
                 .lock()
@@ -27021,6 +27146,7 @@ impl EngineInner {
                     1024,
                     None,
                     session_id,
+                    "rustycolumnar",
                     user,
                 )?;
                 (batch_rows(&batches), names, type_oids)
@@ -27380,6 +27506,7 @@ fn run_executor(
     params: &[rusty_types::Datum],
     capture: Option<Rc<RefCell<CaptureLog>>>,
     cancel: Option<Arc<AtomicBool>>,
+    user_functions: Option<Rc<dyn rusty_exec::UserFunctionProvider>>,
 ) -> Result<Vec<Batch>, DbError> {
     let snapshot = store.borrow().snapshot.clone();
     let mut config = ExecConfig::with_batch_size(batch_size.max(1)).with_snapshot(snapshot);
@@ -27387,6 +27514,9 @@ fn run_executor(
         config = config.with_cancel(cancel);
     }
     let mut executor = Executor::with_config(config);
+    if let Some(user_functions) = user_functions {
+        executor.set_user_function_provider(user_functions);
+    }
     executor.set_params(params.to_vec());
     let mut oids = BTreeSet::new();
     collect_relation_oids(plan, &mut oids);
@@ -28327,6 +28457,105 @@ fn returning_fields(
 /// is kept low enough to report `54001` well before the native stack runs out
 /// in unoptimized builds.
 const MAX_PLPGSQL_CALL_DEPTH: usize = 8;
+
+/// Evaluates calls to user-defined PL/pgSQL functions left in a plan for
+/// per-row execution.
+struct EngineUserFunctionProvider {
+    engine: Rc<RefCell<EngineInner>>,
+    store: Rc<RefCell<HeapStore>>,
+    functions: BTreeMap<u32, FunctionMeta>,
+    xid: TransactionId,
+    command_counter: Rc<RefCell<u32>>,
+    batch_size: usize,
+    access_method: String,
+    session_id: i32,
+    user: String,
+    database: String,
+}
+
+impl EngineUserFunctionProvider {
+    /// Resolves the function matching `name` and the argument count,
+    /// preferring the lowest OID like statement expansion does.
+    fn resolve(&self, name: &str, arg_count: usize) -> Option<&FunctionMeta> {
+        let basename = name.rsplit('.').next().unwrap_or(name);
+        let mut best: Option<&FunctionMeta> = None;
+        for meta in self.functions.values() {
+            if meta.is_procedure
+                || meta.entry.name != basename
+                || meta.entry.arg_types.len() != arg_count
+            {
+                continue;
+            }
+            let replace = best
+                .is_none_or(|existing| meta.entry.oid.value() < existing.entry.oid.value());
+            if replace {
+                best = Some(meta);
+            }
+        }
+        best
+    }
+}
+
+impl rusty_exec::UserFunctionProvider for EngineUserFunctionProvider {
+    fn handles(&self, name: &str, arg_types: &[u32]) -> bool {
+        let basename = name.rsplit('.').next().unwrap_or(name);
+        self.functions.values().any(|meta| {
+            !meta.is_procedure
+                && meta.entry.name == basename
+                && meta.entry.arg_types.len() == arg_types.len()
+        })
+    }
+
+    fn call(&self, name: &str, args: &[Datum]) -> Result<Datum, ExecError> {
+        let meta = self.resolve(name, args.len()).ok_or_else(|| {
+            ExecError::Function(rusty_funcs::FuncError::UndefinedFunction {
+                name: name.to_owned(),
+                args: args.iter().map(Datum::type_oid).collect(),
+            })
+        })?;
+        if meta.entry.strict && args.iter().any(Datum::is_null) {
+            Ok(Datum::Null)
+        } else {
+            let mut engine = self.engine.borrow_mut();
+            crate::user_functions::check_function_privilege(
+                &engine.catalog,
+                &self.user,
+                &meta.entry,
+            )
+            .map_err(db_as_exec_error)?;
+            let effective_user =
+                crate::user_functions::effective_user(&engine.catalog, &self.user, meta);
+            let mut heap = self.store.borrow_mut();
+            std::mem::swap(&mut engine.relations, &mut heap.relations);
+            std::mem::swap(&mut engine.indexes, &mut heap.indexes);
+            std::mem::swap(&mut engine.clog, &mut heap.clog);
+            let mut command_counter = self.command_counter.borrow_mut();
+            let result = engine.invoke_plpgsql_function(
+                meta,
+                args,
+                self.xid,
+                &mut command_counter,
+                self.batch_size,
+                &self.access_method,
+                self.session_id,
+                &effective_user,
+                &self.database,
+            );
+            std::mem::swap(&mut engine.relations, &mut heap.relations);
+            std::mem::swap(&mut engine.indexes, &mut heap.indexes);
+            std::mem::swap(&mut engine.clog, &mut heap.clog);
+            result.map_err(db_as_exec_error)
+        }
+    }
+}
+
+/// Converts a server error into an executor error, preserving SQLSTATE and message.
+fn db_as_exec_error(error: DbError) -> ExecError {
+    ExecError::Function(rusty_funcs::FuncError::Runtime {
+        sqlstate: error.code,
+        message: error.message,
+    })
+}
 
 /// Runs calls to user-defined PL/pgSQL functions from statement expansion.
 struct EnginePlpgsqlRunner<'a> {

@@ -20,7 +20,9 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-use rusty_catalog::{Catalog, CatalogError, Oid, PartitionKey, RelKind, Relation};
+use rusty_catalog::{
+    Catalog, CatalogError, FunctionKind, Oid, PartitionKey, RelKind, Relation,
+};
 use rusty_funcs::{
     JsonBehaviorKind, JsonFuncKind, JsonRecordKind, RecordField, RecordFieldType, Registry,
     ResolvedJsonOutcome, eval_json_function, resolve_json_outcome,
@@ -4665,6 +4667,45 @@ fn scalar_function_type(name: &str, args: &[Expr]) -> Option<u32> {
     builtin.or_else(|| registry_function_type(name, args))
 }
 
+/// Resolves the result type of a call to a user-defined function in `catalog`.
+///
+/// The expander has already resolved named arguments and defaults, so the
+/// call's argument count matches the declared input parameter count.
+fn user_function_type(
+    catalog: &Catalog,
+    name: &sql::ObjectName,
+    basename: &str,
+    arg_count: usize,
+) -> Option<u32> {
+    let schema = if name.parts.len() >= 2 {
+        Some(name.parts[name.parts.len() - 2].value.as_str())
+    } else {
+        None
+    };
+    let mut best: Option<&rusty_catalog::FunctionEntry> = None;
+    for entry in catalog.functions() {
+        if entry.kind == FunctionKind::Procedure
+            || entry.name != basename
+            || entry.arg_types.len() != arg_count
+        {
+            continue;
+        }
+        if let Some(schema) = schema {
+            let matches = catalog
+                .namespace_by_oid(entry.namespace)
+                .is_ok_and(|namespace| namespace.name == schema);
+            if !matches {
+                continue;
+            }
+        }
+        let replace = best.is_none_or(|existing| entry.oid.value() < existing.oid.value());
+        if replace {
+            best = Some(entry);
+        }
+    }
+    best.map(|entry| entry.return_type.value())
+}
+
 /// The shared built-in function registry used for type resolution.
 fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -5134,8 +5175,9 @@ fn analyze_function(
         }
         Err(_) => args,
     };
-    let result_type =
-        scalar_function_type(&name, &args).ok_or_else(|| PlannerError::Unsupported {
+    let result_type = user_function_type(&ctx.catalog, &call.name, &name, args.len())
+        .or_else(|| scalar_function_type(&name, &args))
+        .ok_or_else(|| PlannerError::Unsupported {
             feature: format!("function \"{name}\" (no catalog function lookup)"),
             position,
         })?;

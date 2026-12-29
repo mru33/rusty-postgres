@@ -29,6 +29,7 @@ use rusty_types::oid::{
 };
 
 use crate::error::ExecError;
+use crate::exec::UserFunctionProvider;
 use crate::subquery::SubqueryScope;
 use crate::vector::{Batch, Vector};
 
@@ -374,6 +375,7 @@ enum ExprKind {
     Function {
         name: String,
         args: Vec<CompiledExpr>,
+        user_defined: bool,
     },
     Cast {
         arg: Box<CompiledExpr>,
@@ -500,6 +502,16 @@ struct SubqueryOptions {
     all: bool,
 }
 
+/// A shared user-function callback attached to a compiled expression.
+#[derive(Clone)]
+struct UserFunctions(Rc<dyn UserFunctionProvider>);
+
+impl std::fmt::Debug for UserFunctions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UserFunctions")
+    }
+}
+
 /// An expression compiled against a [`Layout`], ready to evaluate over
 /// batches.
 #[derive(Clone, Debug)]
@@ -507,6 +519,7 @@ pub(crate) struct CompiledExpr {
     kind: ExprKind,
     type_oid: u32,
     registry: Rc<Registry>,
+    user_functions: Option<UserFunctions>,
 }
 
 impl CompiledExpr {
@@ -516,7 +529,14 @@ impl CompiledExpr {
             kind,
             type_oid,
             registry,
+            user_functions: None,
         }
+    }
+
+    /// Attaches a user-function callback to this expression.
+    fn with_user_functions(mut self, provider: Option<Rc<dyn UserFunctionProvider>>) -> Self {
+        self.user_functions = provider.map(UserFunctions);
+        self
     }
 
     /// Returns the expression's result type OID.
@@ -539,7 +559,11 @@ impl CompiledExpr {
                 ))
             }),
             ExprKind::Literal(value) => Ok(Vector::constant(value.clone(), batch.len())),
-            ExprKind::Function { name, args } => {
+            ExprKind::Function {
+                name,
+                args,
+                user_defined,
+            } => {
                 let arg_vectors = args
                     .iter()
                     .map(|arg| arg.eval(batch))
@@ -550,11 +574,23 @@ impl CompiledExpr {
                         .iter()
                         .map(|vector| vector.get(row).unwrap_or(Datum::Null))
                         .collect();
-                    out.push(
+                    let value = if *user_defined {
+                        self.user_functions
+                            .as_ref()
+                            .ok_or_else(|| {
+                                ExecError::Function(rusty_funcs::FuncError::UndefinedFunction {
+                                    name: name.clone(),
+                                    args: datums.iter().map(Datum::type_oid).collect(),
+                                })
+                            })?
+                            .0
+                            .call(name, &datums)?
+                    } else {
                         self.registry
                             .call(name, &datums)
-                            .map_err(ExecError::Function)?,
-                    );
+                            .map_err(ExecError::Function)?
+                    };
+                    out.push(value);
                 }
                 Vector::try_from_datums(&out, self.type_oid)
             }
@@ -1777,6 +1813,7 @@ fn normalized_bits(value: f64) -> u64 {
 pub(crate) struct ExprCompiler<'a> {
     layout: &'a Layout,
     registry: Rc<Registry>,
+    user_functions: Option<Rc<dyn UserFunctionProvider>>,
     params: &'a [Datum],
     subqueries: Option<Rc<SubqueryScope>>,
     outer_bindings: &'a [(Var, Datum)],
@@ -1788,10 +1825,20 @@ impl<'a> ExprCompiler<'a> {
         Self {
             layout,
             registry,
+            user_functions: None,
             params,
             subqueries: None,
             outer_bindings: &[],
         }
+    }
+
+    /// Installs the callback used to evaluate user-defined functions.
+    pub fn with_user_functions(
+        mut self,
+        user_functions: Option<Rc<dyn UserFunctionProvider>>,
+    ) -> Self {
+        self.user_functions = user_functions;
+        self
     }
 
     /// Adds subquery scope and outer-parameter bindings.
@@ -2144,7 +2191,21 @@ impl<'a> ExprCompiler<'a> {
                     .iter()
                     .map(|arg| self.compile(arg))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(self.function(name.clone(), args, *result_type))
+                let user_defined = self.user_functions.as_ref().is_some_and(|provider| {
+                    let arg_types: Vec<u32> = args.iter().map(CompiledExpr::type_oid).collect();
+                    provider.handles(name, &arg_types)
+                });
+                if user_defined {
+                    let kind = ExprKind::Function {
+                        name: name.clone(),
+                        args,
+                        user_defined: true,
+                    };
+                    Ok(CompiledExpr::new(kind, *result_type, self.registry())
+                        .with_user_functions(self.user_functions.clone()))
+                } else {
+                    Ok(self.function(name.clone(), args, *result_type))
+                }
             }
             Expr::JsonFunction {
                 kind,
@@ -2375,7 +2436,11 @@ impl<'a> ExprCompiler<'a> {
     /// Builds a scalar function call.
     fn function(&self, name: String, args: Vec<CompiledExpr>, result_type: u32) -> CompiledExpr {
         CompiledExpr::new(
-            ExprKind::Function { name, args },
+            ExprKind::Function {
+                name,
+                args,
+                user_defined: false,
+            },
             result_type,
             self.registry(),
         )

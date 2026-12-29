@@ -202,10 +202,10 @@ fn plpgsql_strict_function_with_body_and_non_constant_argument() {
 
     run(&mut client, "CREATE TABLE t (id int)");
     run(&mut client, "INSERT INTO t VALUES (1),(NULL)");
-    let error = client
-        .simple_query("SELECT pdouble(id) FROM t")
-        .expect_err("non-constant PL/pgSQL arguments remain unsupported");
-    assert_eq!(error.sqlstate(), Some("0A000"));
+    let results = run(&mut client, "SELECT pdouble(id) FROM t");
+    assert_eq!(results[0].rows.len(), 2);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("2"));
+    assert_eq!(text(&results[0], 1, 0), None);
 
     client.close().expect("clean termination");
     handle.shutdown();

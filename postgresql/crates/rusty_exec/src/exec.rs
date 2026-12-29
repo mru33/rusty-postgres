@@ -48,6 +48,15 @@ fn default_snapshot() -> Snapshot {
     )
 }
 
+/// Evaluates calls to user-defined functions that are not in the built-in
+/// registry.
+pub trait UserFunctionProvider {
+    /// Returns whether `name` is provided for arguments of `arg_types`.
+    fn handles(&self, name: &str, arg_types: &[u32]) -> bool;
+    /// Calls `name` with the already evaluated `args`.
+    fn call(&self, name: &str, args: &[Datum]) -> Result<Datum, ExecError>;
+}
+
 /// Runtime knobs for an [`Executor`].
 #[derive(Clone, Debug)]
 pub struct ExecConfig {
@@ -206,6 +215,7 @@ pub struct Executor {
     sinks: HashMap<u32, Rc<RefCell<dyn TableSink>>>,
     indexes: HashMap<u32, Rc<RefCell<dyn IndexProvider>>>,
     registry: Rc<Registry>,
+    user_functions: Option<Rc<dyn UserFunctionProvider>>,
     config: ExecConfig,
     params: Vec<Datum>,
     lock_manager: Rc<RefCell<dyn LockManager>>,
@@ -227,6 +237,7 @@ impl Executor {
             sinks: HashMap::new(),
             indexes: HashMap::new(),
             registry: Rc::new(Registry::bootstrap()),
+            user_functions: None,
             config,
             params: Vec::new(),
             lock_manager: Rc::new(RefCell::new(InMemoryLockManager::new())),
@@ -253,6 +264,11 @@ impl Executor {
     /// Replaces the function registry.
     pub fn set_registry(&mut self, registry: Registry) {
         self.registry = Rc::new(registry);
+    }
+
+    /// Installs the callback used to evaluate user-defined function calls.
+    pub fn set_user_function_provider(&mut self, provider: Rc<dyn UserFunctionProvider>) {
+        self.user_functions = Some(provider);
     }
 
     /// Sets the values bound to `$1`, `$2`, ... (in order).
@@ -299,6 +315,7 @@ impl Executor {
             sinks: self.sinks.clone(),
             indexes: self.indexes.clone(),
             registry: Rc::clone(&self.registry),
+            user_functions: self.user_functions.clone(),
             config: self.config.clone(),
             params: self.params.clone(),
             lock_manager: Rc::clone(&self.lock_manager),
@@ -337,6 +354,7 @@ impl Executor {
             sinks: &self.sinks,
             indexes: &self.indexes,
             registry: Rc::clone(&self.registry),
+            user_functions: self.user_functions.clone(),
             config: &self.config,
             params: &self.params,
             subqueries: None,
@@ -705,6 +723,7 @@ pub(crate) struct Compiler<'a> {
     pub sinks: &'a HashMap<u32, Rc<RefCell<dyn TableSink>>>,
     pub indexes: &'a HashMap<u32, Rc<RefCell<dyn IndexProvider>>>,
     pub registry: Rc<Registry>,
+    pub user_functions: Option<Rc<dyn UserFunctionProvider>>,
     pub config: &'a ExecConfig,
     pub params: &'a [Datum],
     pub subqueries: Option<Rc<SubqueryScope>>,
@@ -838,6 +857,7 @@ impl Compiler<'_> {
                     sinks: self.sinks,
                     indexes: self.indexes,
                     registry: Rc::clone(&self.registry),
+                    user_functions: self.user_functions.clone(),
                     config: &config,
                     params: self.params,
                     subqueries: None,
@@ -939,6 +959,7 @@ impl Compiler<'_> {
             sinks: self.sinks,
             indexes: self.indexes,
             registry: Rc::clone(&self.registry),
+            user_functions: self.user_functions.clone(),
             config: self.config,
             params: self.params,
             subqueries: Some(scope),
@@ -958,6 +979,7 @@ impl Compiler<'_> {
             sinks: self.sinks.clone(),
             indexes: self.indexes.clone(),
             registry: Rc::clone(&self.registry),
+            user_functions: self.user_functions.clone(),
             config: self.config.clone(),
             params: self.params.to_vec(),
         }
@@ -966,6 +988,7 @@ impl Compiler<'_> {
     /// Compiles an expression against a layout.
     pub fn expr(&self, layout: &Layout, expr: &Expr) -> Result<CompiledExpr, ExecError> {
         ExprCompiler::new(layout, Rc::clone(&self.registry), self.params)
+            .with_user_functions(self.user_functions.clone())
             .with_context(self.subqueries.clone(), self.outer_bindings)
             .compile(expr)
     }
@@ -977,6 +1000,7 @@ impl Compiler<'_> {
         aggregate: &rusty_planner::query::AggregateExpr,
     ) -> Result<CompiledAggregate, ExecError> {
         ExprCompiler::new(layout, Rc::clone(&self.registry), self.params)
+            .with_user_functions(self.user_functions.clone())
             .compile_aggregate(aggregate)
     }
 

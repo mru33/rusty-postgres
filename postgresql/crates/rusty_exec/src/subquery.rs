@@ -26,6 +26,7 @@ pub(crate) struct Runtime {
     pub sinks: HashMap<u32, Rc<RefCell<dyn TableSink>>>,
     pub indexes: HashMap<u32, Rc<RefCell<dyn IndexProvider>>>,
     pub registry: Rc<Registry>,
+    pub user_functions: Option<Rc<dyn crate::exec::UserFunctionProvider>>,
     pub config: ExecConfig,
     pub params: Vec<Datum>,
 }
@@ -42,6 +43,7 @@ impl Runtime {
             sinks: &self.sinks,
             indexes: &self.indexes,
             registry: Rc::clone(&self.registry),
+            user_functions: self.user_functions.clone(),
             config: &self.config,
             params: &self.params,
             subqueries: None,

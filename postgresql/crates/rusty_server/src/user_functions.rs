@@ -1154,6 +1154,15 @@ impl Expander<'_, '_> {
                 Ok(cast_result(kind, call.span, meta))
             }
             PlpgsqlAction::Call(runner) => {
+                if call
+                    .args
+                    .iter()
+                    .any(|argument| !is_constant_argument(argument.expr(), options.params.len()))
+                {
+                    // Leave calls with column or expression arguments in the
+                    // statement so the executor evaluates them once per row.
+                    return Ok(ExprKind::Function(call.clone()));
+                }
                 let args = eval_plpgsql_arguments(
                     call,
                     &options.params,

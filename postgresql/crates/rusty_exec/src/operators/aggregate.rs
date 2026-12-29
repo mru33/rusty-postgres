@@ -1250,6 +1250,7 @@ pub(crate) fn compile(
                 sinks: compiler.sinks,
                 indexes: compiler.indexes,
                 registry: Rc::clone(&compiler.registry),
+                user_functions: compiler.user_functions.clone(),
                 config: &config,
                 params: compiler.params,
                 subqueries: None,

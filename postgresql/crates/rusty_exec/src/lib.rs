@@ -96,7 +96,7 @@ mod subquery;
 mod vector;
 
 pub use error::ExecError;
-pub use exec::{DEFAULT_BATCH_SIZE, ExecConfig, ExecNode, Executor};
+pub use exec::{DEFAULT_BATCH_SIZE, ExecConfig, ExecNode, Executor, UserFunctionProvider};
 pub use index::{
     GinCondition, GinOperator, InMemoryIndex, IndexProvider, KeyBound, KeyRange, Tid, TidBitmap,
 };
