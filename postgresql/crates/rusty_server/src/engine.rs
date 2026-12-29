@@ -11180,35 +11180,34 @@ impl EngineInner {
         crate::srf_target::rewrite_statement(&mut rewritten)?;
         let statement = &rewritten;
         let registry = self.index_registry();
-        let needs_overlay = !self.pending_relations.is_empty()
+        let needs_catalog_clone = !self.pending_relations.is_empty()
             || self.temp_namespaces.contains_key(&session_id)
             || !self.ddl.types.is_empty()
             || !self.ddl.declared_types.is_empty();
-        let plan = if needs_overlay {
-            let mut catalog = self.catalog.clone();
+        let mut owned_catalog;
+        let catalog: &Catalog = if needs_catalog_clone {
+            owned_catalog = self.catalog.clone();
             for relation in self.pending_relations.keys() {
                 let oid = Oid::new(*relation);
                 if !self.relation_visible(oid) {
-                    let _ = catalog.drop_relation(oid);
+                    let _ = owned_catalog.drop_relation(oid);
                 }
             }
             if let Some(namespace) = self.temp_namespaces.get(&session_id) {
                 let mut path = vec![namespace.clone()];
-                path.extend(catalog.search_path().to_vec());
+                path.extend(owned_catalog.search_path().to_vec());
                 let path: Vec<&str> = path.iter().map(String::as_str).collect();
-                catalog.set_search_path(&path).map_err(catalog_error)?;
+                owned_catalog.set_search_path(&path).map_err(catalog_error)?;
             }
-            apply_type_metadata_to_catalog(&mut catalog, &self.ddl);
-            let query = analyze(&catalog, statement).map_err(planner_error)?;
-            Planner::with_indexes(&catalog, &registry)
-                .plan(&query)
-                .map_err(planner_error)?
+            apply_type_metadata_to_catalog(&mut owned_catalog, &self.ddl);
+            &owned_catalog
         } else {
-            let query = analyze(&self.catalog, statement).map_err(planner_error)?;
-            Planner::with_indexes(&self.catalog, &registry)
-                .plan(&query)
-                .map_err(planner_error)?
+            &self.catalog
         };
+        let query = analyze(catalog, statement).map_err(planner_error)?;
+        let plan = Planner::with_indexes(catalog, &registry)
+            .plan(&query)
+            .map_err(planner_error)?;
         if let Some(key) = cache_key {
             self.plan_cache.borrow_mut().insert(key, plan.clone());
         }
@@ -25743,6 +25742,7 @@ impl EngineInner {
             return Ok((Vec::new(), Counts::default()));
         }
         let method = self.relation_method(relation_oid)?;
+        let plan_relation_oids = BTreeSet::from([relation_oid.value()]);
         let mut heap = self.take_heap_store(
             snapshot,
             xid,
@@ -25750,6 +25750,7 @@ impl EngineInner {
             Some(relation_oid),
             backend_pid,
             user,
+            &plan_relation_oids,
         );
         let mut stored_rows = Vec::with_capacity(actions.len());
         let mut failure: Option<DbError> = None;
@@ -26753,6 +26754,7 @@ impl EngineInner {
         sink_oid: Option<Oid>,
         backend_pid: i32,
         user: &str,
+        plan_relation_oids: &BTreeSet<u32>,
     ) -> HeapStore {
         let sequence_rows: BTreeMap<u32, Vec<Vec<Datum>>> = self
             .ddl
@@ -26769,28 +26771,44 @@ impl EngineInner {
                 )
             })
             .collect();
-        let info = if let Some(cached) = self.virtual_rows_cache.borrow().as_ref() {
-            Arc::clone(cached)
+        let needs_virtual = plan_relation_oids.iter().any(|oid| {
+            self.catalog
+                .relation_by_oid(Oid::new(*oid))
+                .ok()
+                .and_then(|rel| self.catalog.namespace_by_oid(rel.namespace).ok())
+                .is_some_and(|ns| ns.name == "information_schema" || ns.name == "pg_catalog")
+        });
+        let virtual_rows = if needs_virtual {
+            let info = if let Some(cached) = self.virtual_rows_cache.borrow().as_ref() {
+                Arc::clone(cached)
+            } else {
+                let built = Arc::new(self.information_schema_rows());
+                *self.virtual_rows_cache.borrow_mut() = Some(Arc::clone(&built));
+                built
+            };
+            let mut virtual_rows = (*info).clone();
+            let publication_snapshot = self.publication_snapshot(snapshot, xid);
+            virtual_rows.extend(crate::system_views::rows(
+                &self.catalog,
+                &self.ddl,
+                &self.transactions.prepared,
+                &publication_snapshot,
+            ));
+            virtual_rows
         } else {
-            let built = Arc::new(self.information_schema_rows());
-            *self.virtual_rows_cache.borrow_mut() = Some(Arc::clone(&built));
-            built
+            BTreeMap::new()
         };
-        let mut virtual_rows = (*info).clone();
-        let publication_snapshot = self.publication_snapshot(snapshot, xid);
-        virtual_rows.extend(crate::system_views::rows(
-            &self.catalog,
-            &self.ddl,
-            &self.transactions.prepared,
-            &publication_snapshot,
-        ));
         let check_constraints = self.collect_check_constraints();
         let domain_constraints = self.collect_domain_constraints();
         let generated_columns = self.collect_generated_columns();
         let virtual_generated_columns = self.collect_virtual_generated_columns();
         let relation_runtime = self.collect_relation_runtime();
         let foreign_keys = self.collect_foreign_keys(&relation_runtime);
-        let rls = self.build_rls_metadata(user);
+        let rls = if self.ddl.policies.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.build_rls_metadata(user)
+        };
         let view_checks = self.pending_view_checks.clone();
         let relations = std::mem::take(&mut self.relations);
         let indexes = std::mem::take(&mut self.indexes);
@@ -26848,6 +26866,11 @@ impl EngineInner {
         capture: Option<Rc<RefCell<CaptureLog>>>,
     ) -> Result<(Vec<Batch>, Counts), DbError> {
         self.check_cancel()?;
+        let mut plan_oids = BTreeSet::new();
+        collect_relation_oids(plan, &mut plan_oids);
+        if let Some(sink_oid) = sink_oid {
+            plan_oids.insert(sink_oid.value());
+        }
         let store = Rc::new(RefCell::new(self.take_heap_store(
             snapshot,
             xid,
@@ -26855,6 +26878,7 @@ impl EngineInner {
             sink_oid,
             backend_pid,
             user,
+            &plan_oids,
         )));
         let plan = rewrite_index_only(plan.clone());
         let has_sequences = !self.ddl.sequences.is_empty()
@@ -27427,7 +27451,11 @@ impl EngineInner {
             database,
             command_counter,
         )?;
-        let rls = self.build_rls_metadata(user);
+        let rls = if self.ddl.policies.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.build_rls_metadata(user)
+        };
         let relation_runtime = self.collect_relation_runtime();
         let foreign_keys = self.collect_foreign_keys(&relation_runtime);
         let mut own_snapshot = snapshot.clone();
