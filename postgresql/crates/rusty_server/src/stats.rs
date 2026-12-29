@@ -244,6 +244,7 @@ struct StatsData {
     statements: BTreeMap<String, StatementCounters>,
     sessions: BTreeMap<i32, SessionActivity>,
     locks: Vec<LockEntry>,
+    shared_reset: BTreeMap<&'static str, SystemTime>,
     evictions: BTreeMap<&'static str, u64>,
 }
 
@@ -295,6 +296,7 @@ impl StatsShared {
                 statements: BTreeMap::new(),
                 sessions: BTreeMap::new(),
                 locks: Vec::new(),
+                shared_reset: BTreeMap::new(),
                 evictions: BTreeMap::new(),
             }),
         })
@@ -332,6 +334,7 @@ impl StatsShared {
     pub(crate) fn reset_table(&self, oid: u32) {
         let mut data = self.lock();
         data.tables.remove(&oid);
+        data.indexes.remove(&oid);
         let indexes: Vec<u32> = data
             .relations
             .iter()
@@ -341,6 +344,24 @@ impl StatsShared {
         for index_oid in indexes {
             data.indexes.remove(&index_oid);
         }
+    }
+
+    /// Resets the counters of one function, like
+    /// `pg_stat_reset_single_function_counters(oid)`.
+    pub(crate) fn reset_function(&self, oid: u32, name: Option<&str>) {
+        let mut data = self.lock();
+        data.functions.remove(&oid.to_string());
+        if let Some(name) = name {
+            data.functions.remove(name);
+        }
+    }
+
+    /// Records a reset of one shared statistics group, like
+    /// `pg_stat_reset_shared(target)`.
+    pub(crate) fn reset_shared_group(&self, target: &'static str) {
+        self.lock()
+            .shared_reset
+            .insert(target, SystemTime::now());
     }
 
     /// Records a database from the catalog.
@@ -883,10 +904,10 @@ impl StatsShared {
             BuiltinKind::XactAllTables => xact_table_rows(&data, RelationScope::All),
             BuiltinKind::XactUserTables => xact_table_rows(&data, RelationScope::User),
             BuiltinKind::XactSysTables => xact_table_rows(&data, RelationScope::System),
-            BuiltinKind::Archiver => archiver_rows(),
-            BuiltinKind::Bgwriter => bgwriter_rows(),
-            BuiltinKind::Checkpointer => checkpointer_rows(),
-            BuiltinKind::Wal => wal_rows(),
+            BuiltinKind::Archiver => archiver_rows(&data),
+            BuiltinKind::Bgwriter => bgwriter_rows(&data),
+            BuiltinKind::Checkpointer => checkpointer_rows(&data),
+            BuiltinKind::Wal => wal_rows(&data),
             BuiltinKind::DatabaseConflicts => database_conflict_rows(&data),
             BuiltinKind::Io => Vec::new(),
             BuiltinKind::ProgressAnalyze => Vec::new(),
@@ -1997,7 +2018,11 @@ fn xact_table_rows(data: &StatsData, scope: RelationScope) -> Vec<Vec<Datum>> {
         .collect()
 }
 
-fn archiver_rows() -> Vec<Vec<Datum>> {
+fn shared_reset_datum(data: &StatsData, target: &'static str) -> Datum {
+    timestamp_datum(data.shared_reset.get(target).copied())
+}
+
+fn archiver_rows(data: &StatsData) -> Vec<Vec<Datum>> {
     vec![vec![
         Datum::Int8(0),
         Datum::Null,
@@ -2005,11 +2030,11 @@ fn archiver_rows() -> Vec<Vec<Datum>> {
         Datum::Int8(0),
         Datum::Null,
         Datum::Null,
-        Datum::Null,
+        shared_reset_datum(data, "archiver"),
     ]]
 }
 
-fn bgwriter_rows() -> Vec<Vec<Datum>> {
+fn bgwriter_rows(data: &StatsData) -> Vec<Vec<Datum>> {
     vec![vec![
         Datum::Int8(0),
         Datum::Int8(0),
@@ -2021,11 +2046,11 @@ fn bgwriter_rows() -> Vec<Vec<Datum>> {
         Datum::Int8(0),
         Datum::Int8(0),
         Datum::Int8(0),
-        Datum::Null,
+        shared_reset_datum(data, "bgwriter"),
     ]]
 }
 
-fn checkpointer_rows() -> Vec<Vec<Datum>> {
+fn checkpointer_rows(data: &StatsData) -> Vec<Vec<Datum>> {
     vec![vec![
         Datum::Int8(0),
         Datum::Int8(0),
@@ -2035,11 +2060,11 @@ fn checkpointer_rows() -> Vec<Vec<Datum>> {
         Datum::Float8(0.0),
         Datum::Float8(0.0),
         Datum::Int8(0),
-        Datum::Null,
+        shared_reset_datum(data, "checkpointer"),
     ]]
 }
 
-fn wal_rows() -> Vec<Vec<Datum>> {
+fn wal_rows(data: &StatsData) -> Vec<Vec<Datum>> {
     vec![vec![
         Datum::Int8(0),
         Datum::Int8(0),
@@ -2049,7 +2074,7 @@ fn wal_rows() -> Vec<Vec<Datum>> {
         Datum::Int8(0),
         Datum::Float8(0.0),
         Datum::Float8(0.0),
-        Datum::Null,
+        shared_reset_datum(data, "wal"),
     ]]
 }
 

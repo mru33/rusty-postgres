@@ -140,9 +140,10 @@ const RELATIONS_MAGIC: &[u8; 8] = b"RUSTYREL";
 ///
 /// Version 2 adds inheritance and partition records; version 3 adds the
 /// row-security flags; version 4 adds `relpages` and `reltuples`; version 5
-/// adds the relation `fillfactor` and the index `clustered` flag; older files
+/// adds the relation `fillfactor` and the index `clustered` flag; version 6
+/// adds the index column ordering options and `INCLUDE` columns; older files
 /// are still read for compatibility.
-const RELATIONS_VERSION: u32 = 5;
+const RELATIONS_VERSION: u32 = 6;
 
 /// Maximum number of live rows read per relation when `ANALYZE` builds
 /// statistics. Larger relations are sampled from the first rows up to this cap.
@@ -815,8 +816,11 @@ pub(crate) struct EngineInner {
     transactions: Arc<SharedTransactions>,
     relations: BTreeMap<u32, TableStorage>,
     indexes: BTreeMap<u32, IndexStorage>,
-    clog: Clog,
+    clog: Arc<Clog>,
     next_xid: TransactionId,
+    /// Most recently committed transaction id and its commit time in
+    /// microseconds since the PostgreSQL epoch, for `pg_last_committed_xact()`.
+    last_committed_xact: Option<(u32, i64)>,
     active: BTreeSet<u32>,
     temporary: BTreeMap<i32, BTreeSet<u32>>,
     temp_namespaces: BTreeMap<i32, String>,
@@ -1220,9 +1224,15 @@ impl Engine {
         for entry in stored_indexes {
             match catalog.index_by_oid(entry.oid).cloned() {
                 Err(_) => catalog.add_index(entry.clone()).map_err(catalog_error)?,
-                Ok(existing) if existing.clustered != entry.clustered => {
+                Ok(existing)
+                    if existing.clustered != entry.clustered
+                        || existing.column_options != entry.column_options
+                        || existing.include_columns != entry.include_columns =>
+                {
                     let mut updated = existing;
                     updated.clustered = entry.clustered;
+                    updated.column_options = entry.column_options.clone();
+                    updated.include_columns = entry.include_columns.clone();
                     catalog.drop_index(entry.oid).map_err(catalog_error)?;
                     catalog.add_index(updated).map_err(catalog_error)?;
                 }
@@ -1236,7 +1246,7 @@ impl Engine {
             );
         }
 
-        let clog = Clog::open(data_dir.join("pg_xact")).map_err(mvcc_error)?;
+        let clog = Arc::new(Clog::open(data_dir.join("pg_xact")).map_err(mvcc_error)?);
         let next_xid_path = data_dir.join("global").join(NEXT_XID_FILE);
         let mut next_xid = read_next_xid(&next_xid_path)?;
         if let Some(raw) = store_next_xid {
@@ -1258,6 +1268,7 @@ impl Engine {
             indexes,
             clog,
             next_xid,
+            last_committed_xact: None,
             active: BTreeSet::new(),
             temporary: BTreeMap::new(),
             temp_namespaces: BTreeMap::new(),
@@ -1692,6 +1703,8 @@ impl Drop for SessionContextGuard {
         rusty_funcs::set_relation_oid_resolver(None);
         rusty_funcs::set_privilege_provider(None);
         rusty_funcs::set_acl_provider(None);
+        rusty_funcs::set_stat_helper_provider(None);
+        rusty_funcs::set_txid_status_provider(None);
     }
 }
 
@@ -1802,6 +1815,7 @@ fn engine_loop(requests: Receiver<Request>) {
                 let result = match inner.as_mut() {
                     Some(inner) => {
                         inner.apply_session_catalog(&session);
+                        inner.install_stat_helper_provider();
                         let _guard = SessionContextGuard;
                         describe_statement(inner, &statement)
                     }
@@ -1828,6 +1842,7 @@ fn engine_loop(requests: Receiver<Request>) {
                 let result = match inner.as_mut() {
                     Some(inner) => {
                         inner.apply_session_catalog(&session);
+                        inner.install_stat_helper_provider();
                         let _guard = SessionContextGuard;
                         inner.copy_columns(&statement, session.backend_pid)
                     }
@@ -1864,6 +1879,7 @@ fn engine_loop(requests: Receiver<Request>) {
                 let outcome = match inner.as_mut() {
                     Some(inner) => {
                         inner.apply_session_catalog(&session);
+                        inner.install_stat_helper_provider();
                         let _guard = SessionContextGuard;
                         inner.copy_to_context(context, &statement)
                     }
@@ -1906,6 +1922,7 @@ fn engine_loop(requests: Receiver<Request>) {
                                 lookup_object_acl(&acl_catalog, classid, objid, objsubid)
                             },
                         )));
+                        inner.install_stat_helper_provider();
                         let _guard = SessionContextGuard;
                         let mut context = context;
                         context.user = session.user;
@@ -2813,7 +2830,7 @@ struct HeapStore {
     foreign_keys: Vec<ForeignKeyDef>,
     sequence_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
     virtual_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
-    clog: Clog,
+    clog: Arc<Clog>,
     snapshot: Snapshot,
     xid: TransactionId,
     command_id: CommandId,
@@ -4670,6 +4687,36 @@ fn parse_command_rows(tag: &str) -> usize {
 
 
 impl EngineInner {
+    /// Installs the statistics/catalog helper providers for one engine
+    /// request.
+    fn install_stat_helper_provider(&self) {
+        let state = crate::stat_helpers::StatHelperState {
+            stats: Arc::clone(&self.stats),
+            catalog: self.catalog.clone(),
+            ddl: self.ddl.clone(),
+            transactions: Arc::clone(&self.transactions),
+            last_committed_xact: self.last_committed_xact,
+        };
+        rusty_funcs::set_stat_helper_provider(Some(Arc::new(move |request| {
+            state.evaluate(request)
+        })));
+        let clog = Arc::clone(&self.clog);
+        let next_xid = self.next_xid;
+        rusty_funcs::set_txid_status_provider(Some(Arc::new(move |xid| {
+            let transaction = TransactionId::from_u32(xid);
+            if !transaction.is_normal() || !transaction.is_older_than(next_xid) {
+                return None;
+            }
+            match clog.get_status(transaction) {
+                TransactionStatus::Committed => Some("committed".to_owned()),
+                TransactionStatus::Aborted => Some("aborted".to_owned()),
+                TransactionStatus::InProgress | TransactionStatus::SubCommitted => {
+                    Some("in progress".to_owned())
+                }
+            }
+        })));
+    }
+
     /// Returns the statement-cancelled error when the current request's
     /// cancellation flag is set.
     fn check_cancel(&self) -> Result<(), DbError> {
@@ -5312,6 +5359,9 @@ impl EngineInner {
         self.clog
             .set_status(xid, TransactionStatus::Committed)
             .map_err(mvcc_error)?;
+        if xid.is_normal() {
+            self.last_committed_xact = Some((xid.as_u32(), crate::stat_helpers::now_pg_micros()));
+        }
         self.active.remove(&entry.xid);
         self.clog.checkpoint().map_err(mvcc_error)?;
         write_next_xid(&self.next_xid_path, self.next_xid)?;
@@ -5994,6 +6044,10 @@ impl EngineInner {
             self.clog
                 .set_status(xid, TransactionStatus::Committed)
                 .map_err(mvcc_error)?;
+            if xid.is_normal() {
+                self.last_committed_xact =
+                    Some((xid.as_u32(), crate::stat_helpers::now_pg_micros()));
+            }
             self.active.remove(&xid.as_u32());
             self.clog.checkpoint().map_err(mvcc_error)?;
             write_next_xid(&self.next_xid_path, self.next_xid)?;
@@ -10887,11 +10941,36 @@ impl EngineInner {
             ));
         }
 
+        let mut include_columns = Vec::with_capacity(create.include.len());
+        for included in &create.include {
+            let attribute = relation
+                .attribute(&included.value)
+                .map_err(|_| DbError::undefined_column(&included.value))?;
+            include_columns.push(attribute.attnum);
+        }
+        let column_options: Vec<rusty_catalog::IndexColumnOption> = create
+            .columns
+            .iter()
+            .map(|column| {
+                let descending = matches!(column.order, Some(rusty_sql::ast::SortOrder::Desc));
+                let nulls_first = match column.nulls {
+                    Some(rusty_sql::ast::NullsOrder::First) => true,
+                    Some(rusty_sql::ast::NullsOrder::Last) => false,
+                    None => descending,
+                };
+                rusty_catalog::IndexColumnOption {
+                    descending,
+                    nulls_first,
+                }
+            })
+            .collect();
         let index_oid = self.catalog.allocate_oid().map_err(catalog_error)?;
         let mut entry = IndexEntry::new(index_oid, &name, namespace, relation_oid, access_method)
             .map_err(catalog_error)?
             .with_unique(create.unique)
-            .with_columns(attnums.clone());
+            .with_columns(attnums.clone())
+            .with_column_options(column_options)
+            .with_include_columns(include_columns);
         for expression in &expressions {
             entry = entry.with_expression(expression.clone());
         }
@@ -25159,7 +25238,7 @@ impl EngineInner {
         let view_checks = self.pending_view_checks.clone();
         let relations = std::mem::take(&mut self.relations);
         let indexes = std::mem::take(&mut self.indexes);
-        let clog = std::mem::replace(&mut self.clog, Clog::in_memory());
+        let clog = std::mem::replace(&mut self.clog, Arc::new(Clog::in_memory()));
         HeapStore {
             data_dir: self.data_dir.clone(),
             stats: std::sync::Arc::clone(&self.stats),
@@ -26197,6 +26276,15 @@ impl EngineInner {
             }
             put_str(&mut payload, &entry.name);
             payload.push(u8::from(entry.clustered));
+            put_u32(&mut payload, entry.column_options.len() as u32);
+            for option in &entry.column_options {
+                payload.push(u8::from(option.descending));
+                payload.push(u8::from(option.nulls_first));
+            }
+            put_u32(&mut payload, entry.include_columns.len() as u32);
+            for column in &entry.include_columns {
+                payload.extend_from_slice(&column.to_le_bytes());
+            }
         }
         let mut bytes = Vec::new();
         bytes.extend_from_slice(RELATIONS_MAGIC);
@@ -29379,24 +29467,30 @@ fn parse_search_path_guc(value: &str, user: &str, temp_namespace: Option<&str>) 
 }
 
 /// Resolves a relation name against a catalog using its current search path.
-fn relation_oid_in_catalog(catalog: &Catalog, name: &str) -> Option<u32> {
+pub(crate) fn relation_oid_in_catalog(catalog: &Catalog, name: &str) -> Option<u32> {
     let object = parse_sequence_name(name);
     match object.parts.as_slice() {
         [relation] => {
             let relation_name = rusty_catalog::quote_ident(&relation.value);
+            if let Ok(found) = catalog.relation(&relation_name) {
+                return Some(found.oid.value());
+            }
             catalog
-                .relation(&relation_name)
-                .ok()
-                .map(|relation| relation.oid.value())
+                .indexes()
+                .find(|index| index.name == relation.value)
+                .map(|index| index.oid.value())
         }
         [namespace, relation] => {
             let namespace_name = rusty_catalog::quote_ident(&namespace.value);
             let relation_name = rusty_catalog::quote_ident(&relation.value);
             let namespace = catalog.namespace(&namespace_name).ok()?;
+            if let Ok(found) = catalog.relation_in(namespace.oid, &relation_name) {
+                return Some(found.oid.value());
+            }
             catalog
-                .relation_in(namespace.oid, &relation_name)
-                .ok()
-                .map(|relation| relation.oid.value())
+                .indexes()
+                .find(|index| index.name == relation.value && index.namespace == namespace.oid)
+                .map(|index| index.oid.value())
         }
         _ => None,
     }
@@ -34004,12 +34098,39 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
                 } else {
                     false
                 };
+                let column_options = if version >= 6 {
+                    let count = reader.u32()?;
+                    let mut options = Vec::with_capacity(count as usize);
+                    for _ in 0..count {
+                        let descending = reader.u8()? != 0;
+                        let nulls_first = reader.u8()? != 0;
+                        options.push(rusty_catalog::IndexColumnOption {
+                            descending,
+                            nulls_first,
+                        });
+                    }
+                    options
+                } else {
+                    Vec::new()
+                };
+                let include_columns = if version >= 6 {
+                    let count = reader.u32()?;
+                    let mut included = Vec::with_capacity(count as usize);
+                    for _ in 0..count {
+                        included.push(reader.i16()?);
+                    }
+                    included
+                } else {
+                    Vec::new()
+                };
                 let mut entry = IndexEntry::new(oid, &name, namespace, relation, access_method)
                     .map_err(catalog_error)?
                     .with_unique(unique)
                     .with_primary(primary)
                     .with_clustered(clustered)
-                    .with_columns(columns);
+                    .with_columns(columns)
+                    .with_column_options(column_options)
+                    .with_include_columns(include_columns);
                 for expression in expressions {
                     entry = entry.with_expression(expression);
                 }

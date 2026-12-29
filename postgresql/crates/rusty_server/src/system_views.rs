@@ -963,7 +963,7 @@ fn timestamp_datum(seconds: u64) -> Datum {
 
 /// Builds the rows of `pg_prepared_xacts` from the prepared-transaction
 /// registry.
-fn pg_prepared_xacts_rows(
+pub(crate) fn pg_prepared_xacts_rows(
     catalog: &Catalog,
     prepared: &rusty_txn::PreparedTransactions,
 ) -> Vec<Vec<Datum>> {
