@@ -198,7 +198,7 @@ pub use privilege::{
     PrivilegeObject, PrivilegeProvider, PrivilegeProviderError, PrivilegeRequest, PrivilegeUser,
     set_privilege_provider,
 };
-pub use record::{RecordField, record_fields};
+pub use record::{RecordValue, record_fields};
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};
 pub use textsearch_state::{
     TextSearchCatalog, TextSearchConfiguration, TextSearchDictionary, TextSearchParser,

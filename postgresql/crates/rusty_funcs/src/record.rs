@@ -19,7 +19,7 @@ use crate::registry::{OID_ANY, Registry, scalar};
 
 /// One field of a composite value.
 #[derive(Clone, Debug, PartialEq)]
-pub enum RecordField {
+pub enum RecordValue {
     /// SQL NULL field.
     Null,
     /// A field carrying its Rust datum and type.
@@ -124,15 +124,15 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
 }
 
 /// Converts an argument into composite fields.
-pub fn record_fields(value: &Datum) -> Result<Vec<RecordField>, FuncError> {
+pub fn record_fields(value: &Datum) -> Result<Vec<RecordValue>, FuncError> {
     match value {
         Datum::Array(items) => Ok(items
             .iter()
             .map(|item| {
                 if item.is_null() {
-                    RecordField::Null
+                    RecordValue::Null
                 } else {
-                    RecordField::Typed(item.clone())
+                    RecordValue::Typed(item.clone())
                 }
             })
             .collect()),
@@ -141,8 +141,8 @@ pub fn record_fields(value: &Datum) -> Result<Vec<RecordField>, FuncError> {
             Ok(parsed
                 .into_iter()
                 .map(|field| match field {
-                    Some(text) => RecordField::Text(text),
-                    None => RecordField::Null,
+                    Some(text) => RecordValue::Text(text),
+                    None => RecordValue::Null,
                 })
                 .collect())
         }
@@ -183,16 +183,16 @@ pub fn record_text(value: &Datum) -> Result<String, FuncError> {
 }
 
 /// Returns whether a field is SQL NULL.
-fn field_is_null(field: &RecordField) -> bool {
-    matches!(field, RecordField::Null)
+fn field_is_null(field: &RecordValue) -> bool {
+    matches!(field, RecordValue::Null)
 }
 
 /// Returns the text image of a non-null field.
-fn field_image(field: &RecordField) -> String {
+fn field_image(field: &RecordValue) -> String {
     match field {
-        RecordField::Null => String::new(),
-        RecordField::Typed(value) => value.to_string(),
-        RecordField::Text(text) => text.clone(),
+        RecordValue::Null => String::new(),
+        RecordValue::Typed(value) => value.to_string(),
+        RecordValue::Text(text) => text.clone(),
     }
 }
 
@@ -217,15 +217,15 @@ fn compare_typed(left: &Datum, right: &Datum) -> Result<Ordering, FuncError> {
 /// Compares two record fields using PostgreSQL's numeric ordering, where
 /// NULL sorts greater than any non-null value.
 fn compare_field(
-    left: &RecordField,
-    right: &RecordField,
+    left: &RecordValue,
+    right: &RecordValue,
     column: usize,
 ) -> Result<Ordering, FuncError> {
     match (left, right) {
-        (RecordField::Null, RecordField::Null) => Ok(Ordering::Equal),
-        (RecordField::Null, _) => Ok(Ordering::Greater),
-        (_, RecordField::Null) => Ok(Ordering::Less),
-        (RecordField::Typed(left), RecordField::Typed(right)) => {
+        (RecordValue::Null, RecordValue::Null) => Ok(Ordering::Equal),
+        (RecordValue::Null, _) => Ok(Ordering::Greater),
+        (_, RecordValue::Null) => Ok(Ordering::Less),
+        (RecordValue::Typed(left), RecordValue::Typed(right)) => {
             let left_oid = left.type_oid();
             let right_oid = right.type_oid();
             if left_oid != right_oid && !(is_numeric_oid(left_oid) && is_numeric_oid(right_oid)) {
@@ -241,19 +241,19 @@ fn compare_field(
             }
             compare_typed(left, right)
         }
-        (RecordField::Typed(left), RecordField::Text(right)) => {
+        (RecordValue::Typed(left), RecordValue::Text(right)) => {
             match TypeIo::from_text(left.type_oid(), right) {
                 Ok(parsed) => compare_typed(left, &parsed),
                 Err(_) => Ok(left.to_string().cmp(right)),
             }
         }
-        (RecordField::Text(left), RecordField::Typed(right)) => {
+        (RecordValue::Text(left), RecordValue::Typed(right)) => {
             match TypeIo::from_text(right.type_oid(), left) {
                 Ok(parsed) => compare_typed(&parsed, right),
                 Err(_) => Ok(left.cmp(&right.to_string())),
             }
         }
-        (RecordField::Text(left), RecordField::Text(right)) => Ok(left.cmp(right)),
+        (RecordValue::Text(left), RecordValue::Text(right)) => Ok(left.cmp(right)),
     }
 }
 
@@ -543,11 +543,11 @@ fn record_send(args: &[Datum]) -> Result<Datum, FuncError> {
     bytes.extend_from_slice(&count.to_be_bytes());
     for field in fields {
         match field {
-            RecordField::Null => {
+            RecordValue::Null => {
                 bytes.extend_from_slice(&OID_TEXT.to_be_bytes());
                 bytes.extend_from_slice(&(-1i32).to_be_bytes());
             }
-            RecordField::Typed(datum) => {
+            RecordValue::Typed(datum) => {
                 let type_oid = datum.type_oid();
                 let encoded = match TypeIo::to_binary_oid(type_oid, &datum) {
                     Ok(encoded) => (type_oid, encoded),
@@ -558,7 +558,7 @@ fn record_send(args: &[Datum]) -> Result<Datum, FuncError> {
                 bytes.extend_from_slice(&length.to_be_bytes());
                 bytes.extend_from_slice(&encoded.1);
             }
-            RecordField::Text(text) => {
+            RecordValue::Text(text) => {
                 bytes.extend_from_slice(&OID_TEXT.to_be_bytes());
                 let length = i32::try_from(text.len()).map_err(|_| FuncError::Overflow)?;
                 bytes.extend_from_slice(&length.to_be_bytes());

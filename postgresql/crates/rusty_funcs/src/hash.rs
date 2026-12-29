@@ -20,7 +20,7 @@ use rusty_types::range::{Bound, MultirangeDatum, Range, RangeDatum};
 use crate::error::FuncError;
 use crate::function::ScalarFn;
 use crate::privilege::{AclItem, parse_acl_item};
-use crate::record::{RecordField, record_fields};
+use crate::record::{RecordValue, record_fields};
 use crate::registry::{OID_ANY, Registry, scalar};
 
 /// Canonical quiet NaN bit pattern used by PostgreSQL's `get_float8_nan()`.
@@ -2052,9 +2052,9 @@ fn hash_record(args: &[Datum]) -> Result<Datum, FuncError> {
     let mut result = 0u32;
     for field in fields {
         let element_hash = match field {
-            RecordField::Null => 0,
-            RecordField::Typed(datum) => hash_datum_32(&datum)?,
-            RecordField::Text(text) => hash_bytes(text.as_bytes()),
+            RecordValue::Null => 0,
+            RecordValue::Typed(datum) => hash_datum_32(&datum)?,
+            RecordValue::Text(text) => hash_bytes(text.as_bytes()),
         };
         result = result
             .wrapping_shl(5)
@@ -2071,9 +2071,9 @@ fn hash_record_extended(args: &[Datum]) -> Result<Datum, FuncError> {
     let mut result = 0u64;
     for field in fields {
         let element_hash = match field {
-            RecordField::Null => 0,
-            RecordField::Typed(datum) => hash_datum_64(&datum, seed)?,
-            RecordField::Text(text) => hash_bytes_extended(text.as_bytes(), seed),
+            RecordValue::Null => 0,
+            RecordValue::Typed(datum) => hash_datum_64(&datum, seed)?,
+            RecordValue::Text(text) => hash_bytes_extended(text.as_bytes(), seed),
         };
         result = result
             .wrapping_shl(5)
