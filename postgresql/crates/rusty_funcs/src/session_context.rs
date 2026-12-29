@@ -28,6 +28,83 @@ pub type NotifyProvider = Arc<dyn Fn(String, String) + Send + Sync>;
 /// Used by `pg_cancel_backend(pid)` and `pg_terminate_backend(pid)`.
 pub type BackendControl = Arc<dyn Fn(i32) -> bool + Send + Sync>;
 
+/// One row of `pg_settings` / `pg_show_all_settings()`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettingDetail {
+    /// Configuration parameter name.
+    pub name: String,
+    /// Current value as text.
+    pub setting: String,
+    /// Unit of the setting, when known.
+    pub unit: Option<String>,
+    /// Parameter category.
+    pub category: Option<String>,
+    /// One-line description.
+    pub short_desc: Option<String>,
+    /// Additional description.
+    pub extra_desc: Option<String>,
+    /// Context in which the parameter can be changed.
+    pub context: Option<String>,
+    /// Parameter value type.
+    pub vartype: Option<String>,
+    /// Source of the current value.
+    pub source: Option<String>,
+    /// Minimum allowed value.
+    pub min_val: Option<String>,
+    /// Maximum allowed value.
+    pub max_val: Option<String>,
+    /// Allowed values for enum parameters.
+    pub enumvals: Option<Vec<String>>,
+    /// Compiled-in default value.
+    pub boot_val: Option<String>,
+    /// Value a RESET would restore.
+    pub reset_val: Option<String>,
+    /// Source configuration file.
+    pub sourcefile: Option<String>,
+    /// Source line number.
+    pub sourceline: Option<i32>,
+    /// Whether a restart is required for the change to take effect.
+    pub pending_restart: bool,
+}
+
+/// One row of `pg_prepared_statements` / `pg_prepared_statement()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedStatementInfo {
+    /// Prepared statement name.
+    pub name: String,
+    /// Statement text as submitted or deparsed.
+    pub statement: String,
+    /// Creation time as seconds since the Unix epoch.
+    pub prepare_time: u64,
+    /// Expected parameter type names.
+    pub parameter_types: Vec<String>,
+    /// Result column type names; `None` when the statement has no result.
+    pub result_types: Option<Vec<String>>,
+    /// Whether the statement was created by SQL `PREPARE`.
+    pub from_sql: bool,
+    /// Generic plan count.
+    pub generic_plans: i64,
+    /// Custom plan count.
+    pub custom_plans: i64,
+}
+
+/// One row of `pg_cursors`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorInfo {
+    /// Cursor name.
+    pub name: String,
+    /// Query string that declared the cursor.
+    pub statement: String,
+    /// Whether the cursor is declared `WITH HOLD`.
+    pub is_holdable: bool,
+    /// Whether the cursor is declared `BINARY`.
+    pub is_binary: bool,
+    /// Whether the cursor is declared `SCROLL`.
+    pub is_scrollable: bool,
+    /// Creation time as seconds since the Unix epoch.
+    pub creation_time: u64,
+}
+
 /// Session values visible to built-in functions during one statement.
 #[derive(Clone)]
 pub struct SessionContext {
@@ -57,6 +134,12 @@ pub struct SessionContext {
     pub cancel_backend: Option<BackendControl>,
     /// Callback that terminates another backend by process id.
     pub terminate_backend: Option<BackendControl>,
+    /// Full setting metadata for `pg_show_all_settings()` and `pg_settings`.
+    pub setting_details: Vec<SettingDetail>,
+    /// Prepared statements visible to `pg_prepared_statement()`.
+    pub prepared_statements: Vec<PreparedStatementInfo>,
+    /// Open cursors visible to `pg_cursors`.
+    pub cursors: Vec<CursorInfo>,
 }
 
 impl fmt::Debug for SessionContext {
@@ -75,6 +158,9 @@ impl fmt::Debug for SessionContext {
             .field("cancel", &self.cancel.is_some())
             .field("cancel_backend", &self.cancel_backend.is_some())
             .field("terminate_backend", &self.terminate_backend.is_some())
+            .field("setting_details", &self.setting_details.len())
+            .field("prepared_statements", &self.prepared_statements.len())
+            .field("cursors", &self.cursors.len())
             .finish()
     }
 }

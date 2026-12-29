@@ -41,7 +41,9 @@ use rusty_pgwire::{
     parameter_status, parse_complete, portal_suspended, read_frontend_message, read_startup,
     ready_for_query, row_description,
 };
-use rusty_funcs::SessionContext;
+use rusty_funcs::{
+    CursorInfo, PreparedStatementInfo, SessionContext, SettingDetail,
+};
 use rusty_sql::ast::Statement;
 use rusty_sql::{ParseError, parse_sql};
 use rusty_txn::{IsolationLevel, LockOwner, SharedTransactions};
@@ -52,7 +54,9 @@ use crate::auth;
 use crate::dispatch::{self, QueryResult};
 use crate::engine::{ConnectionLimits, Engine, TxnContext, set_catalog_introspect_dir};
 use crate::error::{DbError, sqlstate};
-use crate::guc::{GucError, GucMap, GucSource};
+use crate::guc::{
+    GUC_DEFINITIONS, GucContext, GucError, GucKind, GucMap, GucSource, definition as guc_definition,
+};
 use crate::notifications::{Notification, NotificationHub};
 use crate::server::ServerState;
 use crate::state::SessionState;
@@ -811,10 +815,120 @@ fn startup_parameters(state: &SessionState) -> Vec<(&'static str, String)> {
 struct PreparedStatement {
     /// The parsed statement; `None` for an empty query.
     statement: Option<Statement>,
+    /// Original query text supplied by `Parse`.
+    query: String,
     /// Parameter type OIDs supplied by `Parse`.
     parameter_types: Vec<i32>,
     /// Result shape, computed at parse time.
     fields: Option<Vec<FieldDescription>>,
+    /// Creation time as seconds since the Unix epoch.
+    prepare_time: u64,
+}
+
+/// A statement prepared with the SQL `PREPARE` command.
+#[derive(Clone)]
+struct SqlPreparedStatement {
+    /// The parsed inner statement.
+    statement: Statement,
+    /// Text shown in `pg_prepared_statements.statement`.
+    statement_text: String,
+    /// Expected parameter type names.
+    parameter_types: Vec<String>,
+    /// Creation time as seconds since the Unix epoch.
+    prepare_time: u64,
+}
+
+/// Returns the current Unix time in seconds.
+fn unix_time_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Renders a parsed type name from a SQL `PREPARE` declaration.
+fn type_name_text(name: &rusty_sql::ast::TypeName) -> String {
+    let mut text = name.words.join(" ");
+    for _ in &name.array_dims {
+        text.push_str("[]");
+    }
+    text
+}
+
+/// Builds the full `pg_settings` metadata rows for a GUC map.
+fn build_setting_details(gucs: &GucMap) -> Vec<SettingDetail> {
+    let mut names: BTreeSet<String> = GUC_DEFINITIONS
+        .iter()
+        .map(|definition| definition.name.to_owned())
+        .collect();
+    names.extend(gucs.settings().map(|(name, _)| name.to_owned()));
+    names
+        .into_iter()
+        .map(|name| {
+            let definition = guc_definition(&name);
+            let setting = gucs
+                .get(&name)
+                .map(str::to_owned)
+                .or_else(|| definition.map(|def| def.default_value.to_owned()))
+                .unwrap_or_default();
+            let context = definition.map(|def| {
+                match def.context {
+                    GucContext::Internal => "internal",
+                    GucContext::Postmaster => "postmaster",
+                    GucContext::Sighup => "sighup",
+                    GucContext::Backend => "backend",
+                    GucContext::Superuser => "superuser",
+                    GucContext::User => "user",
+                }
+                .to_owned()
+            });
+            let vartype = definition.map(|def| {
+                match def.kind {
+                    GucKind::Bool => "bool",
+                    GucKind::Integer => "integer",
+                    GucKind::Real => "real",
+                    GucKind::Enum(_) => "enum",
+                    GucKind::String => "string",
+                }
+                .to_owned()
+            });
+            let enumvals = definition.and_then(|def| match def.kind {
+                GucKind::Enum(values) => {
+                    Some(values.iter().map(|value| (*value).to_owned()).collect())
+                }
+                _ => None,
+            });
+            let source = gucs.source(&name).map(|source| {
+                match source {
+                    GucSource::Default => "default",
+                    GucSource::ConfigurationFile => "configuration file",
+                    GucSource::CommandLine => "command line",
+                    GucSource::Startup => "client",
+                    GucSource::Session => "session",
+                }
+                .to_owned()
+            });
+            SettingDetail {
+                name,
+                setting: setting.clone(),
+                unit: None,
+                category: None,
+                short_desc: definition.map(|def| def.description.to_owned()),
+                extra_desc: None,
+                context,
+                vartype,
+                source,
+                min_val: None,
+                max_val: None,
+                enumvals,
+                boot_val: definition.map(|def| def.default_value.to_owned()),
+                reset_val: Some(setting),
+                sourcefile: None,
+                sourceline: None,
+                pending_restart: false,
+            }
+        })
+        .collect()
 }
 
 /// A bound portal.
@@ -1068,6 +1182,16 @@ struct CursorState {
     fields: Vec<FieldDescription>,
     rows: Vec<Vec<Datum>>,
     position: usize,
+    /// Deparsed query text shown in `pg_cursors`.
+    statement: String,
+    /// Whether the cursor was declared `WITH HOLD`.
+    is_holdable: bool,
+    /// Whether the cursor was declared `BINARY`.
+    is_binary: bool,
+    /// Whether the cursor was declared `SCROLL`.
+    is_scrollable: bool,
+    /// Declaration time as seconds since the Unix epoch.
+    creation_time: u64,
 }
 
 /// The state of one connection after startup.
@@ -1083,7 +1207,7 @@ struct Session {
     statement_started: Instant,
     copy_in: Option<CopyInState>,
     prepared: BTreeMap<String, PreparedStatement>,
-    sql_prepared: BTreeMap<String, Statement>,
+    sql_prepared: BTreeMap<String, SqlPreparedStatement>,
     portals: BTreeMap<String, Portal>,
     extended_error: bool,
     cursors: BTreeMap<String, CursorState>,
@@ -1695,11 +1819,24 @@ impl Session {
                         format!("prepared statement \"{name}\" already exists"),
                     ));
                 }
-                self.sql_prepared.insert(name, (*prepare.statement).clone());
+                let statement_text = format!(
+                    "PREPARE {name} AS {}",
+                    rusty_sql::deparse::deparse_statement(prepare.statement.as_ref())
+                );
+                let parameter_types = prepare.param_types.iter().map(type_name_text).collect();
+                self.sql_prepared.insert(
+                    name,
+                    SqlPreparedStatement {
+                        statement: (*prepare.statement).clone(),
+                        statement_text,
+                        parameter_types,
+                        prepare_time: unix_time_seconds(),
+                    },
+                );
                 Ok(QueryResult::command("PREPARE"))
             }
             Statement::Execute(execute) => {
-                let inner = self
+                let entry = self
                     .sql_prepared
                     .get(&execute.name.value)
                     .cloned()
@@ -1711,7 +1848,7 @@ impl Session {
                 for expr in &execute.params {
                     args.push(crate::exec::eval_expr(&self.state, expr)?.datum);
                 }
-                self.execute_statement(&inner, &args)
+                self.execute_statement(&entry.statement, &args)
             }
             Statement::Deallocate(deallocate) => {
                 if self.state.failed() {
@@ -2072,8 +2209,10 @@ impl Session {
             name.to_owned(),
             PreparedStatement {
                 statement,
+                query: query.to_owned(),
                 parameter_types: parameter_types.to_vec(),
                 fields,
+                prepare_time: unix_time_seconds(),
             },
         );
         if name.is_empty() {
@@ -2597,6 +2736,9 @@ impl Session {
                 format!("cursor \"{}\" already exists", declare.name.value),
             ));
         }
+        let statement = rusty_sql::deparse::deparse_statement(&Statement::Select(
+            *declare.query.clone(),
+        ));
         let result = self.execute_statement(&Statement::Select(*declare.query.clone()), &[])?;
         self.cursors.insert(
             key,
@@ -2604,6 +2746,20 @@ impl Session {
                 fields: result.fields,
                 rows: result.rows,
                 position: 0,
+                statement,
+                is_holdable: declare
+                    .options
+                    .iter()
+                    .any(|option| option.eq_ignore_ascii_case("WITH HOLD")),
+                is_binary: declare
+                    .options
+                    .iter()
+                    .any(|option| option.eq_ignore_ascii_case("BINARY")),
+                is_scrollable: declare
+                    .options
+                    .iter()
+                    .any(|option| option.eq_ignore_ascii_case("SCROLL")),
+                creation_time: unix_time_seconds(),
             },
         );
         Ok(QueryResult::command("DECLARE CURSOR"))
@@ -2785,6 +2941,60 @@ impl Session {
         let pending = Arc::clone(&self.pending_notifications);
         let cancel_shared = Arc::clone(&self.shared);
         let terminate_shared = Arc::clone(&self.shared);
+        let setting_details = build_setting_details(&self.state.gucs);
+        let mut prepared_statements: Vec<PreparedStatementInfo> = self
+            .sql_prepared
+            .iter()
+            .map(|(name, entry)| PreparedStatementInfo {
+                name: name.clone(),
+                statement: entry.statement_text.clone(),
+                prepare_time: entry.prepare_time,
+                parameter_types: entry.parameter_types.clone(),
+                result_types: None,
+                from_sql: true,
+                generic_plans: 0,
+                custom_plans: 0,
+            })
+            .collect();
+        prepared_statements.extend(self.prepared.iter().map(|(name, entry)| {
+            PreparedStatementInfo {
+                name: name.clone(),
+                statement: entry.query.clone(),
+                prepare_time: entry.prepare_time,
+                parameter_types: entry
+                    .parameter_types
+                    .iter()
+                    .map(|oid| {
+                        rusty_funcs::type_name(u32::try_from(*oid).unwrap_or(0)).to_owned()
+                    })
+                    .collect(),
+                result_types: entry.fields.as_ref().map(|fields| {
+                    fields
+                        .iter()
+                        .map(|field| {
+                            rusty_funcs::type_name(u32::try_from(field.type_oid).unwrap_or(0))
+                                .to_owned()
+                        })
+                        .collect()
+                }),
+                from_sql: false,
+                generic_plans: 0,
+                custom_plans: 0,
+            }
+        }));
+        prepared_statements.sort_by(|left, right| left.name.cmp(&right.name));
+        let cursors = self
+            .cursors
+            .iter()
+            .map(|(name, cursor)| CursorInfo {
+                name: name.clone(),
+                statement: cursor.statement.clone(),
+                is_holdable: cursor.is_holdable,
+                is_binary: cursor.is_binary,
+                is_scrollable: cursor.is_scrollable,
+                creation_time: cursor.creation_time,
+            })
+            .collect();
         SessionContext {
             user: self.state.effective_user(),
             session_user: self.state.session_user(),
@@ -2816,6 +3026,9 @@ impl Session {
             cancel: Some(Arc::clone(&self.cancel)),
             cancel_backend: Some(Arc::new(move |pid| cancel_shared.cancel_backend(pid))),
             terminate_backend: Some(Arc::new(move |pid| terminate_shared.terminate_backend(pid))),
+            setting_details,
+            prepared_statements,
+            cursors,
         }
     }
 
@@ -3425,6 +3638,24 @@ fn select_uses_privilege_inquiry(select: &rusty_sql::ast::SelectStmt) -> bool {
     found
 }
 
+/// Whether a constant SELECT calls a function with the given base name.
+fn select_uses_function(select: &rusty_sql::ast::SelectStmt, target: &str) -> bool {
+    use rusty_sql::ast::{ExprKind, Statement};
+
+    let mut probe = Statement::Select(select.clone());
+    let mut found = false;
+    let _ = crate::user_functions::walk_statement_mut(&mut probe, &mut |expr| {
+        if let ExprKind::Function(call) = &expr.kind
+            && let Some(part) = call.name.parts.last()
+            && part.value.eq_ignore_ascii_case(target)
+        {
+            found = true;
+        }
+        Ok(())
+    });
+    found
+}
+
 /// Whether a constant SELECT needs the engine because it contains a
 /// `regclass` cast or `to_regclass` call that must resolve live relations.
 fn select_uses_regclass(select: &rusty_sql::ast::SelectStmt) -> bool {
@@ -3477,6 +3708,9 @@ fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
         return true;
     }
     if select_uses_privilege_inquiry(select) {
+        return true;
+    }
+    if select_uses_function(select, "pg_get_acl") {
         return true;
     }
     if !select.order_by.is_empty() || select.limit.is_some() || select.offset.is_some() {

@@ -1820,7 +1820,9 @@ fn cast_value(value: Value, words: &[String], modifiers: &[String]) -> Result<Va
         | oid::OID_TIMESTAMPTZ
         | oid::OID_INTERVAL
         | oid::OID_BIT
-        | oid::OID_VARBIT => rusty_funcs::cast(&value.datum, target).map_err(function_error)?,
+        | oid::OID_VARBIT
+        | oid::OID_XID8
+        | oid::OID_PG_LSN => rusty_funcs::cast(&value.datum, target).map_err(function_error)?,
         other => {
             if is_enum {
                 rusty_funcs::cast(&value.datum, other).map_err(function_error)?
@@ -1901,6 +1903,7 @@ fn cast_target_oid(words: &[String]) -> Option<u32> {
             "float4" | "real" => oid::OID_FLOAT4,
             "float8" | "double" => oid::OID_FLOAT8,
             "oid" => oid::OID_OID,
+            "xid8" => oid::OID_XID8,
             "pg_lsn" => oid::OID_PG_LSN,
             "regclass" => oid::OID_REGCLASS,
             "regtype" => oid::OID_REGTYPE,

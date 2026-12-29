@@ -944,11 +944,45 @@ impl PlanCache {
     }
 }
 
+/// Names of built-in functions with at least one volatile overload.
+fn volatile_function_names() -> &'static std::collections::BTreeSet<&'static str> {
+    static NAMES: std::sync::OnceLock<std::collections::BTreeSet<&'static str>> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        Registry::bootstrap()
+            .iter()
+            .filter(|definition| definition.volatility == rusty_funcs::Volatility::Volatile)
+            .map(|definition| definition.name)
+            .collect()
+    })
+}
+
+/// Whether `statement` calls a volatile built-in function.
+fn statement_has_volatile_function(statement: &Statement) -> bool {
+    use rusty_sql::ast::ExprKind;
+
+    let mut probe = statement.clone();
+    let mut found = false;
+    let _ = crate::user_functions::walk_statement_mut(&mut probe, &mut |expr| {
+        if let ExprKind::Function(call) = &expr.kind
+            && let Some(part) = call.name.parts.last()
+        {
+            let name = part.value.to_ascii_lowercase();
+            if volatile_function_names().contains(name.as_str()) {
+                found = true;
+            }
+        }
+        Ok(())
+    });
+    found
+}
+
 /// Whether the plan for `statement` may be cached across executions.
 fn plan_cacheable(statement: &Statement) -> bool {
     match statement {
         Statement::Select(select) => {
             !statement_has_data_modifying_ctes(statement)
+                && !statement_has_volatile_function(statement)
                 && !matches!(&select.body, SelectBody::Simple(simple) if simple.into.is_some())
         }
         _ => false,
@@ -1656,6 +1690,7 @@ impl Drop for SessionContextGuard {
         rusty_funcs::set_data_directory(None);
         rusty_funcs::set_relation_oid_resolver(None);
         rusty_funcs::set_privilege_provider(None);
+        rusty_funcs::set_acl_provider(None);
     }
 }
 
@@ -1862,6 +1897,12 @@ fn engine_loop(requests: Receiver<Request>) {
                                     &privilege_user,
                                     request,
                                 )
+                            },
+                        )));
+                        let acl_catalog = inner.catalog.clone();
+                        rusty_funcs::set_acl_provider(Some(Arc::new(
+                            move |classid: u32, objid: u32, objsubid: i32| {
+                                lookup_object_acl(&acl_catalog, classid, objid, objsubid)
                             },
                         )));
                         let _guard = SessionContextGuard;
@@ -30878,6 +30919,38 @@ fn inquiry_privileges(
         result.push(privilege);
     }
     Ok(result)
+}
+
+/// Returns the rendered `aclitem` list for a catalog object, or `None` when
+/// the object or its ACL does not exist (an empty ACL is PostgreSQL's NULL).
+fn lookup_object_acl(
+    catalog: &Catalog,
+    classid: u32,
+    objid: u32,
+    objsubid: i32,
+) -> Option<Vec<String>> {
+    let oid = Oid::new(objid);
+    let acl = if classid == PG_CLASS_RELATION.value() {
+        let relation = catalog.relation_by_oid(oid).ok()?;
+        if objsubid != 0 {
+            let attnum = i16::try_from(objsubid).ok()?;
+            &relation.attribute_by_number(attnum).ok()?.acl
+        } else {
+            &relation.acl
+        }
+    } else if classid == PG_NAMESPACE_RELATION.value() {
+        &catalog.namespace_by_oid(oid).ok()?.acl
+    } else if classid == PG_PROC_RELATION.value() {
+        &catalog.function_by_oid(oid).ok()?.acl
+    } else if classid == PG_DATABASE_RELATION.value() {
+        &catalog.database_by_oid(oid).ok()?.acl
+    } else {
+        return None;
+    };
+    if acl.is_empty() {
+        return None;
+    }
+    Some(acl.items().iter().map(|item| item.to_text()).collect())
 }
 
 /// Evaluates one `has_*_privilege` inquiry against `catalog`.

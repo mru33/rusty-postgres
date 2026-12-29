@@ -900,6 +900,15 @@ fn to_xid8(value: &Datum) -> Result<Datum, FuncError> {
             .parse::<Xid8>()
             .map(Datum::Xid8)
             .map_err(|_| invalid_text("xid8", text)),
+        Datum::Int2(number) => u64::try_from(*number)
+            .map(|value| Datum::Xid8(Xid8(value)))
+            .map_err(|_| invalid_text("xid8", &number.to_string())),
+        Datum::Int4(number) => u64::try_from(*number)
+            .map(|value| Datum::Xid8(Xid8(value)))
+            .map_err(|_| invalid_text("xid8", &number.to_string())),
+        Datum::Int8(number) => u64::try_from(*number)
+            .map(|value| Datum::Xid8(Xid8(value)))
+            .map_err(|_| invalid_text("xid8", &number.to_string())),
         other => Err(undefined_cast(other, OID_XID8)),
     }
 }

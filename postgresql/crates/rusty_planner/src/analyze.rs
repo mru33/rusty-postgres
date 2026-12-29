@@ -45,7 +45,7 @@ use rusty_types::oid::{
     OID_REGDICTIONARY, OID_REGNAMESPACE, OID_REGOPER, OID_REGOPERATOR, OID_REGPROC,
     OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TIME, OID_TIMESTAMP,
     OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSMULTIRANGE, OID_TSQUERY, OID_TSRANGE, OID_TSTZRANGE,
-    OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XML,
+    OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XID8, OID_XML,
 };
 
 use crate::error::{PlannerError, SqlState};
@@ -2714,10 +2714,17 @@ fn datum_to_const_expr(value: &Datum, column_type: u32) -> Result<Expr, PlannerE
 
 /// Converts a function error into a planner error.
 fn from_function_error(error: rusty_funcs::FuncError, position: Option<usize>) -> PlannerError {
-    let sqlstate = match &error {
-        rusty_funcs::FuncError::UndefinedFunction { .. } => SqlState::UndefinedFunction,
-        rusty_funcs::FuncError::UndefinedCast { .. } => SqlState::DatatypeMismatch,
-        rusty_funcs::FuncError::InvalidArgument(_) => SqlState::InvalidParameterValue,
+    let sqlstate = match error.sqlstate() {
+        "22P02" => SqlState::InvalidTextRepresentation,
+        "22023" => SqlState::InvalidParameterValue,
+        "42704" => SqlState::UndefinedObject,
+        "42804" => SqlState::DatatypeMismatch,
+        "42846" => SqlState::DatatypeMismatch,
+        "42883" => SqlState::UndefinedFunction,
+        "42601" => SqlState::SyntaxError,
+        "42P01" => SqlState::UndefinedTable,
+        "42703" => SqlState::UndefinedColumn,
+        "58P01" => SqlState::UndefinedFile,
         _ => SqlState::FeatureNotSupported,
     };
     PlannerError::Message {
@@ -5669,6 +5676,7 @@ fn resolve_type_name(catalog: &Catalog, type_name: &TypeName) -> Result<u32, Pla
         "interval" => Some(OID_INTERVAL),
         "bytea" => Some(OID_BYTEA),
         "oid" => Some(OID_OID),
+        "xid8" => Some(OID_XID8),
         "pg_lsn" => Some(OID_PG_LSN),
         "regclass" => Some(OID_REGCLASS),
         "regtype" => Some(OID_REGTYPE),

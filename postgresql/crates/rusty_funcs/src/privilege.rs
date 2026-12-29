@@ -751,11 +751,11 @@ fn owner_default_privileges(object_type: &str) -> Option<&'static str> {
 
 /// A parsed `aclitem` value.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct AclItem {
-    grantee: String,
-    grantor: String,
+pub(crate) struct AclItem {
+    pub(crate) grantee: String,
+    pub(crate) grantor: String,
     /// Privilege letters mapped to whether the grant option (`*`) is present.
-    privileges: Vec<(char, bool)>,
+    pub(crate) privileges: Vec<(char, bool)>,
 }
 
 impl AclItem {
@@ -787,7 +787,7 @@ impl AclItem {
 }
 
 /// Parses an `aclitem` text value, normalizing privilege order.
-fn parse_acl_item(text: &str) -> Result<AclItem, FuncError> {
+pub(crate) fn parse_acl_item(text: &str) -> Result<AclItem, FuncError> {
     let Some((grantee, rest)) = text.split_once('=') else {
         return Err(invalid_acl_item(text));
     };
