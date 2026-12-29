@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::async_io::AsyncIo;
@@ -497,6 +497,7 @@ pub struct BufferPool {
     codec: Latch<Option<PageCodec>>,
     prefetch_policy: Latch<PrefetchPolicy>,
     prefetch_depth: Latch<usize>,
+    prefetch_depth_hint: AtomicUsize,
     prefetch_requests: Latch<VecDeque<BufferTag>>,
     prefetch_stats: Latch<PrefetchStats>,
 }
@@ -571,6 +572,7 @@ impl BufferPool {
             codec: Latch::new(None),
             prefetch_policy: Latch::new(PrefetchPolicy::Off),
             prefetch_depth: Latch::new(0),
+            prefetch_depth_hint: AtomicUsize::new(0),
             prefetch_requests: Latch::new(VecDeque::new()),
             prefetch_stats: Latch::new(PrefetchStats::default()),
         }
@@ -613,6 +615,7 @@ impl BufferPool {
     /// Sets the read-ahead policy.
     pub fn set_prefetch_policy(&self, policy: PrefetchPolicy) {
         *self.prefetch_policy.write() = policy;
+        self.sync_prefetch_depth_hint();
     }
 
     /// Returns the read-ahead policy.
@@ -626,12 +629,23 @@ impl BufferPool {
     /// A depth of zero uses the current policy's natural lookahead.
     pub fn set_prefetch_depth(&self, depth: usize) {
         *self.prefetch_depth.write() = depth;
+        self.sync_prefetch_depth_hint();
     }
 
     /// Returns the configured read-ahead window override.
     #[must_use]
     pub fn prefetch_depth(&self) -> usize {
         *self.prefetch_depth.read()
+    }
+
+    fn sync_prefetch_depth_hint(&self) {
+        let configured = *self.prefetch_depth.read();
+        let effective = if configured == 0 {
+            self.prefetch_policy.read().lookahead()
+        } else {
+            configured
+        };
+        self.prefetch_depth_hint.store(effective, Ordering::Relaxed);
     }
 
     /// Returns the effective read-ahead window.
@@ -796,6 +810,130 @@ impl BufferPool {
         self.read_inner(tag, loader, true)
     }
 
+    /// Reads `tag` through the cache and returns a copy of the page.
+    ///
+    /// This is the hot read path for callers that only need the page contents.
+    /// Unlike [`read`](Self::read), it does not keep the buffer pinned after
+    /// the copy is taken; the copy is made while the shard latch is held.
+    ///
+    /// # Errors
+    ///
+    /// Returns the loader's error, [`StorageError::Corrupt`] when checksums are
+    /// on and the page checksum does not match, or
+    /// [`StorageError::OutOfBuffers`] when every buffer in the tag's shard is
+    /// pinned.
+    pub fn read_page<F>(&self, tag: BufferTag, loader: F) -> Result<Page, StorageError>
+    where
+        F: FnOnce(BufferTag) -> Result<Page, StorageError>,
+    {
+        let shard = self.shard_for(tag);
+        let checksums = *self.checksums.read();
+        let codec = *self.codec.read();
+        {
+            let mut inner = self.lock_shard(shard);
+            if let Some(&index) = inner.index.get(&tag) {
+                {
+                    let slot = &inner.slots[index];
+                    if checksums == Checksums::On && !slot.page.verify_checksum() {
+                        return Err(StorageError::Corrupt(format!(
+                            "buffer {index} failed its page checksum"
+                        )));
+                    }
+                }
+                let page = {
+                    let slot = &inner.slots[index];
+                    match &slot.compressed {
+                        Some(bytes) => {
+                            let codec = codec.ok_or_else(|| {
+                                StorageError::Corrupt(format!(
+                                    "buffer {index} holds compressed bytes without a codec"
+                                ))
+                            })?;
+                            Page::from_bytes(&codec.decompress(bytes)?)?
+                        }
+                        None => slot.page.clone(),
+                    }
+                };
+                inner.slots[index].usage_count = USAGE_MAX;
+                inner.stats.hits += 1;
+                drop(inner);
+                if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
+                    self.note_prefetch(tag);
+                }
+                return Ok(page);
+            }
+            inner.stats.misses += 1;
+        }
+
+        let page = loader(tag)?;
+        if checksums == Checksums::On && !page.verify_checksum() {
+            return Err(StorageError::Corrupt(format!(
+                "loaded page for {tag:?} failed its checksum"
+            )));
+        }
+        let compressed = match codec {
+            Some(codec) => Some(codec.compress(page.as_bytes())?),
+            None => None,
+        };
+        let lsn = page.lsn();
+
+        let deadline = Instant::now() + BUFFER_WAIT_TIMEOUT;
+        loop {
+            let mut inner = self.lock_shard(shard);
+            if let Some(&index) = inner.index.get(&tag) {
+                let page = {
+                    let slot = &inner.slots[index];
+                    match &slot.compressed {
+                        Some(bytes) => {
+                            let codec = codec.ok_or_else(|| {
+                                StorageError::Corrupt(format!(
+                                    "buffer {index} holds compressed bytes without a codec"
+                                ))
+                            })?;
+                            Page::from_bytes(&codec.decompress(bytes)?)?
+                        }
+                        None => slot.page.clone(),
+                    }
+                };
+                inner.slots[index].usage_count = USAGE_MAX;
+                inner.stats.hits += 1;
+                drop(inner);
+                if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
+                    self.note_prefetch(tag);
+                }
+                return Ok(page);
+            }
+            match inner.evict_one() {
+                Ok(index) => {
+                    {
+                        let slot = &mut inner.slots[index];
+                        slot.tag = Some(tag);
+                        slot.page = page.clone();
+                        slot.compressed = compressed;
+                        slot.usage_count = USAGE_MAX;
+                        slot.pin_count.store(0, Ordering::SeqCst);
+                        slot.dirty = false;
+                        slot.lsn = lsn;
+                        slot.version = slot.version.wrapping_add(1);
+                    }
+                    inner.index.insert(tag, index);
+                    drop(inner);
+                    if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
+                        self.note_prefetch(tag);
+                    }
+                    return Ok(page);
+                }
+                Err(StorageError::OutOfBuffers) => {}
+                Err(err) => return Err(err),
+            }
+            drop(inner);
+            if Instant::now() >= deadline {
+                return Err(StorageError::OutOfBuffers);
+            }
+            std::thread::yield_now();
+        }
+    }
+
     fn read_inner<F>(
         &self,
         tag: BufferTag,
@@ -902,7 +1040,7 @@ impl BufferPool {
     }
 
     fn note_prefetch(&self, tag: BufferTag) {
-        let lookahead = self.effective_prefetch_depth();
+        let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
         if lookahead == 0 {
             return;
         }
