@@ -767,6 +767,75 @@ pub fn decode_header(bytes: &[u8]) -> Result<HeapTupleHeader, HeapError> {
     decode_header_fields(bytes)
 }
 
+/// Returns `true` when any non-null attribute is stored out of line.
+///
+/// This only validates the tuple header and descriptors, not the attribute
+/// payloads. It is a cheap check for the common case where a tuple has no
+/// external values and decoding does not need a toast relation.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed headers or descriptors.
+pub fn has_external_values(bytes: &[u8]) -> Result<bool, HeapError> {
+    let attr_count = usize::from(validate_fixed(bytes)?);
+    let bitmap_len = attr_count.div_ceil(8);
+    let descriptors_start = TUPLE_HEADER_SIZE
+        .checked_add(bitmap_len)
+        .ok_or(HeapError::TooLarge)?;
+    let mut position = align_up(
+        descriptors_start
+            .checked_add(
+                attr_count
+                    .checked_mul(DESCRIPTOR_SIZE)
+                    .ok_or(HeapError::TooLarge)?,
+            )
+            .ok_or(HeapError::TooLarge)?,
+    )
+    .ok_or(HeapError::TooLarge)?;
+    if position > bytes.len() {
+        return Err(corrupt(
+            "tuple attribute area starts past the end of the tuple",
+        ));
+    }
+    for index in 0..attr_count {
+        let descriptor = descriptors_start + index * DESCRIPTOR_SIZE;
+        let type_oid = read_u32(bytes, descriptor)?;
+        let length_field = read_u32(bytes, descriptor + 4)?;
+        let is_null = bytes[TUPLE_HEADER_SIZE + index / 8] & (1 << (index % 8)) != 0;
+        if is_null {
+            if length_field != 0 || type_oid != OID_INVALID {
+                return Err(corrupt("null attribute carries a type OID or length"));
+            }
+            continue;
+        }
+        let external = length_field & EXTERNAL_LENGTH_FLAG != 0;
+        let compressed = length_field & COMPRESSED_LENGTH_FLAG != 0;
+        if external && compressed {
+            return Err(corrupt(
+                "external attribute also carries the inline compression flag",
+            ));
+        }
+        let length =
+            usize::try_from(length_field & LENGTH_MASK).map_err(|_| HeapError::TooLarge)?;
+        position = align_up(position).ok_or(HeapError::TooLarge)?;
+        let end = position.checked_add(length).ok_or(HeapError::TooLarge)?;
+        if end > bytes.len() {
+            return Err(corrupt("attribute payload runs past the end of the tuple"));
+        }
+        position = end;
+        if bytes[FLAGS_OFFSET] & TUPLE_FLAG_ATTRIBUTE_CHECKSUMS != 0 {
+            position = position.checked_add(4).ok_or(HeapError::TooLarge)?;
+            if position > bytes.len() {
+                return Err(corrupt("attribute checksum runs past the end of the tuple"));
+            }
+        }
+        if external {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Decodes a tuple that contains no out-of-line values.
 ///
 /// # Errors
