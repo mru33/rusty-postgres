@@ -384,6 +384,63 @@ fn numeric_division_and_modulo() {
 }
 
 #[test]
+fn int2_math_overloads_match_postgres_semantics() {
+    let registry = Registry::bootstrap();
+
+    assert_eq!(
+        call(&registry, "div", &[Datum::Int2(7), Datum::Int2(3)]),
+        Datum::Int2(2)
+    );
+    assert_eq!(
+        call(&registry, "mod", &[Datum::Int2(7), Datum::Int2(3)]),
+        Datum::Int2(1)
+    );
+    assert_eq!(
+        call(&registry, "gcd", &[Datum::Int2(12), Datum::Int2(8)]),
+        Datum::Int2(4)
+    );
+    assert_eq!(
+        call(&registry, "lcm", &[Datum::Int2(6), Datum::Int2(8)]),
+        Datum::Int2(24)
+    );
+    assert_eq!(
+        call(&registry, "sign", &[Datum::Int2(-5)]),
+        Datum::Int2(-1)
+    );
+
+    // PG: mod/div by zero is division_by_zero; INT2_MIN / -1 overflows.
+    assert_eq!(
+        call_err(&registry, "div", &[Datum::Int2(1), Datum::Int2(0)]),
+        FuncError::DivisionByZero
+    );
+    assert_eq!(
+        call_err(&registry, "mod", &[Datum::Int2(1), Datum::Int2(0)]),
+        FuncError::DivisionByZero
+    );
+    assert_eq!(
+        call_err(&registry, "div", &[Datum::Int2(i16::MIN), Datum::Int2(-1)]),
+        FuncError::SmallintOverflow
+    );
+    assert_eq!(
+        call(&registry, "mod", &[Datum::Int2(i16::MIN), Datum::Int2(-1)]),
+        Datum::Int2(0)
+    );
+}
+
+#[test]
+fn sign_returns_nan_for_float_nan() {
+    let registry = Registry::bootstrap();
+    match call(&registry, "sign", &[Datum::Float8(f64::NAN)]) {
+        Datum::Float8(v) => assert!(v.is_nan()),
+        other => panic!("expected float8 NaN, got {other:?}"),
+    }
+    match call(&registry, "sign", &[Datum::Float4(f32::NAN)]) {
+        Datum::Float4(v) => assert!(v.is_nan()),
+        other => panic!("expected float4 NaN, got {other:?}"),
+    }
+}
+
+#[test]
 fn float_division_by_zero_is_rejected() {
     let registry = Registry::bootstrap();
     for (left, right) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 0.0)] {

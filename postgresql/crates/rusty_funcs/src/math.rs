@@ -28,6 +28,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(
         registry,
         "gcd",
+        &[OID_INT2, OID_INT2],
+        OID_INT2,
+        true,
+        gcd_int2,
+    )?;
+    scalar(
+        registry,
+        "gcd",
         &[OID_INT4, OID_INT4],
         OID_INT4,
         true,
@@ -40,6 +48,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_INT8,
         true,
         gcd_int8,
+    )?;
+    scalar(
+        registry,
+        "lcm",
+        &[OID_INT2, OID_INT2],
+        OID_INT2,
+        true,
+        lcm_int2,
     )?;
     scalar(
         registry,
@@ -76,6 +92,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(
         registry,
         "div",
+        &[OID_INT2, OID_INT2],
+        OID_INT2,
+        true,
+        div_int2,
+    )?;
+    scalar(
+        registry,
+        "div",
         &[OID_INT4, OID_INT4],
         OID_INT4,
         true,
@@ -96,6 +120,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_NUMERIC,
         true,
         div_numeric,
+    )?;
+    scalar(
+        registry,
+        "mod",
+        &[OID_INT2, OID_INT2],
+        OID_INT2,
+        true,
+        mod_int2,
     )?;
     scalar(
         registry,
@@ -403,6 +435,38 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(
         registry,
         "sign",
+        &[OID_INT2],
+        OID_INT2,
+        true,
+        sign_int2,
+    )?;
+    scalar(
+        registry,
+        "sign",
+        &[OID_INT4],
+        OID_INT4,
+        true,
+        sign_int4,
+    )?;
+    scalar(
+        registry,
+        "sign",
+        &[OID_INT8],
+        OID_INT8,
+        true,
+        sign_int8,
+    )?;
+    scalar(
+        registry,
+        "sign",
+        &[OID_FLOAT4],
+        OID_FLOAT4,
+        true,
+        sign_float4,
+    )?;
+    scalar(
+        registry,
+        "sign",
         &[OID_FLOAT8],
         OID_FLOAT8,
         true,
@@ -620,6 +684,16 @@ fn gcd_u64(left: u64, right: u64) -> u64 {
     left
 }
 
+/// `gcd(int2, int2)`.
+fn gcd_int2(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = int2_arg(args, 0)?;
+    let right = int2_arg(args, 1)?;
+    let result = gcd_u64(left.unsigned_abs().into(), right.unsigned_abs().into());
+    i16::try_from(result)
+        .map(Datum::Int2)
+        .map_err(|_| FuncError::SmallintOverflow)
+}
+
 /// `gcd(int4, int4)`.
 fn gcd_int4(args: &[Datum]) -> Result<Datum, FuncError> {
     let left = int4_arg(args, 0)?;
@@ -638,6 +712,16 @@ fn gcd_int8(args: &[Datum]) -> Result<Datum, FuncError> {
     i64::try_from(result)
         .map(Datum::Int8)
         .map_err(|_| FuncError::Overflow)
+}
+
+/// `lcm(int2, int2)`.
+fn lcm_int2(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = i64::from(int2_arg(args, 0)?);
+    let right = i64::from(int2_arg(args, 1)?);
+    let result = lcm_i64(left, right)?;
+    i16::try_from(result)
+        .map(Datum::Int2)
+        .map_err(|_| FuncError::SmallintOverflow)
 }
 
 /// `lcm(int4, int4)`.
@@ -697,6 +781,18 @@ fn factorial(value: i64) -> Result<Datum, FuncError> {
     Ok(Datum::Numeric(result))
 }
 
+/// `div(int2, int2)`.
+fn div_int2(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = int2_arg(args, 0)?;
+    let right = int2_arg(args, 1)?;
+    if right == 0 {
+        return Err(FuncError::DivisionByZero);
+    }
+    left.checked_div(right)
+        .map(Datum::Int2)
+        .ok_or(FuncError::SmallintOverflow)
+}
+
 /// `div(int4, int4)`.
 fn div_int4(args: &[Datum]) -> Result<Datum, FuncError> {
     let left = int4_arg(args, 0)?;
@@ -730,6 +826,16 @@ fn div_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
     }
     let quotient = numeric_ops::divide(&left, &right, 0)?;
     Ok(Datum::Numeric(quotient))
+}
+
+/// `mod(int2, int2)`.
+fn mod_int2(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = int2_arg(args, 0)?;
+    let right = int2_arg(args, 1)?;
+    if right == 0 {
+        return Err(FuncError::DivisionByZero);
+    }
+    Ok(Datum::Int2(if right == -1 { 0 } else { left % right }))
 }
 
 /// `mod(int4, int4)`.
@@ -1072,10 +1178,42 @@ fn trim_scale_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
         .map_err(numeric_error)
 }
 
+/// `sign(int2)`.
+fn sign_int2(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Int2(int2_arg(args, 0)?.signum()))
+}
+
+/// `sign(int4)`.
+fn sign_int4(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Int4(int4_arg(args, 0)?.signum()))
+}
+
+/// `sign(int8)`.
+fn sign_int8(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Int8(int8_arg(args, 0)?.signum()))
+}
+
+/// `sign(float4)`.
+fn sign_float4(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = float4_arg(args, 0)?;
+    let result = if value.is_nan() {
+        f32::NAN
+    } else if value > 0.0 {
+        1.0
+    } else if value < 0.0 {
+        -1.0
+    } else {
+        0.0
+    };
+    Ok(Datum::Float4(result))
+}
+
 /// `sign(float8)`.
 fn sign_float8(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = float8_arg(args, 0)?;
-    let result = if value > 0.0 {
+    let result = if value.is_nan() {
+        f64::NAN
+    } else if value > 0.0 {
         1.0
     } else if value < 0.0 {
         -1.0
