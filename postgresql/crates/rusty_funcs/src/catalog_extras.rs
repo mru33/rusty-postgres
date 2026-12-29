@@ -968,6 +968,27 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         pg_get_wal_summarizer_state,
     )?;
+    for (name, function) in [
+        (
+            "pg_get_wal_resource_managers",
+            pg_get_wal_resource_managers as fn(&[Datum]) -> Result<Datum, FuncError>,
+        ),
+        ("pg_get_loaded_modules", pg_get_loaded_modules),
+        ("pg_get_aios", pg_get_aios),
+        ("pg_get_backend_memory_contexts", pg_get_backend_memory_contexts),
+        ("pg_get_shmem_allocations", pg_get_shmem_allocations),
+        ("pg_get_shmem_allocations_numa", pg_get_shmem_allocations_numa),
+    ] {
+        register_function(
+            registry,
+            name,
+            &[],
+            OID_TEXT_ARRAY,
+            Volatility::Volatile,
+            true,
+            function,
+        )?;
+    }
     Ok(())
 }
 
@@ -2861,4 +2882,40 @@ fn pg_get_wal_summarizer_state(_: &[Datum]) -> Result<Datum, FuncError> {
         ])
     };
     Ok(Datum::Array(vec![row]))
+}
+
+/// `pg_get_wal_resource_managers() -> setof record`.
+/// No WAL resource manager catalog is exposed; return an empty set.
+fn pg_get_wal_resource_managers(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Array(Vec::new()))
+}
+
+/// `pg_get_loaded_modules() -> setof record`.
+/// No dynamically loaded extension modules are tracked; return an empty set.
+fn pg_get_loaded_modules(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Array(Vec::new()))
+}
+
+/// `pg_get_aios() -> setof record`.
+/// No AIO subsystem is exposed; return an empty set.
+fn pg_get_aios(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Array(Vec::new()))
+}
+
+/// `pg_get_backend_memory_contexts() -> setof record`.
+/// Backend memory contexts are not tracked at SQL layer; return an empty set.
+fn pg_get_backend_memory_contexts(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Array(Vec::new()))
+}
+
+/// `pg_get_shmem_allocations() -> setof record`.
+/// Shared memory allocations are not tracked; return an empty set.
+fn pg_get_shmem_allocations(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Array(Vec::new()))
+}
+
+/// `pg_get_shmem_allocations_numa() -> setof record`.
+/// NUMA shared memory mappings are not tracked; return an empty set.
+fn pg_get_shmem_allocations_numa(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Array(Vec::new()))
 }
