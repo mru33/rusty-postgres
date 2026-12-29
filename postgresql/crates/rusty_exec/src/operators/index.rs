@@ -426,7 +426,7 @@ impl ExecNode for IndexScanNode {
                 Err(error) => return Some(Err(error)),
             };
             let rows: Vec<Vec<Datum>> = fetched.into_iter().flatten().collect();
-            let batch = match Batch::from_rows(&rows, &self.types) {
+            let batch = match Batch::from_owned_rows(rows, &self.types) {
                 Ok(batch) => batch,
                 Err(error) => return Some(Err(error)),
             };
@@ -539,7 +539,7 @@ impl ExecNode for IndexOnlyScanNode {
                     Err(error) => return Some(Err(error)),
                 }
             }
-            let batch = match Batch::from_rows(&rows, &self.types) {
+            let batch = match Batch::from_owned_rows(rows, &self.types) {
                 Ok(batch) => batch,
                 Err(error) => return Some(Err(error)),
             };
@@ -725,7 +725,7 @@ impl ExecNode for BitmapHeapScanNode {
                 Err(error) => return Some(Err(error)),
             };
             let rows: Vec<Vec<Datum>> = fetched.into_iter().flatten().collect();
-            let batch = match Batch::from_rows(&rows, &self.types) {
+            let batch = match Batch::from_owned_rows(rows, &self.types) {
                 Ok(batch) => batch,
                 Err(error) => return Some(Err(error)),
             };
