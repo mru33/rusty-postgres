@@ -44,7 +44,7 @@ use crate::store::{PageCompression, PageStore, fork_path};
 use crate::toast::{ToastRelation, ToastStats};
 use crate::tuple::{
     HINT_XMAX_ABORTED, HINT_XMAX_COMMITTED, HINT_XMIN_ABORTED, HINT_XMIN_COMMITTED,
-    INVALID_CTID_BLOCK, decode_header, decode_tuple_with, encode_tuple_with_checksums,
+    INVALID_CTID_BLOCK, decode_header, decode_tuple, decode_tuple_with, encode_tuple_with_checksums,
     external_ids, overwrite_ctid, overwrite_header, set_hint_bits, tuple_ctid,
 };
 use crate::vm::{VisibilityMap, VisibilitySnapshot};
@@ -1652,22 +1652,28 @@ impl HeapTable {
         counters.prefetch_hits += prefetch_hits;
         page.validate()?;
         let meta = RedirectMeta::collect(&page)?;
-        let hidden = if meta.targets.is_empty() && meta.history.is_empty() {
-            BTreeSet::new()
-        } else {
+        let hidden = if meta.is_some() {
             self.hidden_chain_versions(&page, block)?
+        } else {
+            BTreeSet::new()
         };
         let count = page.item_count();
         let mut prune: Vec<(usize, Vec<u8>, u8)> = Vec::new();
         let mut tuples = Vec::with_capacity(count);
         for index in 0..count {
             let id = page.item_id(index)?;
-            if id.is_unused() || meta.history.contains(&index) || hidden.contains(&index) {
+            if id.is_unused()
+                || meta.as_ref().is_some_and(|meta| meta.history.contains(&index))
+                || hidden.contains(&index)
+            {
                 continue;
             }
             let candidate = match id.flags() {
                 LP_DEAD => None,
                 LP_REDIRECT => {
+                    let Some(meta) = meta.as_ref() else {
+                        continue;
+                    };
                     if meta.targets.contains(&index) {
                         continue;
                     }
@@ -1697,21 +1703,24 @@ impl HeapTable {
                     found
                 }
                 _ => {
-                    let decoded = self.decode_tuple_at(&page, block, index)?;
-                    if let Some(tuple) = decoded {
-                        counters.tuples_scanned += 1;
-                        if tuple.header.visibility(snapshot, clog, current_xid)
-                            == Visibility::Visible
-                        {
-                            Some(tuple)
-                        } else {
-                            if safe_to_prune(&tuple.header, snapshot, clog) {
-                                let hints = hint_bits_for(&tuple.header, clog);
-                                prune.push((index, page.get_item(index)?.to_vec(), hints));
-                            }
-                            None
-                        }
+                    let bytes = page.get_item(index)?;
+                    let header = decode_header(bytes)?;
+                    counters.tuples_scanned += 1;
+                    if header.visibility(snapshot, clog, current_xid) == Visibility::Visible {
+                        let values = self.decode_tuple_values(bytes)?;
+                        Some(ScanTuple {
+                            tid: Tid::new(
+                                block,
+                                u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
+                            ),
+                            header,
+                            values,
+                        })
                     } else {
+                        if safe_to_prune(&header, snapshot, clog) {
+                            let hints = hint_bits_for(&header, clog);
+                            prune.push((index, bytes.to_vec(), hints));
+                        }
                         None
                     }
                 }
@@ -2541,6 +2550,19 @@ impl HeapTable {
         Ok(hidden)
     }
 
+    fn decode_tuple_values(&self, bytes: &[u8]) -> Result<Vec<Datum>, HeapError> {
+        match decode_tuple(bytes) {
+            Ok((_header, values)) => Ok(values),
+            Err(HeapError::Corrupt(msg))
+                if msg.contains("external value but no toast relation was given") =>
+            {
+                let toast = lock(&self.toast);
+                Ok(decode_tuple_with(bytes, &*toast)?.1)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn decode_tuple_at(
         &self,
         page: &Page,
@@ -2552,10 +2574,8 @@ impl HeapTable {
             return Ok(None);
         }
         let bytes = page.get_item(index)?;
-        let (header, values) = {
-            let toast = lock(&self.toast);
-            decode_tuple_with(bytes, &*toast)?
-        };
+        let header = decode_header(bytes)?;
+        let values = self.decode_tuple_values(bytes)?;
         Ok(Some(ScanTuple {
             tid: Tid::new(
                 block,
@@ -2575,13 +2595,24 @@ impl HeapTable {
         clog: &Clog,
         current_xid: TransactionId,
     ) -> Result<Option<ScanTuple>, HeapError> {
-        let Some(tuple) = self.decode_tuple_at(page, block, index)? else {
-            return Ok(None);
-        };
-        if tuple.header.visibility(snapshot, clog, current_xid) != Visibility::Visible {
+        let id = page.item_id(index)?;
+        if id.is_unused() || id.flags() == LP_DEAD || id.flags() == LP_REDIRECT {
             return Ok(None);
         }
-        Ok(Some(tuple))
+        let bytes = page.get_item(index)?;
+        let header = decode_header(bytes)?;
+        if header.visibility(snapshot, clog, current_xid) != Visibility::Visible {
+            return Ok(None);
+        }
+        let values = self.decode_tuple_values(bytes)?;
+        Ok(Some(ScanTuple {
+            tid: Tid::new(
+                block,
+                u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
+            ),
+            header,
+            values,
+        }))
     }
 }
 
@@ -2592,14 +2623,15 @@ struct RedirectMeta {
 }
 
 impl RedirectMeta {
-    fn collect(page: &Page) -> Result<Self, HeapError> {
-        let mut meta = Self::default();
+    fn collect(page: &Page) -> Result<Option<Self>, HeapError> {
+        let mut meta: Option<Self> = None;
         let count = page.item_count();
         for index in 0..count {
             let id = page.item_id(index)?;
             if id.flags() != LP_REDIRECT {
                 continue;
             }
+            let meta = meta.get_or_insert_with(Self::default);
             let raw = usize::from(id.offset());
             if raw < PAGE_HEADER_SIZE {
                 return Err(HeapError::Corrupt(
