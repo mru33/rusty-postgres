@@ -562,10 +562,10 @@ def main() -> None:
                 pg_info.update(up)
                 started_docker = True
             else:
-                # just wait for readiness
-                t0 = time.perf_counter()
+                # just wait for readiness; do not report as startup time
                 wait_ready(args.pg_host, args.pg_port, args.pg_user, args.pg_db, timeout=args.docker_timeout)
-                pg_info["startup_to_ready_ms"] = (time.perf_counter() - t0) * 1000.0
+                pg_info["startup_to_ready_ms"] = None
+                pg_info["note"] = "baseline was already running (--no-docker-start)"
             conn = Pg(args.pg_host, args.pg_port, args.pg_user, args.pg_db)
             try:
                 results = run_workload(conn, args.rows, args.point_selects)
