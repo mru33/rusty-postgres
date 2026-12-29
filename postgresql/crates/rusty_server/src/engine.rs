@@ -1849,7 +1849,7 @@ fn engine_loop(requests: Receiver<Request>) {
                 let result = match inner.as_mut() {
                     Some(inner) => {
                         inner.apply_session_catalog(&session);
-                        inner.install_stat_helper_provider();
+                        inner.install_stat_helper_provider(Arc::new(inner.catalog.clone()), Arc::new(inner.ddl.clone()));
                         let _guard = SessionContextGuard;
                         describe_statement(inner, &statement)
                     }
@@ -1876,7 +1876,7 @@ fn engine_loop(requests: Receiver<Request>) {
                 let result = match inner.as_mut() {
                     Some(inner) => {
                         inner.apply_session_catalog(&session);
-                        inner.install_stat_helper_provider();
+                        inner.install_stat_helper_provider(Arc::new(inner.catalog.clone()), Arc::new(inner.ddl.clone()));
                         let _guard = SessionContextGuard;
                         inner.copy_columns(&statement, session.backend_pid)
                     }
@@ -1913,7 +1913,7 @@ fn engine_loop(requests: Receiver<Request>) {
                 let outcome = match inner.as_mut() {
                     Some(inner) => {
                         inner.apply_session_catalog(&session);
-                        inner.install_stat_helper_provider();
+                        inner.install_stat_helper_provider(Arc::new(inner.catalog.clone()), Arc::new(inner.ddl.clone()));
                         let _guard = SessionContextGuard;
                         inner.copy_to_context(context, &statement)
                     }
@@ -1933,14 +1933,14 @@ fn engine_loop(requests: Receiver<Request>) {
                 let outcome = match inner.as_mut() {
                     Some(inner) => {
                         let cancel = session.cancel.clone();
-                        inner.apply_session_catalog(&session);
+                        let privilege_user = session.user.clone();
+                        let catalog_snapshot = inner.apply_session_catalog(&session);
                         rusty_funcs::set_data_directory(Some(
                             inner.data_dir.to_string_lossy().into_owned(),
                         ));
                         rusty_funcs::set_cancel_flag(cancel.clone());
-                        rusty_funcs::set_session_context(Some(session.clone()));
-                        let privilege_catalog = inner.catalog.clone();
-                        let privilege_user = session.user.clone();
+                        let ddl_snapshot = Arc::new(inner.ddl.clone());
+                        let privilege_catalog = Arc::clone(&catalog_snapshot);
                         rusty_funcs::set_privilege_provider(Some(Arc::new(
                             move |request: &PrivilegeRequest| {
                                 evaluate_privilege_request(
@@ -1950,16 +1950,20 @@ fn engine_loop(requests: Receiver<Request>) {
                                 )
                             },
                         )));
-                        let acl_catalog = inner.catalog.clone();
+                        let acl_catalog = Arc::clone(&catalog_snapshot);
                         rusty_funcs::set_acl_provider(Some(Arc::new(
                             move |classid: u32, objid: u32, objsubid: i32| {
                                 lookup_object_acl(&acl_catalog, classid, objid, objsubid)
                             },
                         )));
-                        inner.install_stat_helper_provider();
+                        inner.install_stat_helper_provider(
+                            Arc::clone(&catalog_snapshot),
+                            Arc::clone(&ddl_snapshot),
+                        );
                         let _guard = SessionContextGuard;
                         let mut context = context;
-                        context.user = session.user;
+                        context.user = session.user.clone();
+                        rusty_funcs::set_session_context(Some(session));
                         inner.current_cancel = cancel;
                         let outcome = inner.run_context(
                             context,
@@ -1967,6 +1971,8 @@ fn engine_loop(requests: Receiver<Request>) {
                             params,
                             batch_size,
                             &access_method,
+                            Arc::clone(&catalog_snapshot),
+                            Arc::clone(&ddl_snapshot),
                         );
                         inner.current_cancel = None;
                         outcome
@@ -5586,18 +5592,18 @@ impl EngineInner {
 
     /// Installs the statistics/catalog helper providers for one engine
     /// request.
-    fn install_stat_helper_provider(&mut self) {
+    fn install_stat_helper_provider(&mut self, catalog: Arc<Catalog>, ddl: Arc<DdlState>) {
         let state = crate::stat_helpers::StatHelperState {
             stats: Arc::clone(&self.stats),
-            catalog: self.catalog.clone(),
-            ddl: self.ddl.clone(),
+            catalog,
+            ddl: Arc::clone(&ddl),
             transactions: Arc::clone(&self.transactions),
             last_committed_xact: self.last_committed_xact,
         };
         rusty_funcs::set_stat_helper_provider(Some(Arc::new(move |request| {
             state.evaluate(request)
         })));
-        let text_search = self.ddl.text_search.clone();
+        let text_search = ddl.text_search.clone();
         rusty_funcs::set_text_search_provider(Some(Arc::new(move || text_search.clone())));
         let clog = Arc::clone(&self.clog);
         let next_xid = self.next_xid;
@@ -5637,6 +5643,8 @@ impl EngineInner {
         params: Vec<rusty_types::Datum>,
         batch_size: usize,
         access_method: &str,
+        catalog_snapshot: Arc<Catalog>,
+        ddl_snapshot: Arc<DdlState>,
     ) -> (TxnContext, Result<QueryResult, DbError>) {
         if let Err(error) = self.check_cancel() {
             return (context, Err(error));
@@ -5737,8 +5745,8 @@ impl EngineInner {
 
         let extras_runtime = Arc::new(Mutex::new(
             crate::catalog_extras::CatalogExtrasRuntime::new(
-                self.catalog.clone(),
-                self.ddl.clone(),
+                (*catalog_snapshot).clone(),
+                (*ddl_snapshot).clone(),
                 Arc::clone(&self.commit_ts),
             ),
         ));
@@ -5852,8 +5860,8 @@ impl EngineInner {
             let tag = outcome.tag.clone();
             let end_runtime = Arc::new(Mutex::new(
                 crate::catalog_extras::CatalogExtrasRuntime::new(
-                    self.catalog.clone(),
-                    self.ddl.clone(),
+                    (*catalog_snapshot).clone(),
+                    (*ddl_snapshot).clone(),
                     Arc::clone(&self.commit_ts),
                 ),
             ));
@@ -7332,7 +7340,7 @@ impl EngineInner {
 
     /// Applies a session's `search_path` GUC and temporary namespace to the
     /// catalog, and installs the `regclass` relation resolver.
-    fn apply_session_catalog(&mut self, session: &SessionContext) {
+    fn apply_session_catalog(&mut self, session: &SessionContext) -> Arc<Catalog> {
         let temp_namespace = self.temp_namespaces.get(&session.backend_pid).cloned();
         let raw = session
             .setting("search_path")
@@ -7350,15 +7358,22 @@ impl EngineInner {
             }
         }
         let path: Vec<&str> = effective.iter().map(String::as_str).collect();
-        let _ = self.catalog.set_search_path(&path);
+        let current = self.catalog.search_path();
+        let path_changed = current.len() != path.len()
+            || current.iter().zip(path.iter()).any(|(a, b)| a != b);
+        if path_changed {
+            let _ = self.catalog.set_search_path(&path);
+        }
         self.session_search_path = entries
             .into_iter()
             .filter(|entry| temp_namespace.as_deref() != Some(entry.as_str()))
             .collect();
-        let catalog = self.catalog.clone();
+        let catalog = Arc::new(self.catalog.clone());
+        let resolver_catalog = Arc::clone(&catalog);
         rusty_funcs::set_relation_oid_resolver(Some(Arc::new(move |name: &str| {
-            relation_oid_in_catalog(&catalog, name)
+            relation_oid_in_catalog(&resolver_catalog, name)
         })));
+        catalog
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -37399,32 +37414,44 @@ mod plan_cache_tests {
         context.backend_pid = 1;
 
         let select = parse("SELECT 1");
+        let cat = Arc::new(inner.catalog.clone());
+        let ddl = Arc::new(inner.ddl.clone());
         let (context, result) =
-            inner.run_context(context, parse("CREATE TABLE cache_t (id int)"), Vec::new(), 64, "heap");
+            inner.run_context(context, parse("CREATE TABLE cache_t (id int)"), Vec::new(), 64, "heap", cat, ddl);
         assert!(result.is_ok(), "create table succeeds: {result:?}");
         assert_eq!(inner.plan_cache_len(), 0);
 
-        let (context, result) = inner.run_context(context, select.clone(), Vec::new(), 64, "heap");
+        let cat = Arc::new(inner.catalog.clone());
+        let ddl = Arc::new(inner.ddl.clone());
+        let (context, result) = inner.run_context(context, select.clone(), Vec::new(), 64, "heap", cat, ddl);
         assert!(result.is_ok(), "select succeeds: {result:?}");
         assert_eq!(inner.plan_cache_len(), 1);
         assert_eq!(inner.plan_cache_hits(), 0);
 
-        let (context, result) = inner.run_context(context, select.clone(), Vec::new(), 64, "heap");
+        let cat = Arc::new(inner.catalog.clone());
+        let ddl = Arc::new(inner.ddl.clone());
+        let (context, result) = inner.run_context(context, select.clone(), Vec::new(), 64, "heap", cat, ddl);
         assert!(result.is_ok(), "select succeeds: {result:?}");
         assert_eq!(inner.plan_cache_len(), 1);
         assert_eq!(inner.plan_cache_hits(), 1);
 
+        let cat = Arc::new(inner.catalog.clone());
+        let ddl = Arc::new(inner.ddl.clone());
         let (context, result) = inner.run_context(
             context,
             parse("ALTER TABLE cache_t ADD COLUMN v text"),
             Vec::new(),
             64,
             "heap",
+            cat,
+            ddl,
         );
         assert!(result.is_ok(), "alter table succeeds: {result:?}");
         assert_eq!(inner.plan_cache_len(), 0);
 
-        let (_context, result) = inner.run_context(context, select, Vec::new(), 64, "heap");
+        let cat = Arc::new(inner.catalog.clone());
+        let ddl = Arc::new(inner.ddl.clone());
+        let (_context, result) = inner.run_context(context, select, Vec::new(), 64, "heap", cat, ddl);
         assert!(result.is_ok(), "select succeeds: {result:?}");
         assert_eq!(inner.plan_cache_len(), 1);
         assert_eq!(inner.plan_cache_hits(), 1);

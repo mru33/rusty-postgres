@@ -26,8 +26,8 @@ const POSTGRES_EPOCH_UNIX_SECONDS: i64 = 946_684_800;
 /// Live engine state visible to the helper provider during one statement.
 pub(crate) struct StatHelperState {
     pub(crate) stats: StatsHandle,
-    pub(crate) catalog: Catalog,
-    pub(crate) ddl: DdlState,
+    pub(crate) catalog: Arc<Catalog>,
+    pub(crate) ddl: Arc<DdlState>,
     pub(crate) transactions: Arc<SharedTransactions>,
     pub(crate) last_committed_xact: Option<(u32, i64)>,
 }
