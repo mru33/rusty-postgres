@@ -1,0 +1,34 @@
+SQL: SELECT 'hello' || ' ' || 'world' AS s
+COLUMNS: s
+ROW: hello world
+TAG: SELECT 1
+
+SQL: SELECT length('rusty') AS n
+COLUMNS: n
+ROW: 5
+TAG: SELECT 1
+
+SQL: SELECT upper('abc') AS s
+COLUMNS: s
+ROW: ABC
+TAG: SELECT 1
+
+SQL: SELECT lower('XYZ') AS s
+COLUMNS: s
+ROW: xyz
+TAG: SELECT 1
+
+SQL: SELECT substring('postgres' from 1 for 4) AS s
+COLUMNS: s
+ROW: post
+TAG: SELECT 1
+
+SQL: SELECT replace('banana', 'na', 'XY') AS s
+COLUMNS: s
+ROW: baXYXY
+TAG: SELECT 1
+
+SQL: SELECT position('sql' in 'rusty-sql') AS n
+COLUMNS: n
+ROW: 7
+TAG: SELECT 1

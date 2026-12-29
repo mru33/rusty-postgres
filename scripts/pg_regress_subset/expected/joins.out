@@ -1,0 +1,32 @@
+SQL: CREATE TABLE j1(id int4, name text)
+TAG: CREATE TABLE
+
+SQL: CREATE TABLE j2(id int4, jid int4, val text)
+TAG: CREATE TABLE
+
+SQL: INSERT INTO j1 VALUES (1, 'a'), (2, 'b'), (3, 'c')
+TAG: INSERT 0 3
+
+SQL: INSERT INTO j2 VALUES (10, 1, 'x'), (20, 2, 'y'), (30, 2, 'z')
+TAG: INSERT 0 3
+
+SQL: SELECT j1.name, j2.val FROM j1 JOIN j2 ON j1.id = j2.jid ORDER BY j1.name, j2.val
+COLUMNS: name	val
+ROW: a	x
+ROW: b	y
+ROW: b	z
+TAG: SELECT 3
+
+SQL: SELECT j1.name, j2.val FROM j1 LEFT JOIN j2 ON j1.id = j2.jid ORDER BY j1.name, j2.val
+COLUMNS: name	val
+ROW: a	x
+ROW: b	y
+ROW: b	z
+ROW: c	
+TAG: SELECT 4
+
+SQL: DROP TABLE j2
+TAG: DROP TABLE
+
+SQL: DROP TABLE j1
+TAG: DROP TABLE

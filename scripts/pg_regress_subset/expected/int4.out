@@ -1,0 +1,44 @@
+SQL: SELECT 1::int4 + 2::int4 AS n
+COLUMNS: n
+ROW: 3
+TAG: SELECT 1
+
+SQL: SELECT 10::int4 - 3::int4 AS n
+COLUMNS: n
+ROW: 7
+TAG: SELECT 1
+
+SQL: SELECT 4::int4 * 5::int4 AS n
+COLUMNS: n
+ROW: 20
+TAG: SELECT 1
+
+SQL: SELECT 9::int4 / 2::int4 AS n
+COLUMNS: n
+ROW: 4
+TAG: SELECT 1
+
+SQL: SELECT (-7::int4) AS n
+COLUMNS: n
+ROW: -7
+TAG: SELECT 1
+
+SQL: SELECT 42::int4 = 42::int4 AS b
+COLUMNS: b
+ROW: t
+TAG: SELECT 1
+
+SQL: SELECT 42::int4 <> 41::int4 AS b
+COLUMNS: b
+ROW: t
+TAG: SELECT 1
+
+SQL: SELECT 3::int4 < 4::int4 AS b
+COLUMNS: b
+ROW: t
+TAG: SELECT 1
+
+SQL: SELECT 5::int4 >= 5::int4 AS b
+COLUMNS: b
+ROW: t
+TAG: SELECT 1

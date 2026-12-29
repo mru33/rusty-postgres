@@ -148,6 +148,43 @@ Limitations / scope:
 - "psql/meta" coverage is limited to simple `SET`/`SHOW` and `version()` checks over the simple query protocol (no real `psql` client, no `\d`/tab-completion coverage).
 - A pass means the observed rows/columns/tag or SQLSTATE matched the case; it does not prove full semantic equivalence for related features.
 
+## PG regress compatibility (subset)
+
+`scripts/pg_regress_parity.py` runs a small tracked subset of PostgreSQL-style regress SQL cases against a freshly initialized rusty-postgres server (built `initdb` + `postgres` binaries, no external deps) and reports pass/fail/skip per test. It emits a human summary and a machine-readable JSON report.
+
+This is a measurable behavioral-compatibility signal, but it is intentionally narrow: a selected subset, not the full PostgreSQL `pg_regress` suite, and not a differential run against a live PostgreSQL 18 server.
+
+Command (debug build, shared target):
+
+```sh
+CARGO_TARGET_DIR="$HOME/rusty_postgres/verify-target" CARGO_INCREMENTAL=0 \
+  flock /tmp/opencode/build.lock cargo build -p rusty_server -p rusty_initdb --bins
+python3 scripts/pg_regress_parity.py \
+  --postgres "$HOME/rusty_postgres/verify-target/debug/postgres" \
+  --initdb "$HOME/rusty_postgres/verify-target/debug/initdb" \
+  --json-out /tmp/opencode/pg_regress_parity.json
+```
+
+Measured on 2026-12-29 (local dev machine, debug/unoptimized binaries, fresh `initdb` data dir, `scripts/pg_regress_subset/`):
+
+| Test | Statements | Result |
+|---|---:|---|
+| aggregates | 9 | pass |
+| boolean | 9 | pass |
+| errors (SQLSTATE) | 3 | pass |
+| int4 | 9 | pass |
+| joins | 8 | pass |
+| nulls | 7 | pass |
+| strings | 7 | pass |
+| txns | 11 | pass |
+| **Total** | **63** | **8/8 pass, 0 fail, 0 skip** |
+
+Scope / limitations:
+- Selected subset only (8 SQL files, 63 statements) inspired by PostgreSQL regress categories (`boolean`, `int4`, `strings`, nulls/aggregates/joins/txns/errors); not the full PostgreSQL regression suite.
+- Expected outputs are checked in for this harness's deterministic format (SQL/result rows/tags/SQLSTATE). A pass means rusty-postgres matched those expected results.
+- Not a differential comparison against a live PostgreSQL 18 server; error checks assert SQLSTATE class/code, not full message text.
+- Does not cover planner/cost behavior, protocol edge cases, concurrency, collations, type-coercion edge cases, catalog completeness, or the full SQL surface.
+
 ## Performance parity
 
 Performance parity is tracked separately from functional parity. `rusty-postgres` is not yet benchmarked as PostgreSQL-equivalent.

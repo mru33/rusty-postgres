@@ -1,0 +1,40 @@
+SQL: CREATE TABLE agg_t(a int4, g text)
+TAG: CREATE TABLE
+
+SQL: INSERT INTO agg_t VALUES (1, 'x'), (2, 'x'), (3, 'y'), (NULL, 'y')
+TAG: INSERT 0 4
+
+SQL: SELECT count(*) AS n FROM agg_t
+COLUMNS: n
+ROW: 4
+TAG: SELECT 1
+
+SQL: SELECT count(a) AS n FROM agg_t
+COLUMNS: n
+ROW: 3
+TAG: SELECT 1
+
+SQL: SELECT sum(a) AS n FROM agg_t
+COLUMNS: n
+ROW: 6
+TAG: SELECT 1
+
+SQL: SELECT min(a) AS n, max(a) AS m FROM agg_t
+COLUMNS: n	m
+ROW: 1	3
+TAG: SELECT 1
+
+SQL: SELECT g, count(*) AS n, sum(a) AS s FROM agg_t GROUP BY g ORDER BY g
+COLUMNS: g	n	s
+ROW: x	2	3
+ROW: y	2	3
+TAG: SELECT 2
+
+SQL: SELECT g, sum(a) AS s FROM agg_t GROUP BY g HAVING sum(a) > 2 ORDER BY g
+COLUMNS: g	s
+ROW: x	3
+ROW: y	3
+TAG: SELECT 2
+
+SQL: DROP TABLE agg_t
+TAG: DROP TABLE

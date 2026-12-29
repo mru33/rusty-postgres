@@ -1,0 +1,8 @@
+SQL: SELECT 1/0
+ERROR: 22012
+
+SQL: SELECT * FROM no_such_table_pg_regress
+ERROR: 42P01
+
+SQL: SELEC 1
+ERROR: 42601
