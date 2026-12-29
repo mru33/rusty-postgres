@@ -4872,6 +4872,9 @@ impl EngineInner {
                         .set_relation_statistics(Oid::new(oid), statistics.clone());
                     changed_ddl = true;
                 }
+                CatalogMutation::ReserveOid { oid } => {
+                    self.catalog.reserve_oid(Oid::new(oid));
+                }
             }
         }
         for oid in &changed_relations {
@@ -5296,7 +5299,8 @@ impl EngineInner {
         if !cacheable {
             self.invalidate_plan_cache();
         }
-        if context.read_only && is_write(&statement) {
+        let write = is_write(&statement) || statement_modifies_catalog_extras(&statement);
+        if context.read_only && write {
             let command = read_only_command_name(&statement);
             if !context.explicit {
                 context.clear();
@@ -5310,7 +5314,6 @@ impl EngineInner {
                 )),
             );
         }
-        let write = is_write(&statement) || statement_modifies_catalog_extras(&statement);
         let (implicit, command_id, snapshot) = match self.begin_statement(&mut context, write) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -7656,6 +7659,15 @@ impl EngineInner {
         let mut relation =
             Relation::new(oid, &name, namespace, relkind, owner).map_err(catalog_error)?;
         relation.options = method.catalog_options();
+        if let Some(tablespace) = &create.tablespace {
+            let tablespace_name = tablespace
+                .parts
+                .last()
+                .map(|part| part.value.clone())
+                .unwrap_or_default();
+            let tablespace_oid = self.tablespace_oid(&tablespace_name)?;
+            relation.options.tablespace = Oid::new(tablespace_oid);
+        }
         let mut attributes: Vec<Attribute> = Vec::new();
         let mut declared_types: Vec<(i16, u32)> = Vec::new();
         let mut generated_requests: Vec<(i16, String, Expr, bool)> = Vec::new();
@@ -29363,12 +29375,13 @@ fn is_pg_catalog_noop(name: &ObjectName) -> bool {
 /// Returns whether the statement calls a built-in that modifies catalog or
 /// statistics state, so it needs a transaction id and DDL undo tracking.
 fn statement_modifies_catalog_extras(statement: &Statement) -> bool {
-    const NAMES: [&str; 5] = [
+    const NAMES: [&str; 6] = [
         "pg_clear_relation_stats",
         "pg_clear_attribute_stats",
         "pg_restore_relation_stats",
         "pg_restore_attribute_stats",
         "pg_extension_config_dump",
+        "pg_nextoid",
     ];
     let mut probe = statement.clone();
     let mut found = false;

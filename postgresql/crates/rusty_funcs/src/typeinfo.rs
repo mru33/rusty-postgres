@@ -380,6 +380,10 @@ const RELATION_NAMES: &[(&str, u32)] = &[
     ("pg_shdescription", 2396),
     ("pg_subscription", 6100),
     ("pg_publication", 6104),
+    ("pg_foreign_data_wrapper", 2328),
+    ("pg_foreign_server", 1417),
+    ("pg_user_mapping", 1418),
+    ("pg_foreign_table", 3113),
 ];
 
 /// Well-known `regnamespace` names with their PostgreSQL OIDs.

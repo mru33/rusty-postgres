@@ -24,11 +24,14 @@ use rusty_replication::basebackup::{build_backup_label, build_tablespace_map};
 use rusty_types::catalog::PgLsn;
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_BOOL, OID_INT2, OID_INT4, OID_INT8, OID_NAME, OID_OID, OID_PG_LSN, OID_REGCLASS,
-    OID_TEXT, OID_TIMESTAMPTZ, OID_VOID, OID_XID, OID_XID8,
+    OID_BOOL, OID_INT2, OID_INT4, OID_INT8, OID_NAME, OID_OID, OID_OID_ARRAY, OID_PG_LSN,
+    OID_REGCLASS, OID_REGPROC, OID_REGPROCEDURE, OID_TEXT, OID_TIMESTAMPTZ, OID_VOID, OID_XID,
+    OID_XID8,
 };
 use rusty_types::datetime::TimestampTz;
-use rusty_wal::{Lsn, TimelineId};
+use rusty_wal::{
+    ControlFile, DEFAULT_SEGMENT_SIZE, Lsn, SegmentNaming, TimelineId, WalSummarizer,
+};
 
 use crate::error::FuncError;
 use crate::function::{FunctionKind, Implementation, ScalarFn, Volatility};
@@ -258,6 +261,51 @@ pub enum CatalogExtrasRequest {
     XactCommitTimestampOrigin {
         /// Transaction id.
         xid: u32,
+    },
+    /// `pg_available_extensions()`.
+    AvailableExtensions,
+    /// `pg_hba_file_rules()`.
+    HbaFileRules,
+    /// `pg_ident_file_mappings()`.
+    IdentFileMappings,
+    /// `pg_tablespace_databases(tablespace)`.
+    TablespaceDatabases {
+        /// Tablespace OID.
+        tablespace: u32,
+    },
+    /// `pg_nextoid(rel, attname, oid)`.
+    NextOid {
+        /// System catalog relation OID.
+        relation_oid: u32,
+        /// OID column name.
+        attname: String,
+        /// Index OID on the column.
+        index_oid: u32,
+    },
+    /// Partition key count of a hash-partitioned table.
+    HashPartitionKeyCount {
+        /// Parent table OID.
+        parent_oid: u32,
+    },
+    /// `fmgr_sql_validator(funcoid)`.
+    ValidateSqlFunction {
+        /// Function OID.
+        function_oid: u32,
+    },
+    /// `fmgr_internal_validator(funcoid)`.
+    ValidateInternalFunction {
+        /// Function OID.
+        function_oid: u32,
+    },
+    /// `fmgr_c_validator(funcoid)`.
+    ValidateCFunction {
+        /// Function OID.
+        function_oid: u32,
+    },
+    /// `amvalidate(opclassoid)`.
+    AmValidate {
+        /// Access method or operator class OID.
+        oid: u32,
     },
 }
 
@@ -625,8 +673,203 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         pg_event_trigger_table_rewrite_reason,
     )?;
+
+    register_function(
+        registry,
+        "pg_available_extensions",
+        &[],
+        OID_TEXT_ARRAY,
+        Volatility::Volatile,
+        true,
+        pg_available_extensions,
+    )?;
+    register_function(
+        registry,
+        "pg_hba_file_rules",
+        &[],
+        OID_TEXT_ARRAY,
+        Volatility::Volatile,
+        true,
+        pg_hba_file_rules,
+    )?;
+    register_function(
+        registry,
+        "pg_ident_file_mappings",
+        &[],
+        OID_TEXT_ARRAY,
+        Volatility::Volatile,
+        true,
+        pg_ident_file_mappings,
+    )?;
+    register_function(
+        registry,
+        "pg_tablespace_databases",
+        &[OID_OID],
+        OID_OID_ARRAY,
+        Volatility::Stable,
+        true,
+        pg_tablespace_databases,
+    )?;
+    register_function(
+        registry,
+        "pg_tablespace_databases",
+        &[OID_INT4],
+        OID_OID_ARRAY,
+        Volatility::Stable,
+        true,
+        pg_tablespace_databases,
+    )?;
+
+    for args in NEXT_OID_SIGNATURES {
+        register_function(
+            registry,
+            "pg_nextoid",
+            args,
+            OID_OID,
+            Volatility::Volatile,
+            true,
+            pg_nextoid,
+        )?;
+    }
+
+    for args in SATISFIES_HASH_PARTITION_SIGNATURES {
+        register_function(
+            registry,
+            "satisfies_hash_partition",
+            args,
+            OID_BOOL,
+            Volatility::Volatile,
+            false,
+            satisfies_hash_partition,
+        )?;
+    }
+
+    for args in FDW_VALIDATOR_SIGNATURES {
+        register_function(
+            registry,
+            "postgresql_fdw_validator",
+            args,
+            OID_BOOL,
+            Volatility::Stable,
+            false,
+            postgresql_fdw_validator,
+        )?;
+    }
+
+    for args in VALIDATOR_SIGNATURES {
+        register_function(
+            registry,
+            "fmgr_sql_validator",
+            args,
+            OID_VOID,
+            Volatility::Stable,
+            false,
+            fmgr_sql_validator,
+        )?;
+        register_function(
+            registry,
+            "fmgr_internal_validator",
+            args,
+            OID_VOID,
+            Volatility::Stable,
+            false,
+            fmgr_internal_validator,
+        )?;
+        register_function(
+            registry,
+            "fmgr_c_validator",
+            args,
+            OID_VOID,
+            Volatility::Stable,
+            false,
+            fmgr_c_validator,
+        )?;
+    }
+
+    register_function(
+        registry,
+        "amvalidate",
+        &[OID_OID],
+        OID_BOOL,
+        Volatility::Volatile,
+        true,
+        amvalidate,
+    )?;
+    register_function(
+        registry,
+        "amvalidate",
+        &[OID_INT4],
+        OID_BOOL,
+        Volatility::Volatile,
+        true,
+        amvalidate,
+    )?;
+
+    register_function(
+        registry,
+        "pg_available_wal_summaries",
+        &[],
+        OID_TEXT_ARRAY,
+        Volatility::Volatile,
+        true,
+        pg_available_wal_summaries,
+    )?;
+    for args in WAL_SUMMARY_CONTENTS_SIGNATURES {
+        register_function(
+            registry,
+            "pg_wal_summary_contents",
+            args,
+            OID_TEXT_ARRAY,
+            Volatility::Volatile,
+            true,
+            pg_wal_summary_contents,
+        )?;
+    }
+    register_function(
+        registry,
+        "pg_get_wal_summarizer_state",
+        &[],
+        OID_TEXT_ARRAY,
+        Volatility::Volatile,
+        true,
+        pg_get_wal_summarizer_state,
+    )?;
     Ok(())
 }
+
+const NEXT_OID_SIGNATURES: [&[u32]; 4] = [
+    &[OID_REGCLASS, OID_NAME, OID_REGCLASS],
+    &[OID_REGCLASS, OID_NAME, OID_OID],
+    &[OID_OID, OID_NAME, OID_OID],
+    &[OID_OID, OID_NAME, OID_REGCLASS],
+];
+
+const SATISFIES_HASH_PARTITION_SIGNATURES: [&[u32]; 2] = [
+    &[OID_REGCLASS, OID_INT4, OID_INT4, OID_ANY],
+    &[OID_OID, OID_INT4, OID_INT4, OID_ANY],
+];
+
+const FDW_VALIDATOR_SIGNATURES: [&[u32]; 3] = [
+    &[OID_TEXT_ARRAY, OID_OID],
+    &[OID_TEXT_ARRAY, OID_REGCLASS],
+    &[OID_TEXT_ARRAY, OID_INT4],
+];
+
+const VALIDATOR_SIGNATURES: [&[u32]; 6] = [
+    &[OID_OID],
+    &[OID_INT4],
+    &[OID_INT8],
+    &[OID_REGPROC],
+    &[OID_REGPROCEDURE],
+    &[OID_TEXT],
+];
+
+const WAL_SUMMARY_CONTENTS_SIGNATURES: [&[u32]; 4] = [
+    &[OID_PG_LSN, OID_PG_LSN, OID_OID],
+    &[OID_PG_LSN, OID_PG_LSN, OID_INT8],
+    &[OID_PG_LSN, OID_PG_LSN, OID_INT4],
+    &[OID_PG_LSN, OID_PG_LSN, OID_TEXT],
+];
 
 const CLEAR_RELATION_SIGNATURES: [&[u32]; 5] = [
     &[OID_REGCLASS],
@@ -1947,4 +2190,541 @@ fn pg_event_trigger_table_rewrite_reason(_: &[Datum]) -> Result<Datum, FuncError
         )
     })?;
     Ok(Datum::Int4(reason))
+}
+
+// -- Catalog function counterparts -------------------------------------------
+
+/// `pg_available_extensions()`: `(name, default_version, comment)` per
+/// available extension.
+fn pg_available_extensions(_: &[Datum]) -> Result<Datum, FuncError> {
+    dispatch(
+        CatalogExtrasRequest::AvailableExtensions,
+        empty_rows(),
+    )
+}
+
+/// `pg_hba_file_rules()`: `(line_number, type, database, user_name, address,
+/// netmask, auth_method, options, error)` per HBA rule.
+fn pg_hba_file_rules(_: &[Datum]) -> Result<Datum, FuncError> {
+    dispatch(CatalogExtrasRequest::HbaFileRules, empty_rows())
+}
+
+/// `pg_ident_file_mappings()`: `(line_number, map_name, sys_name,
+/// pg_user_name, error)` per ident mapping.
+fn pg_ident_file_mappings(_: &[Datum]) -> Result<Datum, FuncError> {
+    dispatch(CatalogExtrasRequest::IdentFileMappings, empty_rows())
+}
+
+/// `pg_tablespace_databases(tablespace oid)`: database OIDs with objects in
+/// the tablespace.
+fn pg_tablespace_databases(args: &[Datum]) -> Result<Datum, FuncError> {
+    let tablespace = oid_arg(args, 0, "oid")?;
+    dispatch(
+        CatalogExtrasRequest::TablespaceDatabases { tablespace },
+        Datum::Array(Vec::new()),
+    )
+}
+
+/// `pg_nextoid(rel regclass, attname name, index_oid regclass)`: next OID for
+/// a catalog column.
+fn pg_nextoid(args: &[Datum]) -> Result<Datum, FuncError> {
+    let relation_oid = match args.first() {
+        Some(Datum::Null) | None => {
+            return Err(runtime_error("22023", "argument \"rel\" must not be null"));
+        }
+        Some(value) => oid_value(value).ok_or_else(|| wrong_type("regclass", Some(value)))?,
+    };
+    let attname = match args.get(1) {
+        Some(Datum::Text(value)) => value.clone(),
+        Some(Datum::Null) | None => {
+            return Err(runtime_error(
+                "22023",
+                "argument \"attname\" must not be null",
+            ));
+        }
+        Some(value) => return Err(wrong_type("name", Some(value))),
+    };
+    let index_oid = match args.get(2) {
+        Some(Datum::Null) | None => {
+            return Err(runtime_error("22023", "argument \"oid\" must not be null"));
+        }
+        Some(value) => oid_value(value).ok_or_else(|| wrong_type("regclass", Some(value)))?,
+    };
+    dispatch(
+        CatalogExtrasRequest::NextOid {
+            relation_oid,
+            attname,
+            index_oid,
+        },
+        Datum::Oid(0),
+    )
+}
+
+/// The seed PostgreSQL mixes into partition-key hashes.
+const HASH_PARTITION_SEED: u64 = 0x7A5B_2236_7996_DCFD;
+
+/// PostgreSQL's `hash_combine64`.
+fn hash_combine64(a: u64, b: u64) -> u64 {
+    a ^ b
+        .wrapping_add(0x49a0_f4dd_15e5_a8e3)
+        .wrapping_add(a << 54)
+        .wrapping_add(a >> 7)
+}
+
+/// `satisfies_hash_partition(parent oid, modulus int4, remainder int4,
+/// VARIADIC key "any")`: whether the key hashes to `remainder` modulo
+/// `modulus`.
+fn satisfies_hash_partition(args: &[Datum]) -> Result<Datum, FuncError> {
+    if args.len() < 3
+        || matches!(args[0], Datum::Null)
+        || matches!(args[1], Datum::Null)
+        || matches!(args[2], Datum::Null)
+    {
+        return Ok(Datum::Bool(false));
+    }
+    let parent_oid =
+        oid_value(&args[0]).ok_or_else(|| wrong_type("oid", args.first()))?;
+    let modulus = int4_arg(args, 1)?;
+    let remainder = int4_arg(args, 2)?;
+    if modulus <= 0 {
+        return Err(runtime_error(
+            "22023",
+            "modulus for hash partition must be an integer value greater than zero",
+        ));
+    }
+    if remainder < 0 {
+        return Err(runtime_error(
+            "22023",
+            "remainder for hash partition must be an integer value greater than or equal to zero",
+        ));
+    }
+    if remainder >= modulus {
+        return Err(runtime_error(
+            "22023",
+            "remainder for hash partition must be less than modulus",
+        ));
+    }
+    let key_count = match dispatch(
+        CatalogExtrasRequest::HashPartitionKeyCount { parent_oid },
+        Datum::Int4(0),
+    )? {
+        Datum::Int4(value) => value,
+        Datum::Int8(value) => i32::try_from(value).unwrap_or(i32::MAX),
+        Datum::Oid(value) => i32::try_from(value).unwrap_or(i32::MAX),
+        _ => 0,
+    };
+    let key_values = &args[3..];
+    if i32::try_from(key_values.len()).unwrap_or(i32::MAX) != key_count {
+        return Err(runtime_error(
+            "22023",
+            format!(
+                "number of partitioning columns ({key_count}) does not match number of partition keys provided ({})",
+                key_values.len()
+            ),
+        ));
+    }
+    let mut row_hash = 0u64;
+    for value in key_values {
+        if value.is_null() {
+            continue;
+        }
+        let element_hash = crate::hash::hash_datum_extended(value, HASH_PARTITION_SEED)?;
+        row_hash = hash_combine64(row_hash, element_hash);
+    }
+    Ok(Datum::Bool(
+        row_hash % u64::from(modulus as u32) == u64::from(remainder as u32),
+    ))
+}
+
+/// OIDs of the catalogs whose option context is understood by
+/// `postgresql_fdw_validator`.
+const FOREIGN_SERVER_RELATION_OID: u32 = 1417;
+const USER_MAPPING_RELATION_OID: u32 = 1418;
+const FOREIGN_TABLE_RELATION_OID: u32 = 3113;
+
+/// Connection options accepted by `postgresql_fdw_validator` and the catalog
+/// context each one belongs to.
+const LIBPQ_CONNINFO_OPTIONS: &[(&str, u32)] = &[
+    ("authtype", FOREIGN_SERVER_RELATION_OID),
+    ("service", FOREIGN_SERVER_RELATION_OID),
+    ("user", USER_MAPPING_RELATION_OID),
+    ("password", USER_MAPPING_RELATION_OID),
+    ("passfile", FOREIGN_SERVER_RELATION_OID),
+    ("connect_timeout", FOREIGN_SERVER_RELATION_OID),
+    ("dbname", FOREIGN_SERVER_RELATION_OID),
+    ("host", FOREIGN_SERVER_RELATION_OID),
+    ("hostaddr", FOREIGN_SERVER_RELATION_OID),
+    ("port", FOREIGN_SERVER_RELATION_OID),
+    ("tty", FOREIGN_SERVER_RELATION_OID),
+    ("options", FOREIGN_SERVER_RELATION_OID),
+    ("application_name", FOREIGN_SERVER_RELATION_OID),
+    ("keepalives", FOREIGN_SERVER_RELATION_OID),
+    ("keepalives_idle", FOREIGN_SERVER_RELATION_OID),
+    ("keepalives_interval", FOREIGN_SERVER_RELATION_OID),
+    ("keepalives_count", FOREIGN_SERVER_RELATION_OID),
+    ("tcp_user_timeout", FOREIGN_SERVER_RELATION_OID),
+    ("requiressl", FOREIGN_SERVER_RELATION_OID),
+    ("sslmode", FOREIGN_SERVER_RELATION_OID),
+    ("sslnegotiation", FOREIGN_SERVER_RELATION_OID),
+    ("sslcompression", FOREIGN_SERVER_RELATION_OID),
+    ("sslcert", FOREIGN_SERVER_RELATION_OID),
+    ("sslkey", FOREIGN_SERVER_RELATION_OID),
+    ("sslcertmode", FOREIGN_SERVER_RELATION_OID),
+    ("sslrootcert", FOREIGN_SERVER_RELATION_OID),
+    ("sslcrl", FOREIGN_SERVER_RELATION_OID),
+    ("sslcrldir", FOREIGN_SERVER_RELATION_OID),
+    ("sslsni", FOREIGN_SERVER_RELATION_OID),
+    ("requirepeer", FOREIGN_SERVER_RELATION_OID),
+    ("require_auth", FOREIGN_SERVER_RELATION_OID),
+    ("min_protocol_version", FOREIGN_SERVER_RELATION_OID),
+    ("max_protocol_version", FOREIGN_SERVER_RELATION_OID),
+    ("ssl_min_protocol_version", FOREIGN_SERVER_RELATION_OID),
+    ("ssl_max_protocol_version", FOREIGN_SERVER_RELATION_OID),
+    ("gssencmode", FOREIGN_SERVER_RELATION_OID),
+    ("krbsrvname", FOREIGN_SERVER_RELATION_OID),
+    ("gsslib", FOREIGN_SERVER_RELATION_OID),
+    ("gssdelegation", FOREIGN_SERVER_RELATION_OID),
+    ("target_session_attrs", FOREIGN_SERVER_RELATION_OID),
+    ("load_balance_hosts", FOREIGN_SERVER_RELATION_OID),
+    ("channel_binding", FOREIGN_SERVER_RELATION_OID),
+    ("sslpassword", USER_MAPPING_RELATION_OID),
+    ("sslcert", USER_MAPPING_RELATION_OID),
+    ("sslkey", USER_MAPPING_RELATION_OID),
+    ("gssdelegation", USER_MAPPING_RELATION_OID),
+];
+
+/// Options accepted by the postgres_fdw extension on servers, user mappings
+/// and foreign tables in addition to the core libpq connection options.
+const POSTGRES_FDW_OPTIONS: &[(&str, u32)] = &[
+    ("use_remote_estimate", FOREIGN_SERVER_RELATION_OID),
+    ("use_remote_estimate", FOREIGN_TABLE_RELATION_OID),
+    ("fdw_startup_cost", FOREIGN_SERVER_RELATION_OID),
+    ("fdw_tuple_cost", FOREIGN_SERVER_RELATION_OID),
+    ("extensions", FOREIGN_SERVER_RELATION_OID),
+    ("updatable", FOREIGN_SERVER_RELATION_OID),
+    ("updatable", FOREIGN_TABLE_RELATION_OID),
+    ("truncatable", FOREIGN_SERVER_RELATION_OID),
+    ("truncatable", FOREIGN_TABLE_RELATION_OID),
+    ("fetch_size", FOREIGN_SERVER_RELATION_OID),
+    ("fetch_size", FOREIGN_TABLE_RELATION_OID),
+    ("batch_size", FOREIGN_SERVER_RELATION_OID),
+    ("batch_size", FOREIGN_TABLE_RELATION_OID),
+    ("async_capable", FOREIGN_SERVER_RELATION_OID),
+    ("async_capable", FOREIGN_TABLE_RELATION_OID),
+    ("parallel_commit", FOREIGN_SERVER_RELATION_OID),
+    ("parallel_abort", FOREIGN_SERVER_RELATION_OID),
+    ("keep_connections", FOREIGN_SERVER_RELATION_OID),
+    ("password_required", USER_MAPPING_RELATION_OID),
+    ("analyze_sampling", FOREIGN_SERVER_RELATION_OID),
+    ("analyze_sampling", FOREIGN_TABLE_RELATION_OID),
+    ("use_scram_passthrough", FOREIGN_SERVER_RELATION_OID),
+    ("use_scram_passthrough", USER_MAPPING_RELATION_OID),
+    ("schema_name", FOREIGN_TABLE_RELATION_OID),
+    ("table_name", FOREIGN_TABLE_RELATION_OID),
+];
+
+/// `postgresql_fdw_validator(text[], oid)`: validates FDW option names and
+/// values for the catalog identified by the second argument.
+fn postgresql_fdw_validator(args: &[Datum]) -> Result<Datum, FuncError> {
+    let raw_options = match args.first() {
+        Some(Datum::Null) | None => Vec::new(),
+        Some(value) => text_list(value).ok_or_else(|| wrong_type("text[]", Some(value)))?,
+    };
+    let catalog = oid_arg(args, 1, "oid")?;
+    for raw in raw_options {
+        let (name, value) = match raw.split_once('=') {
+            Some((name, value)) => (name.trim().to_owned(), value.to_owned()),
+            None => (raw.trim().to_owned(), String::new()),
+        };
+        let valid = LIBPQ_CONNINFO_OPTIONS
+            .iter()
+            .chain(POSTGRES_FDW_OPTIONS.iter())
+            .any(|(keyword, context)| *keyword == name && *context == catalog);
+        if !valid {
+            return Err(runtime_error("42704", format!("invalid option \"{name}\"")));
+        }
+        match name.as_str() {
+            "port" => {
+                let parsed = value.parse::<u16>().map_err(|_| {
+                    runtime_error(
+                        "22023",
+                        format!("invalid value for option \"port\": \"{value}\""),
+                    )
+                })?;
+                if parsed == 0 {
+                    return Err(runtime_error(
+                        "22023",
+                        format!("invalid value for option \"port\": \"{value}\""),
+                    ));
+                }
+            }
+            "connect_timeout" => {
+                if value.parse::<u32>().is_err() {
+                    return Err(runtime_error(
+                        "22023",
+                        format!("invalid value for option \"connect_timeout\": \"{value}\""),
+                    ));
+                }
+            }
+            "sslmode" => {
+                if !matches!(
+                    value.as_str(),
+                    "disable" | "allow" | "prefer" | "require" | "verify-ca" | "verify-full"
+                ) {
+                    return Err(runtime_error(
+                        "22023",
+                        format!("invalid value for option \"sslmode\": \"{value}\""),
+                    ));
+                }
+            }
+            "requiressl" | "gssdelegation" => {
+                if !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "0" | "1" | "true" | "false" | "yes" | "no" | "on" | "off"
+                ) {
+                    return Err(runtime_error(
+                        "22023",
+                        format!("invalid value for option \"{name}\": \"{value}\""),
+                    ));
+                }
+            }
+            "use_remote_estimate"
+            | "updatable"
+            | "truncatable"
+            | "async_capable"
+            | "parallel_commit"
+            | "parallel_abort"
+            | "keep_connections"
+            | "password_required" => {
+                if !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "0" | "1" | "true" | "false" | "yes" | "no" | "on" | "off"
+                ) {
+                    return Err(runtime_error(
+                        "22023",
+                        format!("invalid value for boolean option \"{name}\": {value}"),
+                    ));
+                }
+            }
+            "fdw_startup_cost" | "fdw_tuple_cost" => {
+                let parsed = value.parse::<f64>().map_err(|_| {
+                    runtime_error(
+                        "22023",
+                        format!("invalid value for floating point option \"{name}\": {value}"),
+                    )
+                })?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(runtime_error(
+                        "22023",
+                        format!(
+                            "\"{name}\" must be a floating point value greater than or equal to zero"
+                        ),
+                    ));
+                }
+            }
+            "fetch_size" | "batch_size" => {
+                let parsed = value.parse::<i64>().map_err(|_| {
+                    runtime_error(
+                        "22023",
+                        format!("invalid value for integer option \"{name}\": {value}"),
+                    )
+                })?;
+                if parsed <= 0 {
+                    return Err(runtime_error(
+                        "22023",
+                        format!("\"{name}\" must be an integer value greater than zero"),
+                    ));
+                }
+            }
+            "analyze_sampling" => {
+                if !matches!(
+                    value.as_str(),
+                    "off" | "auto" | "random" | "system" | "bernoulli"
+                ) {
+                    return Err(runtime_error(
+                        "22023",
+                        format!("invalid value for string option \"{name}\": {value}"),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Datum::Bool(true))
+}
+
+/// `fmgr_sql_validator(funcoid oid)`: parses the SQL function body.
+fn fmgr_sql_validator(args: &[Datum]) -> Result<Datum, FuncError> {
+    let function_oid = oid_arg(args, 0, "oid")?;
+    dispatch(
+        CatalogExtrasRequest::ValidateSqlFunction { function_oid },
+        Datum::Null,
+    )
+}
+
+/// `fmgr_internal_validator(funcoid oid)`: checks that the internal symbol
+/// names a registered built-in.
+fn fmgr_internal_validator(args: &[Datum]) -> Result<Datum, FuncError> {
+    let function_oid = oid_arg(args, 0, "oid")?;
+    dispatch(
+        CatalogExtrasRequest::ValidateInternalFunction { function_oid },
+        Datum::Null,
+    )
+}
+
+/// `fmgr_c_validator(funcoid oid)`: C-language functions are not supported.
+fn fmgr_c_validator(args: &[Datum]) -> Result<Datum, FuncError> {
+    let function_oid = oid_arg(args, 0, "oid")?;
+    dispatch(
+        CatalogExtrasRequest::ValidateCFunction { function_oid },
+        Datum::Null,
+    )
+}
+
+/// `amvalidate(oid)`: validates an access method or operator class.
+fn amvalidate(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = oid_arg(args, 0, "oid")?;
+    dispatch(CatalogExtrasRequest::AmValidate { oid }, Datum::Bool(false))
+}
+
+// -- WAL summary helpers -----------------------------------------------------
+
+/// Resolves the timeline and segment size from `pg_control`, falling back to
+/// the defaults when the control file is unavailable.
+fn wal_timeline_and_segment_size(data_dir: &str) -> (TimelineId, u64) {
+    let path = Path::new(data_dir).join("global").join("pg_control");
+    match ControlFile::read(&path) {
+        Ok(control) => (control.timeline, control.wal_segment_size),
+        Err(_) => (TimelineId::FIRST, DEFAULT_SEGMENT_SIZE),
+    }
+}
+
+/// Loads every persisted segment summary from `PGDATA/pg_wal/summaries`.
+fn load_wal_summaries() -> Result<(TimelineId, SegmentNaming, Vec<rusty_wal::SegmentSummary>), FuncError>
+{
+    let Some(directory) = data_directory() else {
+        let naming = SegmentNaming::new(TimelineId::FIRST, DEFAULT_SEGMENT_SIZE)
+            .expect("default WAL segment size is valid");
+        return Ok((TimelineId::FIRST, naming, Vec::new()));
+    };
+    let (timeline, segment_size) = wal_timeline_and_segment_size(&directory);
+    let naming = SegmentNaming::new(timeline, segment_size).unwrap_or_else(|_| {
+        SegmentNaming::new(TimelineId::FIRST, DEFAULT_SEGMENT_SIZE)
+            .expect("default WAL segment size is valid")
+    });
+    let summary_dir = Path::new(&directory).join("pg_wal").join("summaries");
+    let mut summarizer = WalSummarizer::new(&summary_dir, naming);
+    summarizer.load_all().map_err(|error| {
+        runtime_error(
+            "58P01",
+            format!("could not read WAL summaries: {error}"),
+        )
+    })?;
+    let mut summaries: Vec<rusty_wal::SegmentSummary> =
+        summarizer.summaries().cloned().collect();
+    summaries.sort_by_key(|summary| (summary.start_lsn().as_u64(), summary.segment()));
+    Ok((timeline, naming, summaries))
+}
+
+/// Extracts a `pg_lsn` argument.
+fn pg_lsn_arg(args: &[Datum], index: usize) -> Result<PgLsn, FuncError> {
+    match args.get(index) {
+        Some(Datum::PgLsn(value)) => Ok(*value),
+        Some(Datum::Text(value)) => PgLsn::parse(value).map_err(|_| {
+            FuncError::InvalidTextRepresentation(format!(
+                "invalid input syntax for type pg_lsn: \"{value}\""
+            ))
+        }),
+        other => Err(wrong_type("pg_lsn", other)),
+    }
+}
+
+/// `pg_available_wal_summaries()`: `(start_lsn, end_lsn, tli)` per summary.
+fn pg_available_wal_summaries(_: &[Datum]) -> Result<Datum, FuncError> {
+    let (timeline, _, summaries) = load_wal_summaries()?;
+    let rows = summaries
+        .iter()
+        .map(|summary| {
+            composite_row(&[
+                Datum::PgLsn(PgLsn(summary.start_lsn().as_u64())),
+                Datum::PgLsn(PgLsn(summary.end_lsn().as_u64())),
+                Datum::Int8(i64::from(timeline.as_u32())),
+            ])
+        })
+        .collect();
+    Ok(Datum::Array(rows))
+}
+
+/// `pg_wal_summary_contents(start_lsn pg_lsn, end_lsn pg_lsn, tli oid)`:
+/// `(relfilenode, reltablespace, reldatabase, relblocknumber, is_limit_block)`
+/// per changed block.
+fn pg_wal_summary_contents(args: &[Datum]) -> Result<Datum, FuncError> {
+    let start = pg_lsn_arg(args, 0)?;
+    let end = pg_lsn_arg(args, 1)?;
+    let tli = oid_arg(args, 2, "oid")?;
+    if tli == 0 || tli > i32::MAX as u32 {
+        return Err(runtime_error("22023", format!("invalid timeline {tli}")));
+    }
+    let (timeline, naming, summaries) = load_wal_summaries()?;
+    let Some(summary) = summaries.iter().find(|summary| {
+        summary.start_lsn().as_u64() == start.0
+            && summary.end_lsn().as_u64() == end.0
+            && timeline.as_u32() == tli
+    }) else {
+        let segment = naming.segment_number(Lsn::new(start.0));
+        let path = Path::new(&data_directory().unwrap_or_default())
+            .join("pg_wal")
+            .join("summaries")
+            .join(format!("{segment:08X}.summary"));
+        return Err(runtime_error(
+            "58P01",
+            format!(
+                "could not open file \"{}\": No such file or directory",
+                path.display()
+            ),
+        ));
+    };
+    let mut rows = Vec::new();
+    for (relfilenode, ranges) in summary.relations() {
+        for range in ranges {
+            for block in range.start..range.end {
+                rows.push(composite_row(&[
+                    Datum::Oid(*relfilenode),
+                    Datum::Oid(0),
+                    Datum::Oid(0),
+                    Datum::Int8(i64::from(block)),
+                    Datum::Bool(false),
+                ]));
+            }
+        }
+    }
+    Ok(Datum::Array(rows))
+}
+
+/// `pg_get_wal_summarizer_state()`: `(summarized_tli, summarized_upto,
+/// pending_lsn, summarizer_pid)`.
+fn pg_get_wal_summarizer_state(_: &[Datum]) -> Result<Datum, FuncError> {
+    let (timeline, _, summaries) = load_wal_summaries()?;
+    let row = if summaries.is_empty() {
+        composite_row(&[
+            Datum::Int8(0),
+            Datum::PgLsn(PgLsn(0)),
+            Datum::PgLsn(PgLsn(0)),
+            Datum::Null,
+        ])
+    } else {
+        let summarized = summaries
+            .iter()
+            .map(|summary| summary.end_lsn().as_u64())
+            .max()
+            .unwrap_or(0);
+        let pending = current_wal_lsn().0.max(summarized);
+        composite_row(&[
+            Datum::Int8(i64::from(timeline.as_u32())),
+            Datum::PgLsn(PgLsn(summarized)),
+            Datum::PgLsn(PgLsn(pending)),
+            Datum::Null,
+        ])
+    };
+    Ok(Datum::Array(vec![row]))
 }

@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rusty_catalog::{
-    Catalog, ColumnStatistics, FunctionKind, Ident, ObjectAddress, Oid, PG_CLASS_RELATION,
-    PG_PROC_RELATION, Privilege, RelKind, RelationStatistics, quote_ident,
+    ACCESS_METHODS, Catalog, ColumnStatistics, FunctionKind, Ident, ObjectAddress, Oid,
+    PG_CLASS_RELATION, PG_PROC_RELATION, Privilege, RelKind, RelationStatistics, quote_ident,
 };
 use rusty_funcs::{
     AttributeStatsArgs, CatalogExtrasRequest, FuncError, RelationStatsArgs, RelationTarget,
@@ -60,6 +60,8 @@ pub(crate) enum CatalogMutation {
         column: ColumnStatistics,
         row_count: u64,
     },
+    /// Advance the catalog OID allocator past `oid`.
+    ReserveOid { oid: u32 },
 }
 
 /// Live server state available to catalog-extras functions during one
@@ -160,6 +162,30 @@ impl CatalogExtrasRuntime {
             CatalogExtrasRequest::XactCommitTimestampOrigin { xid } => {
                 self.commit_timestamp_origin(*xid)
             }
+            CatalogExtrasRequest::AvailableExtensions => self.available_extensions(),
+            CatalogExtrasRequest::HbaFileRules => self.hba_file_rules(),
+            CatalogExtrasRequest::IdentFileMappings => self.ident_file_mappings(),
+            CatalogExtrasRequest::TablespaceDatabases { tablespace } => {
+                self.tablespace_databases(*tablespace)
+            }
+            CatalogExtrasRequest::NextOid {
+                relation_oid,
+                attname,
+                index_oid,
+            } => self.next_oid(*relation_oid, attname, *index_oid),
+            CatalogExtrasRequest::HashPartitionKeyCount { parent_oid } => {
+                self.hash_partition_key_count(*parent_oid)
+            }
+            CatalogExtrasRequest::ValidateSqlFunction { function_oid } => {
+                self.validate_sql_function(*function_oid)
+            }
+            CatalogExtrasRequest::ValidateInternalFunction { function_oid } => {
+                self.validate_internal_function(*function_oid)
+            }
+            CatalogExtrasRequest::ValidateCFunction { function_oid } => {
+                self.validate_c_function(*function_oid)
+            }
+            CatalogExtrasRequest::AmValidate { oid } => self.am_validate(*oid),
         }
     }
 
@@ -1269,6 +1295,293 @@ impl CatalogExtrasRuntime {
         }))
     }
 
+    // -- Catalog function counterparts ---------------------------------------
+
+    fn available_extensions(&self) -> Result<Datum, FuncError> {
+        let rows = crate::system_views::pg_available_extensions_rows(&self.ddl);
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                composite_row(&[
+                    row[0].clone(),
+                    row[1].clone(),
+                    row.get(3).cloned().unwrap_or(Datum::Null),
+                ])
+            })
+            .collect();
+        Ok(Datum::Array(rows))
+    }
+
+    fn hba_file_rules(&self) -> Result<Datum, FuncError> {
+        let rows = crate::system_views::pg_hba_file_rules_rows();
+        let rows = rows
+            .into_iter()
+            .map(|row| composite_row(row.get(2..11).unwrap_or(&row)))
+            .collect();
+        Ok(Datum::Array(rows))
+    }
+
+    fn ident_file_mappings(&self) -> Result<Datum, FuncError> {
+        let rows = crate::system_views::pg_ident_file_mappings_rows();
+        let rows = rows
+            .into_iter()
+            .map(|row| composite_row(row.get(2..7).unwrap_or(&row)))
+            .collect();
+        Ok(Datum::Array(rows))
+    }
+
+    fn tablespace_databases(&self, tablespace: u32) -> Result<Datum, FuncError> {
+        const PG_DEFAULT_TABLESPACE_OID: u32 = 1663;
+        const PG_GLOBAL_TABLESPACE_OID: u32 = 1664;
+        if tablespace == PG_GLOBAL_TABLESPACE_OID {
+            return Ok(Datum::Array(Vec::new()));
+        }
+        if tablespace == PG_DEFAULT_TABLESPACE_OID {
+            let rows = self
+                .catalog
+                .databases()
+                .map(|database| Datum::Oid(database.oid.value()))
+                .collect();
+            return Ok(Datum::Array(rows));
+        }
+        if !self.ddl.tablespaces.contains_key(&tablespace) {
+            return Ok(Datum::Array(Vec::new()));
+        }
+        let has_objects = self
+            .catalog
+            .relations()
+            .any(|relation| relation.options.tablespace.value() == tablespace);
+        if !has_objects {
+            return Ok(Datum::Array(Vec::new()));
+        }
+        let current = rusty_funcs::session_context().and_then(|context| {
+            self.catalog
+                .database(&context.database)
+                .ok()
+                .map(|database| database.oid.value())
+        });
+        let rows = match current {
+            Some(oid) => vec![Datum::Oid(oid)],
+            None => self
+                .catalog
+                .databases()
+                .map(|database| Datum::Oid(database.oid.value()))
+                .collect(),
+        };
+        Ok(Datum::Array(rows))
+    }
+
+    fn next_oid(
+        &mut self,
+        relation_oid: u32,
+        attname: &str,
+        index_oid: u32,
+    ) -> Result<Datum, FuncError> {
+        if let Some(context) = rusty_funcs::session_context()
+            && let Ok(role) = self.catalog.role(&context.user)
+            && !role.superuser
+        {
+            return Err(runtime_error(
+                "42501",
+                "must be superuser to call pg_nextoid()",
+            ));
+        }
+        let relation = self
+            .catalog
+            .relation_by_oid(Oid::new(relation_oid))
+            .map_err(|_| {
+                runtime_error(
+                    "42P01",
+                    format!("could not open relation with OID {relation_oid}"),
+                )
+            })?;
+        if !relation.is_system() {
+            return Err(runtime_error(
+                "22023",
+                "pg_nextoid() can only be used on system catalogs",
+            ));
+        }
+        let attribute = relation.attribute(attname).map_err(|_| {
+            runtime_error(
+                "42703",
+                format!(
+                    "column \"{attname}\" of relation \"{}\" does not exist",
+                    relation.name
+                ),
+            )
+        })?;
+        if attribute.type_oid.value() != oid::OID_OID {
+            return Err(runtime_error(
+                "22023",
+                format!("column \"{attname}\" is not of type oid"),
+            ));
+        }
+        if index_oid != 0 {
+            let index = self
+                .catalog
+                .index_by_oid(Oid::new(index_oid))
+                .map_err(|_| {
+                    runtime_error(
+                        "42P01",
+                        format!("could not open relation with OID {index_oid}"),
+                    )
+                })?;
+            if index.relation != relation.oid {
+                return Err(runtime_error(
+                    "22023",
+                    format!(
+                        "index \"{}\" does not belong to table \"{}\"",
+                        index.name, relation.name
+                    ),
+                ));
+            }
+            if index.columns.len() != 1 || index.columns[0] != attribute.attnum {
+                return Err(runtime_error(
+                    "22023",
+                    format!(
+                        "index \"{}\" is not the index for column \"{}\"",
+                        index.name, attname
+                    ),
+                ));
+            }
+        }
+        let new_oid = self.catalog.allocate_oid().map_err(|error| {
+            runtime_error("XX000", format!("could not allocate OID: {error}"))
+        })?;
+        self.mutations.push(CatalogMutation::ReserveOid {
+            oid: new_oid.value(),
+        });
+        Ok(Datum::Oid(new_oid.value()))
+    }
+
+    fn hash_partition_key_count(&self, parent_oid: u32) -> Result<Datum, FuncError> {
+        let relation = self
+            .catalog
+            .relation_by_oid(Oid::new(parent_oid))
+            .map_err(|_| {
+                runtime_error(
+                    "42P01",
+                    format!("could not open relation with OID {parent_oid}"),
+                )
+            })?;
+        let Some(key) = &relation.partition_key else {
+            return Err(runtime_error(
+                "22023",
+                format!("\"{}\" is not a hash partitioned table", relation.name),
+            ));
+        };
+        if key.strategy != rusty_catalog::PartitionStrategy::Hash {
+            return Err(runtime_error(
+                "22023",
+                format!("\"{}\" is not a hash partitioned table", relation.name),
+            ));
+        }
+        Ok(Datum::Int4(i32::try_from(key.columns.len()).unwrap_or(i32::MAX)))
+    }
+
+    fn function_source(&self, function_oid: u32) -> Result<(String, String, String), FuncError> {
+        if let Some(meta) = self.ddl.functions.get(&function_oid) {
+            let source = meta
+                .body
+                .clone()
+                .unwrap_or_else(|| meta.entry.source.clone());
+            return Ok((meta.language.clone(), source, meta.entry.name.clone()));
+        }
+        if let Ok(entry) = self.catalog.function_by_oid(Oid::new(function_oid)) {
+            return Ok(("sql".to_owned(), entry.source.clone(), entry.name.clone()));
+        }
+        if let Some(definition) = builtin_registry().get_by_oid(function_oid) {
+            return Ok((
+                "internal".to_owned(),
+                definition.name.to_owned(),
+                definition.name.to_owned(),
+            ));
+        }
+        Err(runtime_error(
+            "42883",
+            format!("function with OID {function_oid} does not exist"),
+        ))
+    }
+
+    fn validate_sql_function(&self, function_oid: u32) -> Result<Datum, FuncError> {
+        let (language, source, name) = self.function_source(function_oid)?;
+        if !language.eq_ignore_ascii_case("sql") {
+            return Err(runtime_error(
+                "42501",
+                format!(
+                    "language validation function called for function \"{name}\" with language \"{language}\""
+                ),
+            ));
+        }
+        match rusty_sql::parse_sql(&source) {
+            Ok(_) => Ok(Datum::Null),
+            Err(error) => Err(runtime_error(
+                "42601",
+                format!("syntax error in SQL function \"{name}\": {error}"),
+            )),
+        }
+    }
+
+    fn validate_internal_function(&self, function_oid: u32) -> Result<Datum, FuncError> {
+        let (language, source, name) = self.function_source(function_oid)?;
+        if !language.eq_ignore_ascii_case("internal") {
+            return Err(runtime_error(
+                "42501",
+                format!(
+                    "language validation function called for function \"{name}\" with language \"{language}\""
+                ),
+            ));
+        }
+        if !builtin_registry()
+            .iter()
+            .any(|definition| definition.name == source)
+        {
+            return Err(runtime_error(
+                "42704",
+                format!("there is no built-in function named \"{source}\""),
+            ));
+        }
+        Ok(Datum::Null)
+    }
+
+    fn validate_c_function(&self, function_oid: u32) -> Result<Datum, FuncError> {
+        let _ = self.function_source(function_oid)?;
+        Err(runtime_error("0A000", "C functions are not supported"))
+    }
+
+    fn am_validate(&self, oid_value: u32) -> Result<Datum, FuncError> {
+        let target = Oid::new(oid_value);
+        if let Ok(index) = self.catalog.index_by_oid(target) {
+            let known = ACCESS_METHODS.iter().any(|method| {
+                method.oid == index.access_method && method.amtype == 'i'
+            });
+            if known {
+                return Ok(Datum::Bool(true));
+            }
+            return Err(runtime_error(
+                "42704",
+                format!(
+                    "access method with OID {} does not exist",
+                    index.access_method.value()
+                ),
+            ));
+        }
+        if let Some(method) = ACCESS_METHODS.iter().find(|method| method.oid == target) {
+            return Ok(Datum::Bool(method.amtype == 'i'));
+        }
+        if let Some(method_oid) = opclass_access_method(oid_value)
+            && ACCESS_METHODS
+                .iter()
+                .any(|method| method.oid.value() == method_oid && method.amtype == 'i')
+        {
+            return Ok(Datum::Bool(true));
+        }
+        Err(runtime_error(
+            "42704",
+            format!("access method with OID {oid_value} does not exist"),
+        ))
+    }
+
     // -- File settings -------------------------------------------------------
 
     fn show_all_file_settings(&self) -> Result<Datum, FuncError> {
@@ -1356,6 +1669,25 @@ impl CatalogExtrasRuntime {
 fn builtin_registry() -> &'static rusty_funcs::Registry {
     static BUILTINS: std::sync::OnceLock<rusty_funcs::Registry> = std::sync::OnceLock::new();
     BUILTINS.get_or_init(rusty_funcs::Registry::bootstrap)
+}
+
+/// Returns the access-method OID of one of the built-in `pg_opclass` rows
+/// exposed by the virtual `pg_opclass` view, or `None` for any other OID.
+fn opclass_access_method(oid_value: u32) -> Option<u32> {
+    const OPCLASS_TYPE_COUNT: u32 = 11;
+    const BTREE_OPCLASS_BASE: u32 = 9_300;
+    const HASH_OPCLASS_BASE: u32 = BTREE_OPCLASS_BASE + OPCLASS_TYPE_COUNT;
+    const GIN_OPCLASS_BASE: u32 = 9_600;
+    if (BTREE_OPCLASS_BASE..HASH_OPCLASS_BASE).contains(&oid_value) {
+        return rusty_catalog::access_method_oid("btree").map(Oid::value);
+    }
+    if (HASH_OPCLASS_BASE..HASH_OPCLASS_BASE + OPCLASS_TYPE_COUNT).contains(&oid_value) {
+        return rusty_catalog::access_method_oid("hash").map(Oid::value);
+    }
+    if (GIN_OPCLASS_BASE..GIN_OPCLASS_BASE + 4).contains(&oid_value) {
+        return rusty_catalog::access_method_oid("gin").map(Oid::value);
+    }
+    None
 }
 
 /// Builds one composite text row.
