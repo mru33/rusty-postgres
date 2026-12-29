@@ -78,55 +78,65 @@ Scope: curated subset only (not the full PG regress suite, not a live differenti
 
 ## Performance comparison
 
-Performance parity is a goal, not current reality. Current numbers are from debug/unoptimized builds.
+Performance parity is a goal, not current reality. Numbers below are from a local debug build (not release/profiled).
 
-### Measured local baseline (rusty-postgres, debug)
+**Measurement setup (2026-12-29):** Linux 6.18 (WSL2) x86_64, AMD Ryzen 7 PRO 8840HS (16 logical CPUs), rustc 1.100.1, debug binaries (`CARGO_TARGET_DIR=$HOME/rusty_postgres/verify-target`, `CARGO_INCREMENTAL=0`), single client, fresh `initdb` data dir per run, heap tables.
+
+### Measured local baseline (rusty-postgres only)
 
 ```sh
 CARGO_TARGET_DIR="$HOME/rusty_postgres/verify-target" CARGO_INCREMENTAL=0 \
   flock /tmp/opencode/build.lock cargo build -p rusty_server -p rusty_initdb --bins
-CARGO_TARGET_DIR="$HOME/rusty_postgres/verify-target" python3 scripts/perf_bench.py --rows 1000 --point-selects 200
+RUSTY_POSTGRES_BIN="$HOME/rusty_postgres/verify-target/debug/postgres" \
+RUSTY_INITDB_BIN="$HOME/rusty_postgres/verify-target/debug/initdb" \
+  python3 scripts/perf_bench.py --rows 1000 --point-selects 200
 ```
 
-Measured on 2026-12-29 (single client, heap table, fresh `initdb` data dir):
+Measured run (1000 rows / 200 point selects):
 
 | Workload | rusty-postgres (debug) |
 |---|---:|
-| `initdb` | 277 ms |
-| Server startup to ready (`SELECT 1`) | 319 ms |
-| Insert batch (1,000 rows, single multi-row `INSERT`) | 698 ms (1,433 rows/s) |
-| Point selects by PK (200 queries) | 269 ms avg (3.7 q/s) |
-| Seq scan aggregate (1,000 rows, 5 iters) | 99.9 ms avg (10.0 q/s) |
-| Join aggregate (1,000 rows, 5 iters) | 100.5 ms avg (9.9 q/s) |
+| `initdb` | 316 ms |
+| Server startup to ready (`SELECT 1`) | 368 ms |
+| Insert batch (1,000 rows, single multi-row `INSERT`) | 683 ms (1,465 rows/s) |
+| Point selects by PK (200 queries) | 263 ms avg (3.8 q/s) |
+| Seq scan aggregate (1,000 rows, 5 iters) | 120 ms avg (8.3 q/s) |
+| Join aggregate (1,000 rows, 5 iters) | 120 ms avg (8.3 q/s) |
 
 ### Side-by-side with PostgreSQL (Docker baseline)
 
-`no_rust/` is gitignored and holds local Docker baseline state only. Use Docker Desktop.
+Baseline uses a local Docker image (no pull). The reference run below used `postgres:16-alpine`.
 
 ```sh
-# Start stock PostgreSQL reference (gitignored local state under no_rust/)
-POSTGRES_IMAGE=postgres:latest docker compose -f no_rust/docker-compose.yml up -d
+# Start stock PostgreSQL reference (local image only)
+docker run -d --rm --name rusty-perf-pg \
+  -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=postgres -e POSTGRES_DB=postgres \
+  -p 55432:5432 postgres:16-alpine
 
 # Compare rusty-postgres vs PostgreSQL on the same workload
-CARGO_TARGET_DIR="$HOME/rusty_postgres/verify-target" python3 scripts/perf_compare.py --mode both --rows 1000 --point-selects 200
+RUSTY_POSTGRES_BIN="$HOME/rusty_postgres/verify-target/debug/postgres" \
+RUSTY_INITDB_BIN="$HOME/rusty_postgres/verify-target/debug/initdb" \
+  python3 scripts/perf_compare.py --mode both --rows 200 --point-selects 50 \
+  --no-docker-start --pg-host 127.0.0.1 --pg-port 55432 --pg-user postgres --pg-db postgres
 
-# Cleanup
-docker compose -f no_rust/docker-compose.yml down -v
+docker rm -f rusty-perf-pg
 ```
 
-Measured reference run (2026-12-29, same harness, local Docker image `postgres:16-alpine` already present; 200 rows / 50 point selects, debug rusty build):
+Measured run (2026-12-29, same harness, `postgres:16-alpine`, 200 rows / 50 point selects, debug rusty build):
 
-| Workload | PostgreSQL (docker, 16-alpine) | rusty-postgres (debug) | Gap |
+| Workload | PostgreSQL (docker, 16-alpine) | rusty-postgres (debug) | Ratio (rusty/pg) |
 |---|---:|---:|---:|
-| Startup to ready | 2.89 s | 0.52 s | rusty faster (small local init) |
-| Insert batch (200 rows) | 3.53 ms (56,595 rows/s) | 165.02 ms (1,212 rows/s) | rusty 56.9x slower |
-| Point selects by PK (50) | 0.43 ms avg (2,314 q/s) | 203.43 ms avg (4.9 q/s) | rusty 445.1x slower |
-| Seq scan aggregate (200 rows) | 0.41 ms avg (2,462 q/s) | 153.47 ms avg (6.5 q/s) | rusty 301.1x slower |
-| Join aggregate (200 rows) | 0.49 ms avg (2,057 q/s) | 199.68 ms avg (5.0 q/s) | rusty 251.9x slower |
-| Update (PK range) | 1.54 ms avg (651 q/s) | 225.80 ms avg (4.4 q/s) | rusty 99.7x slower |
-| Delete (200 rows) | 1.42 ms (141,025 rows/s) | 216.03 ms (926 rows/s) | rusty 134.5x slower |
+| Startup to ready | 9 ms* | 424 ms | 45.6x slower |
+| Insert batch (200 rows) | 5.52 ms (36,246 rows/s) | 174.29 ms (1,148 rows/s) | 31.6x slower |
+| Point selects by PK (50) | 0.46 ms avg (2,185 q/s) | 212.93 ms avg (4.7 q/s) | 465.4x slower |
+| Seq scan aggregate (200 rows) | 0.48 ms avg (2,105 q/s) | 140.37 ms avg (7.1 q/s) | 295.5x slower |
+| Join aggregate (200 rows) | 0.63 ms avg (1,596 q/s) | 160.47 ms avg (6.2 q/s) | 256.1x slower |
+| Update (PK range, 20 rows) | 3.24 ms avg (309 q/s) | 167.81 ms avg (6.0 q/s) | 51.8x slower |
+| Delete (200 rows) | 2.51 ms (79,733 rows/s) | 185.66 ms (1,077 rows/s) | 74.0x slower |
 
-Notes: local microbench, not a PostgreSQL 18 certification benchmark. Use `postgres:latest` (or `postgres:18`) for an apples-to-apples reference run; release/profiled rusty builds are still needed.
+\*Postgres baseline "startup to ready" is readiness wait against an already-running container, not container cold-start.
+
+Notes: local microbench, not a PostgreSQL 18 certification benchmark. Use a matching PostgreSQL major/version and release/profiled rusty builds for stronger comparisons.
 
 ## What is implemented
 
