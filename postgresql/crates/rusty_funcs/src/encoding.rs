@@ -322,6 +322,78 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         ("koi8r_to_win1251", koi8r_to_win1251),
         ("iso8859_1_to_utf8", iso8859_1_to_utf8),
         ("utf8_to_iso8859_1", utf8_to_iso8859_1),
+        ("iso8859_to_utf8", iso8859_to_utf8),
+        ("utf8_to_iso8859", utf8_to_iso8859),
+        // UTF8 <-> multibyte
+        ("utf8_to_euc_jp", utf8_to_euc_jp),
+        ("euc_jp_to_utf8", euc_jp_to_utf8),
+        ("utf8_to_sjis", utf8_to_sjis),
+        ("sjis_to_utf8", sjis_to_utf8),
+        ("utf8_to_big5", utf8_to_big5),
+        ("big5_to_utf8", big5_to_utf8),
+        ("utf8_to_euc_kr", utf8_to_euc_kr),
+        ("euc_kr_to_utf8", euc_kr_to_utf8),
+        ("utf8_to_euc_cn", utf8_to_euc_cn),
+        ("euc_cn_to_utf8", euc_cn_to_utf8),
+        ("utf8_to_euc_tw", utf8_to_euc_tw),
+        ("euc_tw_to_utf8", euc_tw_to_utf8),
+        ("utf8_to_gbk", utf8_to_gbk),
+        ("gbk_to_utf8", gbk_to_utf8),
+        ("utf8_to_gb18030", utf8_to_gb18030),
+        ("gb18030_to_utf8", gb18030_to_utf8),
+        ("utf8_to_johab", utf8_to_johab),
+        ("johab_to_utf8", johab_to_utf8),
+        ("utf8_to_uhc", utf8_to_uhc),
+        ("uhc_to_utf8", uhc_to_utf8),
+        ("utf8_to_shift_jis_2004", utf8_to_shift_jis_2004),
+        ("shift_jis_2004_to_utf8", shift_jis_2004_to_utf8),
+        ("utf8_to_euc_jis_2004", utf8_to_euc_jis_2004),
+        ("euc_jis_2004_to_utf8", euc_jis_2004_to_utf8),
+        // Cross multibyte
+        ("euc_jp_to_sjis", euc_jp_to_sjis),
+        ("sjis_to_euc_jp", sjis_to_euc_jp),
+        ("euc_tw_to_big5", euc_tw_to_big5),
+        ("big5_to_euc_tw", big5_to_euc_tw),
+        ("euc_jis_2004_to_shift_jis_2004", euc_jis_2004_to_shift_jis_2004),
+        ("shift_jis_2004_to_euc_jis_2004", shift_jis_2004_to_euc_jis_2004),
+        // MIC single-byte
+        ("latin1_to_mic", latin1_to_mic),
+        ("mic_to_latin1", mic_to_latin1),
+        ("latin2_to_mic", latin2_to_mic),
+        ("mic_to_latin2", mic_to_latin2),
+        ("latin3_to_mic", latin3_to_mic),
+        ("mic_to_latin3", mic_to_latin3),
+        ("latin4_to_mic", latin4_to_mic),
+        ("mic_to_latin4", mic_to_latin4),
+        ("koi8r_to_mic", koi8r_to_mic),
+        ("mic_to_koi8r", mic_to_koi8r),
+        ("iso_to_mic", iso_to_mic),
+        ("mic_to_iso", mic_to_iso),
+        ("win1250_to_mic", win1250_to_mic),
+        ("mic_to_win1250", mic_to_win1250),
+        ("win1251_to_mic", win1251_to_mic),
+        ("mic_to_win1251", mic_to_win1251),
+        ("win866_to_mic", win866_to_mic),
+        ("mic_to_win866", mic_to_win866),
+        ("iso_to_win866", iso_to_win866),
+        ("win866_to_iso", win866_to_iso),
+        ("koi8r_to_win866", koi8r_to_win866),
+        ("win866_to_koi8r", win866_to_koi8r),
+        ("win1251_to_win866", win1251_to_win866),
+        ("win866_to_win1251", win866_to_win1251),
+        // MIC multibyte
+        ("euc_jp_to_mic", euc_jp_to_mic),
+        ("mic_to_euc_jp", mic_to_euc_jp),
+        ("sjis_to_mic", sjis_to_mic),
+        ("mic_to_sjis", mic_to_sjis),
+        ("euc_kr_to_mic", euc_kr_to_mic),
+        ("mic_to_euc_kr", mic_to_euc_kr),
+        ("euc_cn_to_mic", euc_cn_to_mic),
+        ("mic_to_euc_cn", mic_to_euc_cn),
+        ("euc_tw_to_mic", euc_tw_to_mic),
+        ("mic_to_euc_tw", mic_to_euc_tw),
+        ("big5_to_mic", big5_to_mic),
+        ("mic_to_big5", mic_to_big5),
     ] {
         scalar(registry, name, text, OID_TEXT, true, function)?;
     }
@@ -1067,6 +1139,84 @@ define_text_conversion!(win1251_to_koi8r, Encoding::Win1251, Encoding::Koi8R);
 define_text_conversion!(koi8r_to_win1251, Encoding::Koi8R, Encoding::Win1251);
 define_text_conversion!(iso8859_1_to_utf8, Encoding::Latin1, Encoding::Utf8);
 define_text_conversion!(utf8_to_iso8859_1, Encoding::Utf8, Encoding::Latin1);
+// Generic ISO8859 (LATIN1) aliases as in PostgreSQL
+define_text_conversion!(iso8859_to_utf8, Encoding::Latin1, Encoding::Utf8);
+define_text_conversion!(utf8_to_iso8859, Encoding::Utf8, Encoding::Latin1);
+
+// UTF8 <-> multibyte
+define_text_conversion!(utf8_to_euc_jp, Encoding::Utf8, Encoding::EucJp);
+define_text_conversion!(euc_jp_to_utf8, Encoding::EucJp, Encoding::Utf8);
+define_text_conversion!(utf8_to_sjis, Encoding::Utf8, Encoding::ShiftJis);
+define_text_conversion!(sjis_to_utf8, Encoding::ShiftJis, Encoding::Utf8);
+define_text_conversion!(utf8_to_big5, Encoding::Utf8, Encoding::Big5);
+define_text_conversion!(big5_to_utf8, Encoding::Big5, Encoding::Utf8);
+define_text_conversion!(utf8_to_euc_kr, Encoding::Utf8, Encoding::EucKr);
+define_text_conversion!(euc_kr_to_utf8, Encoding::EucKr, Encoding::Utf8);
+define_text_conversion!(utf8_to_euc_cn, Encoding::Utf8, Encoding::EucCn);
+define_text_conversion!(euc_cn_to_utf8, Encoding::EucCn, Encoding::Utf8);
+define_text_conversion!(utf8_to_euc_tw, Encoding::Utf8, Encoding::EucTw);
+define_text_conversion!(euc_tw_to_utf8, Encoding::EucTw, Encoding::Utf8);
+define_text_conversion!(utf8_to_gbk, Encoding::Utf8, Encoding::Gbk);
+define_text_conversion!(gbk_to_utf8, Encoding::Gbk, Encoding::Utf8);
+define_text_conversion!(utf8_to_gb18030, Encoding::Utf8, Encoding::Gb18030);
+define_text_conversion!(gb18030_to_utf8, Encoding::Gb18030, Encoding::Utf8);
+define_text_conversion!(utf8_to_johab, Encoding::Utf8, Encoding::Johab);
+define_text_conversion!(johab_to_utf8, Encoding::Johab, Encoding::Utf8);
+define_text_conversion!(utf8_to_uhc, Encoding::Utf8, Encoding::Uhc);
+define_text_conversion!(uhc_to_utf8, Encoding::Uhc, Encoding::Utf8);
+define_text_conversion!(utf8_to_shift_jis_2004, Encoding::Utf8, Encoding::ShiftJis2004);
+define_text_conversion!(shift_jis_2004_to_utf8, Encoding::ShiftJis2004, Encoding::Utf8);
+define_text_conversion!(utf8_to_euc_jis_2004, Encoding::Utf8, Encoding::EucJis2004);
+define_text_conversion!(euc_jis_2004_to_utf8, Encoding::EucJis2004, Encoding::Utf8);
+
+// Cross multibyte
+define_text_conversion!(euc_jp_to_sjis, Encoding::EucJp, Encoding::ShiftJis);
+define_text_conversion!(sjis_to_euc_jp, Encoding::ShiftJis, Encoding::EucJp);
+define_text_conversion!(euc_tw_to_big5, Encoding::EucTw, Encoding::Big5);
+define_text_conversion!(big5_to_euc_tw, Encoding::Big5, Encoding::EucTw);
+define_text_conversion!(euc_jis_2004_to_shift_jis_2004, Encoding::EucJis2004, Encoding::ShiftJis2004);
+define_text_conversion!(shift_jis_2004_to_euc_jis_2004, Encoding::ShiftJis2004, Encoding::EucJis2004);
+
+// MIC conversions (single-byte)
+define_text_conversion!(latin1_to_mic, Encoding::Latin1, Encoding::MuleInternal);
+define_text_conversion!(mic_to_latin1, Encoding::MuleInternal, Encoding::Latin1);
+define_text_conversion!(latin2_to_mic, Encoding::Latin2, Encoding::MuleInternal);
+define_text_conversion!(mic_to_latin2, Encoding::MuleInternal, Encoding::Latin2);
+define_text_conversion!(latin3_to_mic, Encoding::Iso88593, Encoding::MuleInternal);
+define_text_conversion!(mic_to_latin3, Encoding::MuleInternal, Encoding::Iso88593);
+define_text_conversion!(latin4_to_mic, Encoding::Iso88594, Encoding::MuleInternal);
+define_text_conversion!(mic_to_latin4, Encoding::MuleInternal, Encoding::Iso88594);
+define_text_conversion!(koi8r_to_mic, Encoding::Koi8R, Encoding::MuleInternal);
+define_text_conversion!(mic_to_koi8r, Encoding::MuleInternal, Encoding::Koi8R);
+define_text_conversion!(iso_to_mic, Encoding::Iso88595, Encoding::MuleInternal);
+define_text_conversion!(mic_to_iso, Encoding::MuleInternal, Encoding::Iso88595);
+define_text_conversion!(win1250_to_mic, Encoding::Win1250, Encoding::MuleInternal);
+define_text_conversion!(mic_to_win1250, Encoding::MuleInternal, Encoding::Win1250);
+define_text_conversion!(win1251_to_mic, Encoding::Win1251, Encoding::MuleInternal);
+define_text_conversion!(mic_to_win1251, Encoding::MuleInternal, Encoding::Win1251);
+define_text_conversion!(win866_to_mic, Encoding::Win866, Encoding::MuleInternal);
+define_text_conversion!(mic_to_win866, Encoding::MuleInternal, Encoding::Win866);
+define_text_conversion!(iso_to_win866, Encoding::Iso88595, Encoding::Win866);
+define_text_conversion!(win866_to_iso, Encoding::Win866, Encoding::Iso88595);
+define_text_conversion!(koi8r_to_win866, Encoding::Koi8R, Encoding::Win866);
+define_text_conversion!(win866_to_koi8r, Encoding::Win866, Encoding::Koi8R);
+define_text_conversion!(win1251_to_win866, Encoding::Win1251, Encoding::Win866);
+define_text_conversion!(win866_to_win1251, Encoding::Win866, Encoding::Win1251);
+
+// MIC conversions (multibyte) - via UTF8 bridge
+define_text_conversion!(euc_jp_to_mic, Encoding::EucJp, Encoding::MuleInternal);
+define_text_conversion!(mic_to_euc_jp, Encoding::MuleInternal, Encoding::EucJp);
+define_text_conversion!(sjis_to_mic, Encoding::ShiftJis, Encoding::MuleInternal);
+define_text_conversion!(mic_to_sjis, Encoding::MuleInternal, Encoding::ShiftJis);
+define_text_conversion!(euc_kr_to_mic, Encoding::EucKr, Encoding::MuleInternal);
+define_text_conversion!(mic_to_euc_kr, Encoding::MuleInternal, Encoding::EucKr);
+define_text_conversion!(euc_cn_to_mic, Encoding::EucCn, Encoding::MuleInternal);
+define_text_conversion!(mic_to_euc_cn, Encoding::MuleInternal, Encoding::EucCn);
+define_text_conversion!(euc_tw_to_mic, Encoding::EucTw, Encoding::MuleInternal);
+define_text_conversion!(mic_to_euc_tw, Encoding::MuleInternal, Encoding::EucTw);
+define_text_conversion!(big5_to_mic, Encoding::Big5, Encoding::MuleInternal);
+define_text_conversion!(mic_to_big5, Encoding::MuleInternal, Encoding::Big5);
+
 
 /// Compares two strings using a named collation and applies `predicate`.
 fn collate(args: &[Datum], predicate: fn(Ordering) -> bool) -> Result<Datum, FuncError> {
