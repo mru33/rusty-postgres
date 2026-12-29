@@ -86,9 +86,9 @@ with signals). The roadmap and open work live in `tmp/TODO.md`; architecture dec
 
 `scripts/parity.sh` reports a **functional parity snapshot** vs PostgreSQL 18. It compares the names registered in rusty-postgres' built-in registry with the official PostgreSQL 18 catalog sources checked into `scripts/reference/`, and reports server statement wiring and test-backed coverage.
 
-Current measured result (2026-12-28):
+Current measured result (2026-12-29):
 
-**In plain terms:** rusty-postgres implements **1965 of 2782** PostgreSQL 18 built-in function names (**70.6%**), plus **122** extra registered names (68 of which are PostgreSQL operators — **68 of 74** PG18 operator names, **91.9%**), and handles **94 of 95** SQL statement types modeled by its parser (**98.9%**).
+**In plain terms:** rusty-postgres implements **1965 of 2782** PostgreSQL 18 built-in function names (**70.6%**), plus **130** extra registered names (68 of which are PostgreSQL operators — **68 of 74** PG18 operator names, **91.9%**), and handles **94 of 95** SQL statement types modeled by its parser (**98.9%**).
 
 | Area | rusty-postgres | PostgreSQL 18 reference | Parity |
 | --- | ---: | ---: | ---: |
