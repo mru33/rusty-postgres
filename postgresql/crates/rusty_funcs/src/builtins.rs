@@ -94,6 +94,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     crate::trigger_funcs::register(registry)?;
     replication::register(registry)?;
     crate::catalog_extras::register(registry)?;
+    crate::origin::register(registry)?;
     Ok(())
 }
 

@@ -65,6 +65,8 @@ pub enum SqlState {
     UndefinedFile,
     /// `22023`: a function argument value is invalid.
     InvalidParameterValue,
+    /// `22004`: a value required to be non-null was null.
+    NullValueNotAllowed,
     /// `0A000`: the feature is not implemented by this planner.
     FeatureNotSupported,
     /// `42601`: malformed statement.
@@ -103,6 +105,7 @@ impl SqlState {
             Self::InvalidTextRepresentation => "22P02",
             Self::UndefinedFile => "58P01",
             Self::InvalidParameterValue => "22023",
+            Self::NullValueNotAllowed => "22004",
             Self::FeatureNotSupported => "0A000",
             Self::SyntaxError => "42601",
             Self::DuplicateObject => "42710",
@@ -133,6 +136,7 @@ impl SqlState {
             Self::InvalidTextRepresentation => "invalid_text_representation",
             Self::UndefinedFile => "undefined_file",
             Self::InvalidParameterValue => "invalid_parameter_value",
+            Self::NullValueNotAllowed => "null_value_not_allowed",
             Self::FeatureNotSupported => "feature_not_supported",
             Self::SyntaxError => "syntax_error",
             Self::DuplicateObject => "duplicate_object",

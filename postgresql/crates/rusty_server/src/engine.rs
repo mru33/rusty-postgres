@@ -889,6 +889,8 @@ pub(crate) struct EngineInner {
     /// Cancellation flag of the request currently executing, threaded into
     /// the executor so running operators stop promptly.
     current_cancel: Option<Arc<AtomicBool>>,
+    /// DML changes buffered per transaction for logical decoding.
+    pending_logical: BTreeMap<u32, Vec<rusty_funcs::replication::LogicalChangeRecord>>,
     _wal: Option<WalWriter>,
     _buffers: BufferPool,
 }
@@ -1309,6 +1311,7 @@ impl Engine {
             autovacuum_marks: BTreeMap::new(),
             plan_cache: RefCell::new(PlanCache::new()),
             current_cancel: None,
+            pending_logical: BTreeMap::new(),
             _wal: wal,
             _buffers: buffers,
         };
@@ -1770,11 +1773,15 @@ fn engine_loop(requests: Receiver<Request>) {
                 let (mut context, result) = match inner.as_mut() {
                     Some(inner) => {
                         inner.invalidate_plan_cache();
+                        rusty_funcs::set_data_directory(Some(
+                            inner.data_dir.to_string_lossy().into_owned(),
+                        ));
                         let result = if failed {
                             inner.abort(&context).map(|()| "ROLLBACK".to_owned())
                         } else {
                             inner.commit(&context).map(|()| "COMMIT".to_owned())
                         };
+                        rusty_funcs::set_data_directory(None);
                         (context, result)
                     }
                     None => (context, Err(engine_gone())),
@@ -1786,7 +1793,11 @@ fn engine_loop(requests: Receiver<Request>) {
                 let (mut context, result) = match inner.as_mut() {
                     Some(inner) => {
                         inner.invalidate_plan_cache();
+                        rusty_funcs::set_data_directory(Some(
+                            inner.data_dir.to_string_lossy().into_owned(),
+                        ));
                         let result = inner.abort(&context);
+                        rusty_funcs::set_data_directory(None);
                         (context, result)
                     }
                     None => (context, Err(engine_gone())),
@@ -2826,6 +2837,23 @@ struct RowLockSpec {
     wait: WaitPolicy,
 }
 
+/// One row modification captured for logical decoding.
+#[derive(Clone, Debug)]
+enum CapturedDmlKind {
+    Insert { tuple: Vec<Datum> },
+    Update { old: Vec<Datum>, new: Vec<Datum> },
+    Delete { tuple: Vec<Datum> },
+}
+
+/// One captured DML change before relation metadata is attached.
+#[derive(Clone, Debug)]
+struct CapturedDmlChange {
+    relation_oid: u32,
+    old_tid: Option<u64>,
+    new_tid: Option<u64>,
+    kind: CapturedDmlKind,
+}
+
 /// Heap or columnar relations and the MVCC view of one statement, shared by
 /// the executor's scan providers and modification sinks.
 struct HeapStore {
@@ -2861,6 +2889,7 @@ struct HeapStore {
     inserted: u64,
     updated: u64,
     deleted: u64,
+    logical_changes: Vec<CapturedDmlChange>,
 }
 
 /// Row counts produced by a modification.
@@ -3442,6 +3471,14 @@ impl HeapStore {
                 },
             );
         }
+        self.logical_changes.push(CapturedDmlChange {
+            relation_oid: oid.value(),
+            old_tid: None,
+            new_tid: Some(raw_tid),
+            kind: CapturedDmlKind::Insert {
+                tuple: row.to_vec(),
+            },
+        });
         self.dirty.insert(oid.value());
         self.stats.record_modification(oid.value(), 1, 0, 0);
         self.stats
@@ -3500,6 +3537,15 @@ impl HeapStore {
                 }
                 self.index_remove(oid, old, old_tid)?;
                 self.index_add(oid, new, new_tid, xid)?;
+                self.logical_changes.push(CapturedDmlChange {
+                    relation_oid: oid.value(),
+                    old_tid: Some(old_tid),
+                    new_tid: Some(new_tid),
+                    kind: CapturedDmlKind::Update {
+                        old: old.to_vec(),
+                        new: new.to_vec(),
+                    },
+                });
                 self.dirty.insert(oid.value());
                 self.stats.record_modification(oid.value(), 0, 1, 0);
                 self.stats
@@ -3543,6 +3589,15 @@ impl HeapStore {
                 }
                 self.index_remove(oid, old, old_tid)?;
                 self.index_add(oid, new, new_tid, xid)?;
+                self.logical_changes.push(CapturedDmlChange {
+                    relation_oid: oid.value(),
+                    old_tid: Some(old_tid),
+                    new_tid: Some(new_tid),
+                    kind: CapturedDmlKind::Update {
+                        old: old.to_vec(),
+                        new: new.to_vec(),
+                    },
+                });
                 self.dirty.insert(oid.value());
                 self.stats.record_modification(oid.value(), 0, 1, 0);
                 self.stats
@@ -3605,6 +3660,14 @@ impl HeapStore {
             );
         }
         self.index_remove(oid, row, raw_tid)?;
+        self.logical_changes.push(CapturedDmlChange {
+            relation_oid: oid.value(),
+            old_tid: Some(raw_tid),
+            new_tid: None,
+            kind: CapturedDmlKind::Delete {
+                tuple: row.to_vec(),
+            },
+        });
         self.dirty.insert(oid.value());
         self.stats.record_modification(oid.value(), 0, 0, 1);
         self.stats
@@ -6594,8 +6657,85 @@ impl EngineInner {
         Ok(())
     }
 
+    /// Attaches relation metadata to captured DML and buffers it for logical
+    /// decoding at commit.
+    fn record_logical_changes(&mut self, xid: TransactionId, changes: Vec<CapturedDmlChange>) {
+        if changes.is_empty() || !xid.is_normal() {
+            return;
+        }
+        let xid_raw = xid.as_u32();
+        for change in changes {
+            if change.relation_oid < rusty_catalog::FIRST_NORMAL_OBJECT_ID.value() {
+                continue;
+            }
+            if self
+                .temporary
+                .values()
+                .any(|oids| oids.contains(&change.relation_oid))
+            {
+                continue;
+            }
+            let Ok(relation) = self.catalog.relation_by_oid(Oid::new(change.relation_oid)) else {
+                continue;
+            };
+            if relation.is_system() {
+                continue;
+            }
+            let schema = self
+                .catalog
+                .namespace_by_oid(relation.namespace)
+                .map(|namespace| namespace.name.clone())
+                .unwrap_or_else(|_| "public".to_owned());
+            let columns: Vec<rusty_funcs::replication::LogicalColumn> = relation
+                .visible_attributes()
+                .map(|attribute| rusty_funcs::replication::LogicalColumn {
+                    name: attribute.name.clone(),
+                    type_oid: attribute.type_oid.value(),
+                })
+                .collect();
+            let (old_block, old_offset) = match change.old_tid {
+                Some(raw) => (Some(raw as u32), Some((raw >> 32) as u16)),
+                None => (None, None),
+            };
+            let (block, offset) = match change.new_tid.or(change.old_tid) {
+                Some(raw) => (raw as u32, (raw >> 32) as u16),
+                None => (0, 0),
+            };
+            let kind = match change.kind {
+                CapturedDmlKind::Insert { tuple } => {
+                    rusty_funcs::replication::LogicalChangeKind::Insert { tuple }
+                }
+                CapturedDmlKind::Update { old, new } => {
+                    rusty_funcs::replication::LogicalChangeKind::Update {
+                        old: Some(old),
+                        new,
+                    }
+                }
+                CapturedDmlKind::Delete { tuple } => {
+                    rusty_funcs::replication::LogicalChangeKind::Delete { tuple }
+                }
+            };
+            self.pending_logical
+                .entry(xid_raw)
+                .or_default()
+                .push(rusty_funcs::replication::LogicalChangeRecord {
+                    relation_id: change.relation_oid,
+                    schema,
+                    relation: relation.name.clone(),
+                    columns,
+                    old_block,
+                    old_offset,
+                    block,
+                    offset,
+                    kind,
+                });
+        }
+    }
+
     fn commit(&mut self, context: &TxnContext) -> Result<(), DbError> {
         self.stats.release_locks(context.backend_pid);
+        let commit_time = crate::stat_helpers::now_pg_micros();
+        let mut logical_end = None;
         if let Some(xid) = context.xid {
             if context.isolation.uses_ssi() {
                 let outcome = {
@@ -6615,8 +6755,7 @@ impl EngineInner {
                 .set_status(xid, TransactionStatus::Committed)
                 .map_err(mvcc_error)?;
             if xid.is_normal() {
-                self.last_committed_xact =
-                    Some((xid.as_u32(), crate::stat_helpers::now_pg_micros()));
+                self.last_committed_xact = Some((xid.as_u32(), commit_time));
                 self.record_commit_timestamp(xid);
             }
             self.active.remove(&xid.as_u32());
@@ -6627,7 +6766,30 @@ impl EngineInner {
                 .release_owner(LockOwner::transaction(context.backend_pid, xid.as_u32()));
             self.publish_pending_relations(xid.as_u32());
             self.undo.borrow_mut().clear_xid(xid.as_u32());
+            logical_end = match self.pending_logical.remove(&xid.as_u32()) {
+                Some(changes) if !changes.is_empty() => {
+                    match rusty_funcs::replication::append_logical_transaction(
+                        xid.as_u32(),
+                        commit_time,
+                        &changes,
+                    ) {
+                        Ok(lsn) => lsn,
+                        Err(error) => {
+                            eprintln!(
+                                "[rusty_server] logical decoding WAL append failed: {error}"
+                            );
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
         }
+        rusty_funcs::origin::commit_origin_session(
+            context.backend_pid,
+            commit_time,
+            logical_end,
+        );
         self.apply_on_commit_actions(context.backend_pid)?;
         if let Some(xid) = context.xid {
             self.temp_create_xids
@@ -6659,7 +6821,9 @@ impl EngineInner {
                 .release_owner(LockOwner::transaction(context.backend_pid, xid.as_u32()));
             self.rollback_ddl_transaction(xid.as_u32())?;
             self.undo.borrow_mut().clear_xid(xid.as_u32());
+            self.pending_logical.remove(&xid.as_u32());
         }
+        rusty_funcs::origin::abort_origin_session(context.backend_pid);
         self.rollback_temporary_creations(context.xid)?;
         Ok(())
     }
@@ -25292,6 +25456,7 @@ impl EngineInner {
             updated: heap.updated,
             deleted: heap.deleted,
         };
+        let logical_changes = heap.logical_changes;
         self.relations = heap.relations;
         self.indexes = heap.indexes;
         self.clog = heap.clog;
@@ -25303,6 +25468,7 @@ impl EngineInner {
         if let Some(error) = failure {
             return Err(error);
         }
+        self.record_logical_changes(xid, logical_changes);
         Ok((stored_rows, counts))
     }
 
@@ -26232,6 +26398,7 @@ impl EngineInner {
             operators: BTreeSet::new(),
             trigger_depth: 0,
             pending_view_checks: Vec::new(),
+            pending_logical: BTreeMap::new(),
             autovacuum_marks: BTreeMap::new(),
             plan_cache: RefCell::new(PlanCache::new()),
             current_cancel: source.current_cancel.clone(),
@@ -26317,6 +26484,7 @@ impl EngineInner {
             inserted: 0,
             updated: 0,
             deleted: 0,
+            logical_changes: Vec::new(),
         }
     }
 
@@ -26448,6 +26616,7 @@ impl EngineInner {
             updated: heap.updated,
             deleted: heap.deleted,
         };
+        let logical_changes = heap.logical_changes;
         let pending_row_lock = heap.pending_row_lock;
         for oid in heap.dirty {
             if let Some(TableStorage::Columnar(table)) = self.relations.get_mut(&oid) {
@@ -26457,7 +26626,9 @@ impl EngineInner {
         if let Some(error) = pending_row_lock {
             return Err(error);
         }
-        Ok((result?, counts))
+        let result = result?;
+        self.record_logical_changes(xid, logical_changes);
+        Ok((result, counts))
     }
 
     // -- COPY ---------------------------------------------------------------
