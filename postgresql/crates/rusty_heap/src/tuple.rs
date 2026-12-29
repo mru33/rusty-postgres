@@ -847,6 +847,18 @@ pub fn decode_tuple(bytes: &[u8]) -> Result<(HeapTupleHeader, Vec<Datum>), HeapE
     decode_tuple_with(bytes, &NoToastReader)
 }
 
+/// Decodes only the attribute values of a tuple that contains no out-of-line
+/// values.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed data (including an out-of-line
+/// value, which needs [`decode_values_with`]), [`HeapError::TooLarge`] for an
+/// oversized tuple and [`HeapError::UnsupportedType`] for an unknown type OID.
+pub fn decode_values(bytes: &[u8]) -> Result<Vec<Datum>, HeapError> {
+    decode_values_with(bytes, &NoToastReader)
+}
+
 /// Decodes a tuple, resolving out-of-line values through `toast`.
 ///
 /// # Errors
@@ -860,6 +872,35 @@ pub fn decode_tuple_with(
 ) -> Result<(HeapTupleHeader, Vec<Datum>), HeapError> {
     let attr_count = usize::from(validate_fixed(bytes)?);
     let header = decode_header_fields(bytes)?;
+    let values = decode_values_body(bytes, attr_count, toast)?;
+    Ok((header, values))
+}
+
+/// Decodes only the attribute values of a tuple, resolving out-of-line values
+/// through `toast`.
+///
+/// The fixed header is validated to locate the attribute area, but the MVCC
+/// header fields are not re-parsed. Use this when the header was already
+/// decoded separately and the caller only needs the values.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed data, [`HeapError::TooLarge`]
+/// for an oversized tuple or value, [`HeapError::UnsupportedType`] for an
+/// unknown type OID, and whatever `toast` reports when fetching a value fails.
+pub fn decode_values_with(
+    bytes: &[u8],
+    toast: &dyn ToastReader,
+) -> Result<Vec<Datum>, HeapError> {
+    let attr_count = usize::from(validate_fixed(bytes)?);
+    decode_values_body(bytes, attr_count, toast)
+}
+
+fn decode_values_body(
+    bytes: &[u8],
+    attr_count: usize,
+    toast: &dyn ToastReader,
+) -> Result<Vec<Datum>, HeapError> {
     let bitmap_len = attr_count.div_ceil(8);
     let descriptors_start = TUPLE_HEADER_SIZE
         .checked_add(bitmap_len)
@@ -948,7 +989,7 @@ pub fn decode_tuple_with(
         }
         values.push(decode_datum(type_oid, &value)?);
     }
-    Ok((header, values))
+    Ok(values)
 }
 
 /// Byte sizes of one encoded tuple.
