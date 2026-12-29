@@ -227,21 +227,11 @@ impl ExecNode for ScanNode {
                             metric.shared_hit = metric.shared_hit.saturating_add(blocks);
                         }
                     }
-                    let (filtered, kept_tids) = match &self.filter {
-                        None => (batch, tids),
+                    let filtered = match &self.filter {
+                        None => batch.with_tids(tids),
                         Some(filter) => match filter.eval(&batch) {
                             Ok(predicate) => match predicate_mask(&predicate) {
-                                Ok(mask) => {
-                                    let kept_tids = tids
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(index, _)| {
-                                            mask.get(*index).copied().unwrap_or(false)
-                                        })
-                                        .map(|(_, tid)| *tid)
-                                        .collect();
-                                    (batch.filter(&mask), kept_tids)
-                                }
+                                Ok(mask) => batch.with_tids(tids).filter(&mask),
                                 Err(error) => return Some(Err(error)),
                             },
                             Err(error) => return Some(Err(error)),
@@ -250,7 +240,7 @@ impl ExecNode for ScanNode {
                     if filtered.is_empty() {
                         continue;
                     }
-                    return Some(Ok(filtered.with_tids(kept_tids)));
+                    return Some(Ok(filtered));
                 }
                 Ok(None) => return None,
                 Err(error) => return Some(Err(error)),

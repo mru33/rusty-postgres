@@ -560,6 +560,12 @@ impl Batch {
         self.tids.as_deref()
     }
 
+    /// Removes and returns the tuple identifiers attached to the rows, if any.
+    #[must_use]
+    pub fn take_tids(&mut self) -> Option<Vec<Tid>> {
+        self.tids.take()
+    }
+
     /// Returns the tuple identifier of one row, if one is attached.
     #[must_use]
     pub fn tid(&self, index: usize) -> Option<Tid> {
