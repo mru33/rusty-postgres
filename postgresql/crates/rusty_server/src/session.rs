@@ -3693,7 +3693,7 @@ fn select_uses_json_record_function(select: &rusty_sql::ast::SelectStmt) -> bool
 fn select_uses_stat_helper(select: &rusty_sql::ast::SelectStmt) -> bool {
     use rusty_sql::ast::{ExprKind, Statement};
 
-    const NAMES: [&str; 61] = [
+    const NAMES: [&str; 62] = [
         "pg_stat_reset",
         "pg_stat_reset_single_table_counters",
         "pg_stat_reset_single_function_counters",
@@ -3728,6 +3728,7 @@ fn select_uses_stat_helper(select: &rusty_sql::ast::SelectStmt) -> bool {
         "pg_indexam_progress_phasename",
         "pg_xact_status",
         "pg_last_committed_xact",
+        "pg_get_multixact_members",
         "pg_available_extension_versions",
         "pg_extension_update_paths",
         "pg_extension_config_dump",

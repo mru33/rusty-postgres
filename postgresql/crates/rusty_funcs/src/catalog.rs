@@ -111,6 +111,12 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             OID_PG_LSN,
             lsn_sub_numeric,
         ),
+        (
+            "numeric_pl_pg_lsn",
+            &[OID_NUMERIC, OID_PG_LSN],
+            OID_PG_LSN,
+            lsn_add_reverse,
+        ),
     ] {
         registry.register_builtin(
             name,

@@ -56,6 +56,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         ("pg_last_wal_receive_lsn", pg_last_wal_receive_lsn),
         ("pg_last_wal_replay_lsn", pg_last_wal_replay_lsn),
         ("pg_switch_wal", pg_switch_wal),
+        ("pg_log_standby_snapshot", pg_log_standby_snapshot),
     ] {
         register_function(
             registry,
@@ -337,6 +338,15 @@ fn pg_create_restore_point(args: &[Datum]) -> Result<Datum, FuncError> {
             return Err(wrong_type("text", Some(value)));
         }
     }
+    Ok(Datum::PgLsn(CURRENT_LSN))
+}
+
+/// `pg_log_standby_snapshot()`: logs a standby snapshot record.
+///
+/// This engine has no WAL/recovery subsystem wired into the function
+/// registry, so this is a safe no-op that returns the deterministic current
+/// LSN (consistent with the other WAL position stubs).
+fn pg_log_standby_snapshot(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::PgLsn(CURRENT_LSN))
 }
 
