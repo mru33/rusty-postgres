@@ -93,10 +93,10 @@ Current measured result (2026-12-29):
 | Area | rusty-postgres | PostgreSQL 18 reference | Parity |
 | --- | ---: | ---: | ---: |
 | Built-in functions (`pg_proc` names matched) | 2782 | 2782 distinct `proname` values (3397 entries including overloads) | 100.0% |
-| Registered names not in PG18 `pg_proc` | 131 | n/a (operators and aliases) | n/a |
-| — operator names matched | 68 | 74 distinct `pg_operator` names | 91.9% |
+| Registered names not in PG18 `pg_proc` | 137 | n/a (operators and aliases) | n/a |
+| — operator names matched | 74 | 74 distinct `pg_operator` names | 100.0% |
 | SQL statement types handled by server | 94 / 95 | 95 statement types currently modeled in our AST | 98.9% |
-| Server end-to-end tests (`#[test]`) | 781 | PostgreSQL-shaped behavior checks (command tags, SQLSTATEs, results) where covered | n/a |
+| Server end-to-end tests (`#[test]`) | 782 | PostgreSQL-shaped behavior checks (command tags, SQLSTATEs, results) where covered | n/a |
 | Utility/DDL command e2e tests | 72 | Command-surface smoke/behavior checks | n/a |
 
 PostgreSQL reference numbers come from the official PostgreSQL 18 catalog sources (`pg_proc.dat` and `pg_operator.dat`, `REL_18_0`); the extracted name lists are checked in under `scripts/reference/`.
