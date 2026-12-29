@@ -733,6 +733,15 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         multirange_out,
     )?;
+
+    // Type-name constructors/casts exposed as SQL-callable functions.
+    scalar(registry, "oid", &[OID_INT8], OID_OID, true, oid_from_int8)?;
+    scalar(registry, "xid", &[OID_XID8], OID_XID, true, xid_from_xid8)?;
+    scalar(registry, "pg_lsn", &[OID_NUMERIC], OID_PG_LSN, true, pg_lsn_from_numeric)?;
+    scalar(registry, "regclass", &[OID_TEXT], OID_REGCLASS, true, regclass_from_text)?;
+    scalar(registry, "bytea", &[OID_INT2], OID_BYTEA, true, bytea_from_int2)?;
+    scalar(registry, "bytea", &[OID_INT4], OID_BYTEA, true, bytea_from_int4)?;
+    scalar(registry, "bytea", &[OID_INT8], OID_BYTEA, true, bytea_from_int8)?;
     Ok(())
 }
 
@@ -997,5 +1006,82 @@ fn map_type_io_error(error: TypeIoError) -> FuncError {
         "0A000" => FuncError::Unsupported(message),
         "42704" => FuncError::UndefinedType(message),
         _ => FuncError::InvalidArgument(message),
+    }
+}
+
+/// `oid(int8)`: convert a bigint to an OID.
+fn oid_from_int8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = match args.first() {
+        Some(Datum::Int8(v)) => *v,
+        other => return Err(wrong_type("bigint", other)),
+    };
+    if value < 0 || value > i64::from(u32::MAX) {
+        return Err(FuncError::OutOfRange("oid out of range".into()));
+    }
+    Ok(Datum::Oid(value as u32))
+}
+
+/// `xid(xid8)`: convert an xid8 to an xid.
+fn xid_from_xid8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = match args.first() {
+        Some(Datum::Xid8(v)) => v.0,
+        other => return Err(wrong_type("xid8", other)),
+    };
+    Ok(Datum::Xid(rusty_types::catalog::Xid(value as u32)))
+}
+
+/// `pg_lsn(numeric)`: convert numeric to pg_lsn.
+fn pg_lsn_from_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = match args.first() {
+        Some(Datum::Numeric(n)) => n,
+        other => return Err(wrong_type("numeric", other)),
+    };
+    let text = value.to_string();
+    let parsed: u64 = text
+        .parse()
+        .map_err(|_| FuncError::InvalidArgument(format!("invalid input syntax for type pg_lsn: \"{text}\"")))?;
+    Ok(Datum::PgLsn(rusty_types::catalog::PgLsn(parsed)))
+}
+
+/// `regclass(text)`: convert relation name text to regclass OID.
+fn regclass_from_text(args: &[Datum]) -> Result<Datum, FuncError> {
+    // Same parsing behavior as regclassin.
+    regclassin(args)
+}
+
+/// `bytea(int2)`: convert int2 to 2-byte bytea.
+fn bytea_from_int2(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = match args.first() {
+        Some(Datum::Int2(v)) => *v,
+        other => return Err(wrong_type("smallint", other)),
+    };
+    Ok(Datum::Bytea(value.to_be_bytes().to_vec()))
+}
+
+/// `bytea(int4)`: convert int4 to 4-byte bytea.
+fn bytea_from_int4(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = match args.first() {
+        Some(Datum::Int4(v)) => *v,
+        other => return Err(wrong_type("integer", other)),
+    };
+    Ok(Datum::Bytea(value.to_be_bytes().to_vec()))
+}
+
+/// `bytea(int8)`: convert int8 to 8-byte bytea.
+fn bytea_from_int8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = match args.first() {
+        Some(Datum::Int8(v)) => *v,
+        other => return Err(wrong_type("bigint", other)),
+    };
+    Ok(Datum::Bytea(value.to_be_bytes().to_vec()))
+}
+
+/// Builds an error for an argument of an unexpected type.
+fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
+    match actual {
+        Some(value) => {
+            FuncError::InvalidArgument(format!("expected {expected}, got {}", value.type_name()))
+        }
+        None => FuncError::InvalidArgument(format!("missing {expected} argument")),
     }
 }

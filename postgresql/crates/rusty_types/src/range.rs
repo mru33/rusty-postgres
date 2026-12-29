@@ -23,7 +23,7 @@ use crate::numeric::Numeric;
 use crate::oid::{
     OID_DATEMULTIRANGE, OID_DATERANGE, OID_INT4MULTIRANGE, OID_INT4RANGE, OID_INT8MULTIRANGE,
     OID_INT8RANGE, OID_NUMMULTIRANGE, OID_NUMRANGE, OID_TSMULTIRANGE, OID_TSRANGE,
-    OID_TSTZRANGE,
+    OID_TSTZMULTIRANGE, OID_TSTZRANGE,
 };
 
 /// One endpoint of a range.
@@ -654,6 +654,8 @@ pub enum MultirangeDatum {
     Date(Multirange<Date>),
     /// `tsmultirange`.
     Timestamp(Multirange<Timestamp>),
+    /// `tstzmultirange`.
+    TimestampTz(Multirange<TimestampTz>),
 }
 
 impl MultirangeDatum {
@@ -665,6 +667,7 @@ impl MultirangeDatum {
             Self::Numeric(_) => OID_NUMMULTIRANGE,
             Self::Date(_) => OID_DATEMULTIRANGE,
             Self::Timestamp(_) => OID_TSMULTIRANGE,
+            Self::TimestampTz(_) => OID_TSTZMULTIRANGE,
         }
     }
 
@@ -676,6 +679,7 @@ impl MultirangeDatum {
             Self::Numeric(_) => "nummultirange",
             Self::Date(_) => "datemultirange",
             Self::Timestamp(_) => "tsmultirange",
+            Self::TimestampTz(_) => "tstzmultirange",
         }
     }
 }
@@ -688,6 +692,7 @@ impl fmt::Display for MultirangeDatum {
             Self::Numeric(value) => write!(f, "{value}"),
             Self::Date(value) => write!(f, "{value}"),
             Self::Timestamp(value) => write!(f, "{value}"),
+            Self::TimestampTz(value) => write!(f, "{value}"),
         }
     }
 }
@@ -714,6 +719,8 @@ pub type NumericMultirange = Multirange<Numeric>;
 pub type DateMultirange = Multirange<Date>;
 /// `tsmultirange`.
 pub type TimestampMultirange = Multirange<Timestamp>;
+/// `tstzmultirange`.
+pub type TimestampTzMultirange = Multirange<TimestampTz>;
 
 /// Compares lower bounds.
 fn cmp_lower<T: Ord>(left: &Bound<T>, right: &Bound<T>) -> Ordering {

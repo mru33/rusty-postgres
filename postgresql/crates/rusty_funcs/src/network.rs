@@ -467,6 +467,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         macaddr8_from_macaddr,
     )?;
+    scalar(registry, "cidr", &[OID_INET], OID_CIDR, true, inet_to_cidr)?;
     Ok(())
 }
 
@@ -515,6 +516,14 @@ fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
         }
         None => FuncError::InvalidArgument(format!("missing {expected} argument")),
     }
+}
+
+/// `cidr(inet)`.
+fn inet_to_cidr(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = inet_arg(args, 0)?;
+    let cidr = Cidr::new(value.network(), value.prefix())
+        .map_err(|_| FuncError::InvalidArgument("invalid cidr value".into()))?;
+    Ok(Datum::Cidr(cidr))
 }
 
 /// `host(inet)`.

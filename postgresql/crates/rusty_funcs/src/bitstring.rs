@@ -185,6 +185,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         bit_resize,
     )?;
+    scalar(
+        registry,
+        "varbit",
+        &[OID_VARBIT, OID_INT4, OID_BOOL],
+        OID_VARBIT,
+        true,
+        varbit_resize,
+    )?;
 
     // Public named entry points.
     for (name, function) in [
@@ -551,6 +559,26 @@ fn bit_resize(args: &[Datum]) -> Result<Datum, FuncError> {
     }
     let length = usize::try_from(length).map_err(|_| FuncError::Overflow)?;
     Ok(Datum::Bit(bits.resize(length)))
+}
+
+/// `varbit(varbit, int4, bool)`: typmod coercion for varbit.
+fn varbit_resize(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bits = bits_arg(args, 0)?;
+    let typmod = int_arg(args, 1)?;
+    let _explicit = match args.get(2) {
+        Some(Datum::Bool(value)) => *value,
+        other => return Err(wrong_type("boolean", other)),
+    };
+    if typmod < 0 {
+        return Ok(Datum::VarBit(bits));
+    }
+    let max_len = usize::try_from(typmod).map_err(|_| FuncError::Overflow)?;
+    if bits.length() > max_len {
+        return Err(FuncError::InvalidArgument(format!(
+            "bit string too long for type bit varying({max_len})"
+        )));
+    }
+    Ok(Datum::VarBit(bits))
 }
 
 /// `int4(bit)`.

@@ -2054,6 +2054,9 @@ fn encode_multirange(value: &MultirangeDatum) -> Result<Vec<u8>, TypeIoError> {
         MultirangeDatum::Timestamp(multirange) => {
             encode_multirange_parts(multirange, encode_timestamp_range)
         }
+        MultirangeDatum::TimestampTz(multirange) => {
+            encode_multirange_parts(multirange, encode_timestamp_tz_range)
+        }
     }
 }
 
