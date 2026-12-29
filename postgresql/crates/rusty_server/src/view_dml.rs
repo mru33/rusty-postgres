@@ -913,6 +913,7 @@ impl EngineInner {
             batch_size,
             None,
             session_id,
+            "rustycolumnar",
             user,
         )?;
         Ok(batch_rows(&batches))

@@ -202,7 +202,7 @@ fn recursive_plpgsql_function_hits_depth_guard() {
 }
 
 #[test]
-fn plpgsql_function_with_column_argument_errors() {
+fn plpgsql_function_with_column_arguments() {
     let cluster = Cluster::new();
     let handle = start_server(&cluster);
     let mut client = connect(&handle);
@@ -213,10 +213,10 @@ fn plpgsql_function_with_column_argument_errors() {
     );
     run(&mut client, "CREATE TABLE t (id int)");
     run(&mut client, "INSERT INTO t VALUES (1), (2)");
-    let error = client
-        .simple_query("SELECT p_add(id, 1) FROM t")
-        .expect_err("non-constant argument must error");
-    assert_eq!(error.sqlstate(), Some("0A000"));
+    let results = run(&mut client, "SELECT p_add(id, 1) FROM t ORDER BY id");
+    assert_eq!(results[0].rows.len(), 2);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("2"));
+    assert_eq!(text(&results[0], 1, 0).as_deref(), Some("3"));
 }
 
 #[test]

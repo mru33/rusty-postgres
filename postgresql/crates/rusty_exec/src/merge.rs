@@ -339,6 +339,7 @@ fn runtime_compiler(runtime: &Runtime) -> Compiler<'_> {
         sinks: &runtime.sinks,
         indexes: &runtime.indexes,
         registry: Rc::clone(&runtime.registry),
+        user_functions: runtime.user_functions.clone(),
         config: &runtime.config,
         params: &runtime.params,
         subqueries: None,

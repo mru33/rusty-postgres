@@ -389,6 +389,7 @@ impl Context<'_> {
             self.xid,
             self.batch_size,
             self.session_id,
+            "rustycolumnar",
             self.user,
         )
     }
