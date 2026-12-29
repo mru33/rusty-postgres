@@ -37,6 +37,10 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+thread_local! {
+    static ENGINE_INDEX_CTX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 use rusty_catalog::{
     Acl, Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, CatalogStore, ConstraintEntry,
     ConstraintKind, DatabaseEntry, ENCODING_UTF8, ForeignKeyAction, FunctionEntry, FunctionKind,
@@ -1722,6 +1726,8 @@ impl Drop for SessionContextGuard {
         rusty_funcs::set_text_search_provider(None);
         rusty_funcs::set_txid_status_provider(None);
         rusty_funcs::replication::set_publication_tables_provider(None);
+        ENGINE_INDEX_CTX.with(|cell| cell.set(0));
+        rusty_funcs::catalog_extras::set_index_maintenance_provider(None);
     }
 }
 
@@ -5193,9 +5199,311 @@ impl EngineInner {
         commands
     }
 
+    fn handle_index_maintenance(
+        &mut self,
+        request: &rusty_funcs::catalog_extras::CatalogExtrasRequest,
+    ) -> Result<rusty_types::datum::Datum, rusty_funcs::FuncError> {
+        use rusty_funcs::catalog_extras::CatalogExtrasRequest;
+        use rusty_types::datum::Datum;
+        match request {
+            CatalogExtrasRequest::GinCleanPendingList { relation_oid } => {
+                let oid = *relation_oid;
+                let index_oids: Vec<u32> = if self.indexes.contains_key(&oid) {
+                    vec![oid]
+                } else {
+                    self.catalog
+                        .indexes()
+                        .into_iter()
+                        .filter(|i| i.relation.value() == oid && index_is_gin(i))
+                        .map(|i| i.oid.value())
+                        .collect()
+                };
+                let mut cleaned: i64 = 0;
+                let mut found = false;
+                for index_oid in index_oids {
+                    let Some(storage) = self.indexes.get_mut(&index_oid) else {
+                        continue;
+                    };
+                    if let IndexBacking::Gin { index, .. } = &mut storage.backing {
+                        let n = index
+                            .gin_clean_pending_list()
+                            .map_err(|e| rusty_funcs::FuncError::Runtime {
+                                sqlstate: "XX000",
+                                message: e.to_string(),
+                            })?;
+                        cleaned += i64::try_from(n).unwrap_or(i64::MAX);
+                        found = true;
+                    }
+                }
+                if !found && !self.indexes.contains_key(&oid) {
+                    // Unknown relation/index -> 0 (no-op) to stay safe.
+                }
+                Ok(Datum::Int8(cleaned))
+            }
+            CatalogExtrasRequest::BrinSummarizeNewValues { relation_oid } => {
+                let oid = *relation_oid;
+                let index_oids: Vec<u32> = if let Ok(idx) = self.catalog.index_by_oid(Oid::new(oid)).cloned() {
+                    if index_is_brin(&idx) { vec![oid] } else {
+                        self.catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && index_is_brin(i)).map(|i| i.oid.value()).collect()
+                    }
+                } else {
+                    self.catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && index_is_brin(i)).map(|i| i.oid.value()).collect()
+                };
+                if index_oids.is_empty() {
+                    return Ok(Datum::Int4(0));
+                }
+                let snapshot = Snapshot::new(TransactionId::from_u32(1), self.next_xid, self.active.iter().copied().map(TransactionId::from_u32).collect(), CommandId::FIRST);
+                let mut summarized_total: i64 = 0;
+                for index_oid in index_oids {
+                    let Some(index_entry) = self.catalog.index_by_oid(Oid::new(index_oid)).ok().cloned() else { continue; };
+                    let table_oid = index_entry.relation.value();
+                    let Some(rel) = self.catalog.relation_by_oid(Oid::new(table_oid)).ok().cloned() else { continue; };
+                    let col_pos = index_entry.columns.first().and_then(|att| rel.visible_attributes().position(|a| a.attnum == *att));
+                    let Some(col_pos) = col_pos else { continue; };
+                    let rows = match self.relations.get(&table_oid) {
+                        Some(TableStorage::Heap(heap)) => heap.scan(&snapshot, &self.clog, TransactionId::INVALID).map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })?,
+                        _ => Vec::new(),
+                    };
+                    let pages_per_range = match self.indexes.get(&index_oid) {
+                        Some(storage) => match &storage.backing { IndexBacking::Brin(brin) => brin.pages_per_range(), _ => continue },
+                        None => continue,
+                    };
+                    let mut by_range: std::collections::BTreeMap<u32, Vec<(u32, Option<Vec<u8>>)>> = std::collections::BTreeMap::new();
+                    for row in rows {
+                        let heap_block = row.tid.block();
+                        let range = heap_block / pages_per_range;
+                        let value = row.values.get(col_pos).cloned().unwrap_or(Datum::Null);
+                        let encoded = if value.is_null() { None } else { Some(encode_brin_key(std::slice::from_ref(&value)).unwrap_or_else(|| encode_index_key(std::slice::from_ref(&value)))) };
+                        by_range.entry(range).or_default().push((heap_block, encoded));
+                    }
+                    let Some(storage) = self.indexes.get_mut(&index_oid) else { continue; };
+                    let IndexBacking::Brin(brin) = &mut storage.backing else { continue; };
+                    for (range, values) in by_range {
+                        if !brin.is_range_summarized(range).map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })? {
+                            let created = brin.summarize_range(range, &values).map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })?;
+                            if created { summarized_total += 1; }
+                        }
+                    }
+                }
+                Ok(Datum::Int4(i32::try_from(summarized_total).unwrap_or(i32::MAX)))
+            }
+            CatalogExtrasRequest::BrinSummarizeRange { relation_oid, block_number } => {
+                let oid = *relation_oid;
+                let block_number = *block_number;
+                if block_number < 0 { return Ok(Datum::Int8(0)); }
+                let block_u32 = u32::try_from(block_number).unwrap_or(u32::MAX);
+                let index_oids: Vec<u32> = if let Ok(idx) = self.catalog.index_by_oid(Oid::new(oid)).cloned() {
+                    if index_is_brin(&idx) { vec![oid] } else { self.catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && index_is_brin(i)).map(|i| i.oid.value()).collect() }
+                } else {
+                    self.catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && index_is_brin(i)).map(|i| i.oid.value()).collect()
+                };
+                if index_oids.is_empty() { return Ok(Datum::Int8(0)); }
+                let snapshot = Snapshot::new(TransactionId::from_u32(1), self.next_xid, self.active.iter().copied().map(TransactionId::from_u32).collect(), CommandId::FIRST);
+                let mut summarized = 0i64;
+                for index_oid in index_oids {
+                    let Some(index_entry) = self.catalog.index_by_oid(Oid::new(index_oid)).ok().cloned() else { continue; };
+                    let table_oid = index_entry.relation.value();
+                    let Some(rel) = self.catalog.relation_by_oid(Oid::new(table_oid)).ok().cloned() else { continue; };
+                    let col_pos = index_entry.columns.first().and_then(|att| rel.visible_attributes().position(|a| a.attnum == *att));
+                    let Some(col_pos) = col_pos else { continue; };
+                    let pages_per_range = match self.indexes.get(&index_oid) { Some(storage) => match &storage.backing { IndexBacking::Brin(brin) => brin.pages_per_range(), _ => continue }, None => continue };
+                    let range = block_u32 / pages_per_range;
+                    let already = match self.indexes.get_mut(&index_oid) { Some(storage) => match &mut storage.backing { IndexBacking::Brin(brin) => brin.is_range_summarized(range).map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })?, _ => continue }, None => continue };
+                    if already { continue; }
+                    let rows = match self.relations.get(&table_oid) { Some(TableStorage::Heap(heap)) => heap.scan(&snapshot, &self.clog, TransactionId::INVALID).map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })?, _ => Vec::new() };
+                    let mut values = Vec::new();
+                    for row in rows {
+                        let heap_block = row.tid.block();
+                        if heap_block / pages_per_range != range { continue; }
+                        let value = row.values.get(col_pos).cloned().unwrap_or(Datum::Null);
+                        let encoded = if value.is_null() { None } else { Some(encode_brin_key(std::slice::from_ref(&value)).unwrap_or_else(|| encode_index_key(std::slice::from_ref(&value)))) };
+                        values.push((heap_block, encoded));
+                    }
+                    let Some(storage) = self.indexes.get_mut(&index_oid) else { continue; };
+                    let IndexBacking::Brin(brin) = &mut storage.backing else { continue; };
+                    let created = brin.summarize_range(range, &values).map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })?;
+                    if created { summarized += 1; }
+                }
+                Ok(Datum::Int8(summarized))
+            }
+            CatalogExtrasRequest::BrinDesummarizeRange { relation_oid, block_number } => {
+                let oid = *relation_oid;
+                let block_number = *block_number;
+                if block_number < 0 { return Ok(Datum::Bool(false)); }
+                let block_u32 = u32::try_from(block_number).unwrap_or(u32::MAX);
+                let index_oids: Vec<u32> = if let Ok(idx) = self.catalog.index_by_oid(Oid::new(oid)).cloned() {
+                    if index_is_brin(&idx) { vec![oid] } else { self.catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && index_is_brin(i)).map(|i| i.oid.value()).collect() }
+                } else {
+                    self.catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && index_is_brin(i)).map(|i| i.oid.value()).collect()
+                };
+                let mut removed = false;
+                for index_oid in index_oids {
+                    let pages_per_range = match self.indexes.get(&index_oid) { Some(storage) => match &storage.backing { IndexBacking::Brin(brin) => brin.pages_per_range(), _ => continue }, None => continue };
+                    let range = block_u32 / pages_per_range;
+                    let Some(storage) = self.indexes.get_mut(&index_oid) else { continue; };
+                    let IndexBacking::Brin(brin) = &mut storage.backing else { continue; };
+                    let did = brin.desummarize_range(range).map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })?;
+                    removed = removed || did;
+                }
+                Ok(Datum::Bool(removed))
+            }
+            _ => Ok(Datum::Null),
+        }
+    }
+
+    /// Installs or clears the index-maintenance provider backed by this engine.
+    fn set_index_maintenance_provider_installed(&mut self, install: bool) {
+        if !install {
+            ENGINE_INDEX_CTX.with(|cell| cell.set(0));
+            rusty_funcs::catalog_extras::set_index_maintenance_provider(None);
+            return;
+        }
+        let data_dir = self.data_dir.clone();
+        let catalog = self.catalog.clone();
+        let next_xid = self.next_xid;
+        let active: Vec<TransactionId> = self.active.iter().copied().map(TransactionId::from_u32).collect();
+        let clog = Arc::clone(&self.clog);
+        let provider = std::rc::Rc::new(move |request: &rusty_funcs::catalog_extras::CatalogExtrasRequest| {
+            use rusty_funcs::catalog_extras::CatalogExtrasRequest;
+            use rusty_types::datum::Datum;
+            fn heap_path_for(data_dir: &Path, oid: u32) -> PathBuf {
+                let p = data_dir.join("base").join(oid.to_string());
+                if p.exists() { return p; }
+                let p1 = data_dir.join("base").join("1").join(oid.to_string());
+                if p1.exists() { return p1; }
+                p
+            }
+            match request {
+                CatalogExtrasRequest::GinCleanPendingList { relation_oid } => {
+                    let oid = *relation_oid;
+                    let index_oids: Vec<u32> = if let Ok(idx) = catalog.index_by_oid(Oid::new(oid)) {
+                        if idx.access_method == rusty_catalog::GIN_AM { vec![oid] } else {
+                            catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && i.access_method == rusty_catalog::GIN_AM).map(|i| i.oid.value()).collect()
+                        }
+                    } else {
+                        catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && i.access_method == rusty_catalog::GIN_AM).map(|i| i.oid.value()).collect()
+                    };
+                    let mut cleaned: i64 = 0;
+                    for index_oid in index_oids {
+                        let path = index_path(&data_dir, index_oid);
+                        if let Ok(mut gin) = GinIndex::open(&path) {
+                            let n = gin.gin_clean_pending_list().map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })?;
+                            cleaned += i64::try_from(n).unwrap_or(i64::MAX);
+                        }
+                    }
+                    Ok(Datum::Int8(cleaned))
+                }
+                CatalogExtrasRequest::BrinSummarizeNewValues { relation_oid } => {
+                    let oid = *relation_oid;
+                    let index_oids: Vec<rusty_catalog::IndexEntry> = if let Ok(idx) = catalog.index_by_oid(Oid::new(oid)).cloned() {
+                        if idx.access_method == rusty_catalog::BRIN_AM { vec![idx] } else {
+                            catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && i.access_method == rusty_catalog::BRIN_AM).cloned().collect()
+                        }
+                    } else {
+                        catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && i.access_method == rusty_catalog::BRIN_AM).cloned().collect()
+                    };
+                    let mut summarized_total: i64 = 0;
+                    for index_entry in index_oids {
+                        let table_oid = index_entry.relation.value();
+                        let Some(rel) = catalog.relation_by_oid(Oid::new(table_oid)).ok().cloned() else { continue; };
+                        let col_pos = index_entry.columns.first().and_then(|att| rel.visible_attributes().position(|a| a.attnum == *att));
+                        let Some(col_pos) = col_pos else { continue; };
+                        let table_path = heap_path_for(&data_dir, table_oid);
+                        let heap = match HeapTable::open(table_path) { Ok(h) => h, Err(_) => continue };
+                        let snapshot = Snapshot::new(TransactionId::from_u32(1), next_xid, active.clone(), CommandId::FIRST);
+                        let rows = heap.scan(&snapshot, &clog, TransactionId::INVALID).unwrap_or_default();
+                        let path = index_path(&data_dir, index_entry.oid.value());
+                        let mut brin = match BrinIndex::open(&path) { Ok(b) => b, Err(_) => continue };
+                        let pages_per_range = brin.pages_per_range();
+                        let mut by_range: std::collections::BTreeMap<u32, Vec<(u32, Option<Vec<u8>>)>> = std::collections::BTreeMap::new();
+                        for row in rows {
+                            let heap_block = row.tid.block();
+                            let range = heap_block / pages_per_range;
+                            let value = row.values.get(col_pos).cloned().unwrap_or(Datum::Null);
+                            let encoded = if value.is_null() { None } else { Some(encode_brin_key(std::slice::from_ref(&value)).unwrap_or_else(|| encode_index_key(std::slice::from_ref(&value)))) };
+                            by_range.entry(range).or_default().push((heap_block, encoded));
+                        }
+                        for (range, values) in by_range {
+                            if !brin.is_range_summarized(range).map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })? {
+                                let created = brin.summarize_range(range, &values).map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })?;
+                                if created { summarized_total += 1; }
+                            }
+                        }
+                    }
+                    Ok(Datum::Int4(i32::try_from(summarized_total).unwrap_or(i32::MAX)))
+                }
+                CatalogExtrasRequest::BrinSummarizeRange { relation_oid, block_number } => {
+                    let oid = *relation_oid;
+                    let block_number = *block_number;
+                    if block_number < 0 { return Ok(Datum::Int8(0)); }
+                    let block_u32 = u32::try_from(block_number).unwrap_or(u32::MAX);
+                    let index_oids: Vec<rusty_catalog::IndexEntry> = if let Ok(idx) = catalog.index_by_oid(Oid::new(oid)).cloned() {
+                        if idx.access_method == rusty_catalog::BRIN_AM { vec![idx] } else {
+                            catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && i.access_method == rusty_catalog::BRIN_AM).cloned().collect()
+                        }
+                    } else {
+                        catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && i.access_method == rusty_catalog::BRIN_AM).cloned().collect()
+                    };
+                    let mut summarized = 0i64;
+                    for index_entry in index_oids {
+                        let table_oid = index_entry.relation.value();
+                        let Some(rel) = catalog.relation_by_oid(Oid::new(table_oid)).ok().cloned() else { continue; };
+                        let col_pos = index_entry.columns.first().and_then(|att| rel.visible_attributes().position(|a| a.attnum == *att));
+                        let Some(col_pos) = col_pos else { continue; };
+                        let path = index_path(&data_dir, index_entry.oid.value());
+                        let mut brin = match BrinIndex::open(&path) { Ok(b) => b, Err(_) => continue };
+                        let pages_per_range = brin.pages_per_range();
+                        let range = block_u32 / pages_per_range;
+                        if brin.is_range_summarized(range).map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })? { continue; }
+                        let table_path = heap_path_for(&data_dir, table_oid);
+                        let heap = match HeapTable::open(table_path) { Ok(h) => h, Err(_) => continue };
+                        let snapshot = Snapshot::new(TransactionId::from_u32(1), next_xid, active.clone(), CommandId::FIRST);
+                        let rows = heap.scan(&snapshot, &clog, TransactionId::INVALID).unwrap_or_default();
+                        let mut values = Vec::new();
+                        for row in rows {
+                            let heap_block = row.tid.block();
+                            if heap_block / pages_per_range != range { continue; }
+                            let value = row.values.get(col_pos).cloned().unwrap_or(Datum::Null);
+                            let encoded = if value.is_null() { None } else { Some(encode_brin_key(std::slice::from_ref(&value)).unwrap_or_else(|| encode_index_key(std::slice::from_ref(&value)))) };
+                            values.push((heap_block, encoded));
+                        }
+                        let created = brin.summarize_range(range, &values).map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })?;
+                        if created { summarized += 1; }
+                    }
+                    Ok(Datum::Int8(summarized))
+                }
+                CatalogExtrasRequest::BrinDesummarizeRange { relation_oid, block_number } => {
+                    let oid = *relation_oid;
+                    let block_number = *block_number;
+                    if block_number < 0 { return Ok(Datum::Bool(false)); }
+                    let block_u32 = u32::try_from(block_number).unwrap_or(u32::MAX);
+                    let index_oids: Vec<rusty_catalog::IndexEntry> = if let Ok(idx) = catalog.index_by_oid(Oid::new(oid)).cloned() {
+                        if idx.access_method == rusty_catalog::BRIN_AM { vec![idx] } else {
+                            catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && i.access_method == rusty_catalog::BRIN_AM).cloned().collect()
+                        }
+                    } else {
+                        catalog.indexes().into_iter().filter(|i| i.relation.value() == oid && i.access_method == rusty_catalog::BRIN_AM).cloned().collect()
+                    };
+                    let mut removed = false;
+                    for index_entry in index_oids {
+                        let path = index_path(&data_dir, index_entry.oid.value());
+                        let mut brin = match BrinIndex::open(&path) { Ok(b) => b, Err(_) => continue };
+                        let pages_per_range = brin.pages_per_range();
+                        let range = block_u32 / pages_per_range;
+                        let did = brin.desummarize_range(range).map_err(|e| rusty_funcs::FuncError::Runtime { sqlstate: "XX000", message: e.to_string() })?;
+                        removed = removed || did;
+                    }
+                    Ok(Datum::Bool(removed))
+                }
+                _ => Ok(Datum::Null),
+            }
+        });
+        rusty_funcs::catalog_extras::set_index_maintenance_provider(Some(provider));
+    }
+
     /// Installs the statistics/catalog helper providers for one engine
     /// request.
-    fn install_stat_helper_provider(&self) {
+    fn install_stat_helper_provider(&mut self) {
         let state = crate::stat_helpers::StatHelperState {
             stats: Arc::clone(&self.stats),
             catalog: self.catalog.clone(),
@@ -5223,6 +5531,7 @@ impl EngineInner {
                 }
             }
         })));
+        self.set_index_maintenance_provider_installed(true);
     }
 
     /// Returns the statement-cancelled error when the current request's

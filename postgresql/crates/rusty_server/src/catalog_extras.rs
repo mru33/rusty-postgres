@@ -186,8 +186,184 @@ impl CatalogExtrasRuntime {
                 self.validate_c_function(*function_oid)
             }
             CatalogExtrasRequest::AmValidate { oid } => self.am_validate(*oid),
+            CatalogExtrasRequest::RowSecurityActive { relation_oid } => {
+                self.row_security_active(*relation_oid)
+            }
+            CatalogExtrasRequest::BrinSummarizeNewValues { .. }
+            | CatalogExtrasRequest::BrinSummarizeRange { .. }
+            | CatalogExtrasRequest::BrinDesummarizeRange { .. }
+            | CatalogExtrasRequest::GinCleanPendingList { .. } => {
+                // Requires engine index storage; handled by the engine provider.
+                Ok(Datum::Null)
+            }
+            CatalogExtrasRequest::GetFunctionSqlBody { function_oid } => {
+                self.get_function_sqlbody(*function_oid)
+            }
+            CatalogExtrasRequest::GetPartitionConstraintDef { relation_oid } => {
+                self.get_partition_constraintdef(*relation_oid)
+            }
         }
     }
+
+    fn row_security_active(&self, relation_oid: u32) -> Result<Datum, FuncError> {
+        let Some(ctx) = rusty_funcs::session_context() else {
+            return Ok(Datum::Bool(false));
+        };
+        if matches!(
+            ctx.setting("row_security")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("off" | "false" | "0")
+        ) {
+            return Ok(Datum::Bool(false));
+        }
+        let Ok(rel) = self.catalog.relation_by_oid(rusty_catalog::Oid::new(relation_oid)) else {
+            return Ok(Datum::Bool(false));
+        };
+        if !rel.row_security || rel.is_system() {
+            return Ok(Datum::Bool(false));
+        }
+        let user = ctx.user.as_str();
+        let role = self.catalog.role(user).ok();
+        let is_super = role.is_some_and(|r| r.superuser)
+            || (role.is_none() && user.eq_ignore_ascii_case("postgres"));
+        let bypass_rls = role.is_some_and(|r| r.bypass_rls);
+        let current_oid = role.map(|r| r.oid).unwrap_or(Oid::INVALID);
+        let is_owner = rel.owner == current_oid;
+        if (is_super || bypass_rls || is_owner) && !rel.force_row_security {
+            return Ok(Datum::Bool(false));
+        }
+        Ok(Datum::Bool(true))
+    }
+
+    fn get_function_sqlbody(&self, function_oid: u32) -> Result<Datum, FuncError> {
+        let Ok(_function) = self.catalog.function_by_oid(rusty_catalog::Oid::new(function_oid)) else {
+            return Ok(Datum::Null);
+        };
+        if let Some(meta) = self.ddl.functions.get(&function_oid) {
+            // SQL-language routines can expose a SQL body.
+            if meta.language.eq_ignore_ascii_case("sql") {
+                if let Some(body) = meta.body.as_deref() {
+                    let src = body.trim();
+                    if !src.is_empty() {
+                        return Ok(Datum::Text(src.to_owned()));
+                    }
+                }
+            }
+        }
+        Ok(Datum::Null)
+    }
+
+    fn get_partition_constraintdef(&self, relation_oid: u32) -> Result<Datum, FuncError> {
+        let Ok(rel) = self.catalog.relation_by_oid(rusty_catalog::Oid::new(relation_oid)) else {
+            return Ok(Datum::Null);
+        };
+        let Some(bound) = rel.partition_bound.as_ref() else {
+            return Ok(Datum::Null);
+        };
+        let Some(parent_oid) = rel.parents.first().copied() else {
+            return Ok(Datum::Null);
+        };
+        let Ok(parent) = self.catalog.relation_by_oid(parent_oid) else {
+            return Ok(Datum::Null);
+        };
+        let Some(key) = parent.partition_key.as_ref() else {
+            return Ok(Datum::Null);
+        };
+        let expr = Self::partition_constraint_expr(parent, key, bound);
+        Ok(expr.map(Datum::Text).unwrap_or(Datum::Null))
+    }
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn partition_constraint_expr(
+    parent: &rusty_catalog::relation::Relation,
+    key: &rusty_catalog::relation::PartitionKey,
+    bound: &rusty_catalog::relation::PartitionBound,
+) -> Option<String> {
+    use rusty_catalog::relation::PartitionBound as B;
+    use rusty_catalog::relation::PartitionBoundValue as V;
+    let cols: Vec<String> = key
+        .columns
+        .iter()
+        .map(|col| {
+            let attnum = col.attnum;
+            if attnum == 0 {
+                if let Some(expr) = &col.expression {
+                    return expr.clone();
+                }
+            }
+            parent
+                .attribute_by_number(attnum)
+                .map(|a| Self::quote_ident(&a.name))
+                .unwrap_or_else(|_| format!("\"col_{attnum}\""))
+        })
+        .collect();
+    if cols.is_empty() {
+        return None;
+    }
+    let col = &cols[0];
+    match bound {
+        B::Range { from, to } => {
+            let mut parts = Vec::new();
+            if let Some(value) = from.first() {
+                match value {
+                    V::MinValue => {}
+                    V::MaxValue => parts.push("false".to_owned()),
+                    V::Null => parts.push(format!("{col} IS NULL")),
+                    _ => parts.push(format!("({col} IS NOT NULL AND {col} >= {})", value.render_display())),
+                }
+            }
+            if let Some(value) = to.first() {
+                match value {
+                    V::MaxValue => {}
+                    V::MinValue => parts.push("false".to_owned()),
+                    V::Null => parts.push(format!("{col} IS NULL")),
+                    _ => parts.push(format!("({col} IS NOT NULL AND {col} < {})", value.render_display())),
+                }
+            }
+            if parts.is_empty() {
+                Some("true".to_owned())
+            } else {
+                Some(parts.join(" AND "))
+            }
+        }
+        B::List { values } => {
+            let mut items = Vec::new();
+            let mut has_null = false;
+            for row in values {
+                let Some(value) = row.first() else { continue; };
+                match value {
+                    V::Null => has_null = true,
+                    _ => items.push(format!("{col} = {}", value.render_display())),
+                }
+            }
+            let mut expr_parts = Vec::new();
+            if !items.is_empty() {
+                expr_parts.push(if items.len() == 1 {
+                    items[0].clone()
+                } else {
+                    format!("({})", items.join(" OR "))
+                });
+            }
+            if has_null {
+                expr_parts.push(format!("{col} IS NULL"));
+            }
+            if expr_parts.is_empty() {
+                Some("false".to_owned())
+            } else {
+                Some(expr_parts.join(" OR "))
+            }
+        }
+        B::Hash { modulus, remainder } => Some(format!(
+            "satisfies_hash_partition({}::oid, {modulus}, {remainder}, {col})",
+            parent.oid.value()
+        )),
+        B::Default => None,
+    }
+}
 
     // -- Extensions ----------------------------------------------------------
 

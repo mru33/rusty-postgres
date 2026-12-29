@@ -749,10 +749,14 @@ fn accept_tcp(listener: TcpListener, state: Arc<ServerState>) {
         }
         match listener.accept() {
             Ok((stream, address)) => {
+                let local = stream.local_addr().ok();
                 let info = ConnectionInfo {
                     peer: address.to_string(),
                     local: false,
                     address: Some(address.ip()),
+                    client_port: Some(i32::from(address.port())),
+                    server_address: local.map(|addr| addr.ip()),
+                    server_port: local.map(|addr| i32::from(addr.port())),
                 };
                 spawn_connection(session::TcpConnection::new(stream), info, Arc::clone(&state));
             }
@@ -783,6 +787,9 @@ fn accept_unix(listener: std::os::unix::net::UnixListener, state: Arc<ServerStat
                     peer: "unix socket".to_owned(),
                     local: true,
                     address: None,
+                    client_port: None,
+                    server_address: None,
+                    server_port: None,
                 };
                 spawn_connection(session::UnixConnection::new(stream), info, Arc::clone(&state));
             }

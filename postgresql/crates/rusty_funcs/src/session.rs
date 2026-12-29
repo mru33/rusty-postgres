@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
     OID_BOOL, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT4_ARRAY, OID_INT8, OID_NAME,
-    OID_NAME_ARRAY, OID_OID, OID_REGCLASS, OID_REGCLASS_ARRAY, OID_REGNAMESPACE, OID_TEXT,
+    OID_NAME_ARRAY, OID_OID, OID_REGCLASS, OID_REGCLASS_ARRAY, OID_REGNAMESPACE, OID_REGPROC, OID_REGPROCEDURE, OID_TEXT,
     OID_VOID, OID_XID8,
 };
 
@@ -364,11 +364,6 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             "pg_database_collation_actual_version",
             pg_database_collation_actual_version,
         ),
-        ("pg_get_function_sqlbody", pg_get_function_sqlbody),
-        (
-            "pg_get_partition_constraintdef",
-            pg_get_partition_constraintdef,
-        ),
     ] {
         registry.register_builtin(
             name,
@@ -378,6 +373,28 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             Volatility::Stable,
             true,
             Implementation::Scalar(function),
+        )?;
+    }
+    for args in [&[OID_OID][..], &[OID_INT4], &[OID_INT8], &[OID_REGPROC], &[OID_REGPROCEDURE], &[OID_TEXT]] {
+        registry.register_builtin(
+            "pg_get_function_sqlbody",
+            args,
+            OID_TEXT,
+            FunctionKind::Scalar,
+            Volatility::Stable,
+            true,
+            Implementation::Scalar(pg_get_function_sqlbody),
+        )?;
+    }
+    for args in RELATION_SIGNATURES {
+        registry.register_builtin(
+            "pg_get_partition_constraintdef",
+            args,
+            OID_TEXT,
+            FunctionKind::Scalar,
+            Volatility::Stable,
+            true,
+            Implementation::Scalar(pg_get_partition_constraintdef),
         )?;
     }
 
@@ -440,6 +457,15 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             Volatility::Volatile,
             true,
             Implementation::Scalar(brin_summarize_new_values),
+        )?;
+        registry.register_builtin(
+            "gin_clean_pending_list",
+            args,
+            OID_INT8,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            true,
+            Implementation::Scalar(gin_clean_pending_list),
         )?;
     }
     for args in [
@@ -762,24 +788,50 @@ fn search_path_schemas(search_path: &str) -> Vec<String> {
     schemas
 }
 
-/// `inet_server_addr()`: server address, unavailable without session context.
+/// `inet_server_addr()`: server IP address of the current connection.
 fn inet_server_addr(_: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Null)
+    let Some(context) = session_context() else {
+        return Ok(Datum::Null);
+    };
+    match context.server_addr.as_deref() {
+        Some(addr) => Ok(Datum::Inet(
+            addr.parse().map_err(|e: rusty_types::TypeError| {
+                FuncError::InvalidArgument(e.to_string())
+            })?,
+        )),
+        None => Ok(Datum::Null),
+    }
 }
 
-/// `inet_server_port()`: server port, unavailable without session context.
+/// `inet_server_port()`: server port of the current connection.
 fn inet_server_port(_: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Null)
+    let Some(context) = session_context() else {
+        return Ok(Datum::Null);
+    };
+    Ok(context.server_port.map(Datum::Int4).unwrap_or(Datum::Null))
 }
 
-/// `inet_client_port()`: client port, unavailable without session context.
+/// `inet_client_port()`: client port of the current connection.
 fn inet_client_port(_: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Int4(0))
+    let Some(context) = session_context() else {
+        return Ok(Datum::Null);
+    };
+    Ok(context.client_port.map(Datum::Int4).unwrap_or(Datum::Null))
 }
 
-/// `inet_client_addr()`: client address, unavailable without session context.
+/// `inet_client_addr()`: client IP address of the current connection.
 fn inet_client_addr(_: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Null)
+    let Some(context) = session_context() else {
+        return Ok(Datum::Null);
+    };
+    match context.client_addr.as_deref() {
+        Some(addr) => Ok(Datum::Inet(
+            addr.parse().map_err(|e: rusty_types::TypeError| {
+                FuncError::InvalidArgument(e.to_string())
+            })?,
+        )),
+        None => Ok(Datum::Null),
+    }
 }
 
 /// `pg_listening_channels()`: set-returning function represented as an array.
@@ -1156,14 +1208,22 @@ fn pg_database_collation_actual_version(_: &[Datum]) -> Result<Datum, FuncError>
     Ok(Datum::Null)
 }
 
-/// `pg_get_function_sqlbody(oid)`: unavailable without catalog state.
-fn pg_get_function_sqlbody(_: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Null)
+/// `pg_get_function_sqlbody(oid)`: return SQL body when available.
+fn pg_get_function_sqlbody(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = relation_oid_arg(args, 0)?;
+    if oid == 0 {
+        return Ok(Datum::Null);
+    }
+    crate::catalog_extras::pg_get_function_sqlbody_oid(oid)
 }
 
-/// `pg_get_partition_constraintdef(oid)`: unavailable without catalog state.
-fn pg_get_partition_constraintdef(_: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Null)
+/// `pg_get_partition_constraintdef(oid)`: return partition constraint.
+fn pg_get_partition_constraintdef(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = relation_oid_arg(args, 0)?;
+    if oid == 0 {
+        return Ok(Datum::Null);
+    }
+    crate::catalog_extras::pg_get_partition_constraintdef_oid(oid)
 }
 
 /// `pg_relation_is_publishable(relation)`: every relation is publishable.
@@ -1172,29 +1232,61 @@ fn pg_relation_is_publishable(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Bool(true))
 }
 
-/// `brin_summarize_new_values(relation)`: no BRIN index storage to scan.
+/// `brin_summarize_new_values(relation)`: summarize unsummarized BRIN ranges.
 fn brin_summarize_new_values(args: &[Datum]) -> Result<Datum, FuncError> {
-    let _oid = relation_oid_arg(args, 0)?;
-    Ok(Datum::Int4(0))
+    let oid = relation_oid_arg(args, 0)?;
+    if oid == 0 {
+        return Ok(Datum::Int4(0));
+    }
+    crate::catalog_extras::brin_summarize_new_values_relation(oid)
 }
 
 /// `brin_summarize_range(relation, block)`.
 fn brin_summarize_range(args: &[Datum]) -> Result<Datum, FuncError> {
-    let _oid = relation_oid_arg(args, 0)?;
-    let _block = int8_arg(args, 1)?;
-    Ok(Datum::Int8(0))
+    let oid = relation_oid_arg(args, 0)?;
+    let block = int8_arg(args, 1)?;
+    if oid == 0 || block < 0 {
+        return Ok(Datum::Int8(0));
+    }
+    crate::catalog_extras::brin_summarize_range_relation(oid, block)
 }
 
 /// `brin_desummarize_range(relation, block)`.
 fn brin_desummarize_range(args: &[Datum]) -> Result<Datum, FuncError> {
-    let _oid = relation_oid_arg(args, 0)?;
-    let _block = int8_arg(args, 1)?;
-    Ok(Datum::Bool(false))
+    let oid = relation_oid_arg(args, 0)?;
+    let block = int8_arg(args, 1)?;
+    if oid == 0 || block < 0 {
+        return Ok(Datum::Bool(false));
+    }
+    crate::catalog_extras::brin_desummarize_range_relation(oid, block)
 }
 
-/// `row_security_active(relation)`: row-level security is not active.
-fn row_security_active(_: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Bool(false))
+/// `gin_clean_pending_list(index)`: clean GIN pending list and return count.
+fn gin_clean_pending_list(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = relation_oid_arg(args, 0)?;
+    if oid == 0 {
+        return Ok(Datum::Int8(0));
+    }
+    crate::catalog_extras::gin_clean_pending_list_relation(oid)
+}
+
+/// `row_security_active(relation)`: whether RLS applies for current role.
+fn row_security_active(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = relation_oid_arg(args, 0)?;
+    if oid == 0 {
+        return Ok(Datum::Bool(false));
+    }
+    if let Some(ctx) = session_context() {
+        if matches!(
+            ctx.setting("row_security").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("off" | "false" | "0")
+        ) {
+            // PostgreSQL errors when row_security is off and RLS would apply;
+            // reporting inactive here keeps the function deterministic.
+            return Ok(Datum::Bool(false));
+        }
+    }
+    crate::catalog_extras::row_security_active_relation(oid)
 }
 
 /// `pg_relation_is_updatable(relation, include_triggers)`.

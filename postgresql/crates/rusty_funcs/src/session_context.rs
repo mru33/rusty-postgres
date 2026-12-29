@@ -140,6 +140,14 @@ pub struct SessionContext {
     pub prepared_statements: Vec<PreparedStatementInfo>,
     /// Open cursors visible to `pg_cursors`.
     pub cursors: Vec<CursorInfo>,
+    /// Server (local) IP address of the current connection, if TCP.
+    pub server_addr: Option<String>,
+    /// Server (local) port of the current connection, if TCP.
+    pub server_port: Option<i32>,
+    /// Client (peer) IP address of the current connection, if TCP.
+    pub client_addr: Option<String>,
+    /// Client (peer) port of the current connection, if TCP.
+    pub client_port: Option<i32>,
 }
 
 impl fmt::Debug for SessionContext {
@@ -161,6 +169,10 @@ impl fmt::Debug for SessionContext {
             .field("setting_details", &self.setting_details.len())
             .field("prepared_statements", &self.prepared_statements.len())
             .field("cursors", &self.cursors.len())
+            .field("server_addr", &self.server_addr)
+            .field("server_port", &self.server_port)
+            .field("client_addr", &self.client_addr)
+            .field("client_port", &self.client_port)
             .finish()
     }
 }
