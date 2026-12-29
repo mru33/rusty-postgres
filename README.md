@@ -110,6 +110,44 @@ Recent parity additions: GIN/GiST/SP-GiST/BRIN index opclass/support function na
 - **Extra registered names** (such as syntax operators and compatibility aliases) are shown separately instead of being counted as PostgreSQL matches.
 - **Direct comparison is test-backed.** Where we claim behavior, it is backed by e2e tests; gaps remain in catalog completeness, planner/executor semantics, SQLSTATE/detail parity, protocol edge cases, and real-client/pg_dump coverage.
 
+## Behavioral parity
+
+`scripts/behavioral_parity.py` runs a small curated set of representative SQL compatibility cases against a freshly initialized rusty-postgres server (built `initdb` + `postgres` binaries, no external deps) and reports pass/fail/skip by category. It emits a human summary and a machine-readable JSON report.
+
+This is **behavioral** parity evidence (actual query results / SQLSTATEs), but it is intentionally narrow: a curated smoke set, not PostgreSQL's regression suite and not a differential run against a live PostgreSQL 18 reference.
+
+Command (debug build, shared target):
+
+```sh
+CARGO_TARGET_DIR="$HOME/rusty_postgres/verify-target" CARGO_INCREMENTAL=0 \
+  flock /tmp/opencode/build.lock cargo build -p rusty_server -p rusty_initdb --bins
+python3 scripts/behavioral_parity.py \
+  --postgres "$HOME/rusty_postgres/verify-target/debug/postgres" \
+  --initdb "$HOME/rusty_postgres/verify-target/debug/initdb" \
+  --json-out /tmp/opencode/behavioral_parity.json
+```
+
+Measured on 2026-12-29 (local dev machine, debug/unoptimized binaries, fresh `initdb` data dir, `scripts/behavioral_cases.json`):
+
+| Category | Pass | Fail | Skip | Notes |
+|---|---:|---:|---:|---|
+| types | 5 | 0 | 0 | arithmetic, text concat/length, booleans, NULL/COALESCE, casts |
+| aggregates | 2 | 0 | 0 | GROUP BY/COUNT/SUM/MIN/MAX, HAVING |
+| joins | 2 | 0 | 0 | INNER JOIN, LEFT JOIN NULL extension |
+| window | 2 | 0 | 0 | ROW_NUMBER, SUM() OVER (PARTITION BY) |
+| DDL | 2 | 0 | 0 | CREATE TABLE/INSERT/SELECT, ALTER TABLE ADD COLUMN |
+| DML | 2 | 0 | 0 | UPDATE/DELETE visibility, INSERT ... SELECT |
+| txns | 3 | 0 | 0 | COMMIT, ROLLBACK, SAVEPOINT rollback |
+| errors/SQLSTATE | 3 | 0 | 0 | 22012 division by zero, 42P01 undefined table, 42601 syntax error |
+| meta/psql | 2 | 0 | 0 | `SET`/`SHOW` GUC round-trip, `version()` shape |
+| **Total** | **23** | **0** | **0** | 23/23 passed |
+
+Limitations / scope:
+- Cases are hand-curated expectations (23 cases) covering common happy paths and a few error SQLSTATEs; they do not cover planner/cost behavior, protocol edge cases, concurrency, collations, type coercions, catalog completeness, or large SQL surface area.
+- Results are not differentially compared against stock PostgreSQL 18 in this harness; the case expectations encode PostgreSQL-shaped behavior for the selected cases.
+- "psql/meta" coverage is limited to simple `SET`/`SHOW` and `version()` checks over the simple query protocol (no real `psql` client, no `\d`/tab-completion coverage).
+- A pass means the observed rows/columns/tag or SQLSTATE matched the case; it does not prove full semantic equivalence for related features.
+
 ## Performance parity
 
 Performance parity is tracked separately from functional parity. `rusty-postgres` is not yet benchmarked as PostgreSQL-equivalent.

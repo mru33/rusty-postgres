@@ -1,0 +1,282 @@
+[
+  {
+    "id": "types.integer_arithmetic",
+    "category": "types",
+    "description": "integer arithmetic, division, and modulo",
+    "sql": "SELECT 2 + 3 * 4 AS expr, 17 / 5 AS int_div, 17 % 5 AS rem",
+    "expect": {"columns": ["expr", "int_div", "rem"], "rows": [["14", "3", "2"]]}
+  },
+  {
+    "id": "types.string_concat_and_length",
+    "category": "types",
+    "description": "text concatenation and length()",
+    "sql": "SELECT 'hello' || ' ' || 'world' AS greeting, length('hello') AS len",
+    "expect": {"columns": ["greeting", "len"], "rows": [["hello world", "5"]]}
+  },
+  {
+    "id": "types.boolean_logic",
+    "category": "types",
+    "description": "boolean literals and logic",
+    "sql": "SELECT TRUE AND FALSE AS a, TRUE OR FALSE AS b, NOT FALSE AS c",
+    "expect": {"columns": ["a", "b", "c"], "rows": [["f", "t", "t"]]}
+  },
+  {
+    "id": "types.null_coalesce",
+    "category": "types",
+    "description": "NULL handling with COALESCE and IS NULL",
+    "sql": "SELECT COALESCE(NULL, 'fallback') AS v, (NULL IS NULL) AS isnull, (1 IS NOT NULL) AS notnull",
+    "expect": {"columns": ["v", "isnull", "notnull"], "rows": [["fallback", "t", "t"]]}
+  },
+  {
+    "id": "types.cast_text_int",
+    "category": "types",
+    "description": "explicit casts between text and int",
+    "sql": "SELECT CAST('42' AS int) + 8 AS n, CAST(99 AS text) AS t",
+    "expect": {"columns": ["n", "t"], "rows": [["50", "99"]]}
+  },
+  {
+    "id": "aggregates.basic_grouping",
+    "category": "aggregates",
+    "description": "COUNT/SUM/AVG/MIN/MAX with GROUP BY",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_agg",
+      "CREATE TABLE bp_agg (grp text, v int)",
+      "INSERT INTO bp_agg VALUES ('a', 10), ('a', 20), ('b', 5), ('b', 7), ('b', 8)"
+    ],
+    "sql": "SELECT grp, count(*) AS c, sum(v) AS s, min(v) AS mn, max(v) AS mx FROM bp_agg GROUP BY grp ORDER BY grp",
+    "expect": {
+      "columns": ["grp", "c", "s", "mn", "mx"],
+      "rows": [["a", "2", "30", "10", "20"], ["b", "3", "20", "5", "8"]]
+    },
+    "cleanup": ["DROP TABLE IF EXISTS bp_agg"]
+  },
+  {
+    "id": "aggregates.having",
+    "category": "aggregates",
+    "description": "HAVING filters grouped rows",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_having",
+      "CREATE TABLE bp_having (grp text, v int)",
+      "INSERT INTO bp_having VALUES ('x', 1), ('x', 2), ('y', 5)"
+    ],
+    "sql": "SELECT grp, sum(v) AS s FROM bp_having GROUP BY grp HAVING sum(v) > 2 ORDER BY grp",
+    "expect": {"columns": ["grp", "s"], "rows": [["x", "3"], ["y", "5"]]},
+    "cleanup": ["DROP TABLE IF EXISTS bp_having"]
+  },
+  {
+    "id": "joins.inner_join",
+    "category": "joins",
+    "description": "INNER JOIN with equality predicate",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_j1",
+      "DROP TABLE IF EXISTS bp_j2",
+      "CREATE TABLE bp_j1 (id int, name text)",
+      "CREATE TABLE bp_j2 (id int, label text)",
+      "INSERT INTO bp_j1 VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+      "INSERT INTO bp_j2 VALUES (2, 'even'), (3, 'odd')"
+    ],
+    "sql": "SELECT bp_j1.id, bp_j1.name, bp_j2.label FROM bp_j1 JOIN bp_j2 ON bp_j1.id = bp_j2.id ORDER BY bp_j1.id",
+    "expect": {
+      "columns": ["id", "name", "label"],
+      "rows": [["2", "two", "even"], ["3", "three", "odd"]]
+    },
+    "cleanup": ["DROP TABLE IF EXISTS bp_j1", "DROP TABLE IF EXISTS bp_j2"]
+  },
+  {
+    "id": "joins.left_join_nulls",
+    "category": "joins",
+    "description": "LEFT JOIN preserves unmatched rows as NULLs",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_l1",
+      "DROP TABLE IF EXISTS bp_l2",
+      "CREATE TABLE bp_l1 (id int)",
+      "CREATE TABLE bp_l2 (id int, note text)",
+      "INSERT INTO bp_l1 VALUES (1), (2), (3)",
+      "INSERT INTO bp_l2 VALUES (2, 'matched')"
+    ],
+    "sql": "SELECT bp_l1.id, bp_l2.note FROM bp_l1 LEFT JOIN bp_l2 ON bp_l1.id = bp_l2.id ORDER BY bp_l1.id",
+    "expect": {
+      "columns": ["id", "note"],
+      "rows": [["1", null], ["2", "matched"], ["3", null]]
+    },
+    "cleanup": ["DROP TABLE IF EXISTS bp_l1", "DROP TABLE IF EXISTS bp_l2"]
+  },
+  {
+    "id": "window.row_number",
+    "category": "window",
+    "description": "ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_win",
+      "CREATE TABLE bp_win (grp text, v int)",
+      "INSERT INTO bp_win VALUES ('a', 30), ('a', 10), ('b', 20), ('b', 40)"
+    ],
+    "sql": "SELECT grp, v, row_number() OVER (PARTITION BY grp ORDER BY v) AS rn FROM bp_win ORDER BY grp, v",
+    "expect": {
+      "columns": ["grp", "v", "rn"],
+      "rows": [["a", "10", "1"], ["a", "30", "2"], ["b", "20", "1"], ["b", "40", "2"]]
+    },
+    "cleanup": ["DROP TABLE IF EXISTS bp_win"]
+  },
+  {
+    "id": "window.sum_over",
+    "category": "window",
+    "description": "SUM() window aggregate over partition",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_wsum",
+      "CREATE TABLE bp_wsum (grp text, v int)",
+      "INSERT INTO bp_wsum VALUES ('x', 1), ('x', 2), ('y', 5)"
+    ],
+    "sql": "SELECT grp, v, sum(v) OVER (PARTITION BY grp) AS total FROM bp_wsum ORDER BY grp, v",
+    "expect": {
+      "columns": ["grp", "v", "total"],
+      "rows": [["x", "1", "3"], ["x", "2", "3"], ["y", "5", "5"]]
+    },
+    "cleanup": ["DROP TABLE IF EXISTS bp_wsum"]
+  },
+  {
+    "id": "ddl.create_table_insert_select",
+    "category": "ddl",
+    "description": "CREATE TABLE, INSERT, SELECT round-trip",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_ddl",
+      "CREATE TABLE bp_ddl (id int, name text, active boolean)",
+      "INSERT INTO bp_ddl VALUES (1, 'alice', true), (2, 'bob', false)"
+    ],
+    "sql": "SELECT id, name, active FROM bp_ddl ORDER BY id",
+    "expect": {
+      "columns": ["id", "name", "active"],
+      "rows": [["1", "alice", "t"], ["2", "bob", "f"]]
+    },
+    "cleanup": ["DROP TABLE IF EXISTS bp_ddl"]
+  },
+  {
+    "id": "ddl.alter_table_add_column",
+    "category": "ddl",
+    "description": "ALTER TABLE ADD COLUMN adds a nullable column",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_alter",
+      "CREATE TABLE bp_alter (id int)",
+      "INSERT INTO bp_alter VALUES (1)",
+      "ALTER TABLE bp_alter ADD COLUMN note text"
+    ],
+    "sql": "SELECT id, note FROM bp_alter",
+    "expect": {"columns": ["id", "note"], "rows": [["1", null]]},
+    "cleanup": ["DROP TABLE IF EXISTS bp_alter"]
+  },
+  {
+    "id": "dml.update_delete_returning_shape",
+    "category": "dml",
+    "description": "UPDATE/DELETE mutate rows and are visible to SELECT",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_dml",
+      "CREATE TABLE bp_dml (id int, v int)",
+      "INSERT INTO bp_dml VALUES (1, 10), (2, 20), (3, 30)",
+      "UPDATE bp_dml SET v = v + 5 WHERE id = 2",
+      "DELETE FROM bp_dml WHERE id = 1"
+    ],
+    "sql": "SELECT id, v FROM bp_dml ORDER BY id",
+    "expect": {"columns": ["id", "v"], "rows": [["2", "25"], ["3", "30"]]},
+    "cleanup": ["DROP TABLE IF EXISTS bp_dml"]
+  },
+  {
+    "id": "dml.insert_select",
+    "category": "dml",
+    "description": "INSERT ... SELECT copies rows",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_src",
+      "DROP TABLE IF EXISTS bp_dst",
+      "CREATE TABLE bp_src (id int, v int)",
+      "CREATE TABLE bp_dst (id int, v int)",
+      "INSERT INTO bp_src VALUES (1, 100), (2, 200)",
+      "INSERT INTO bp_dst SELECT id, v FROM bp_src WHERE v > 100"
+    ],
+    "sql": "SELECT id, v FROM bp_dst ORDER BY id",
+    "expect": {"columns": ["id", "v"], "rows": [["2", "200"]]},
+    "cleanup": ["DROP TABLE IF EXISTS bp_src", "DROP TABLE IF EXISTS bp_dst"]
+  },
+  {
+    "id": "txns.commit_visible",
+    "category": "txns",
+    "description": "Committed transaction is visible",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_txn_c",
+      "CREATE TABLE bp_txn_c (id int)",
+      "BEGIN",
+      "INSERT INTO bp_txn_c VALUES (1)",
+      "COMMIT"
+    ],
+    "sql": "SELECT count(*) AS c FROM bp_txn_c",
+    "expect": {"columns": ["c"], "rows": [["1"]]},
+    "cleanup": ["DROP TABLE IF EXISTS bp_txn_c"]
+  },
+  {
+    "id": "txns.rollback_invisible",
+    "category": "txns",
+    "description": "Rolled-back transaction is not visible",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_txn_r",
+      "CREATE TABLE bp_txn_r (id int)",
+      "BEGIN",
+      "INSERT INTO bp_txn_r VALUES (1)",
+      "ROLLBACK"
+    ],
+    "sql": "SELECT count(*) AS c FROM bp_txn_r",
+    "expect": {"columns": ["c"], "rows": [["0"]]},
+    "cleanup": ["DROP TABLE IF EXISTS bp_txn_r"]
+  },
+  {
+    "id": "txns.savepoint_rollback",
+    "category": "txns",
+    "description": "ROLLBACK TO SAVEPOINT discards partial work",
+    "setup": [
+      "DROP TABLE IF EXISTS bp_sp",
+      "CREATE TABLE bp_sp (id int)",
+      "BEGIN",
+      "INSERT INTO bp_sp VALUES (1)",
+      "SAVEPOINT s1",
+      "INSERT INTO bp_sp VALUES (2)",
+      "ROLLBACK TO SAVEPOINT s1",
+      "INSERT INTO bp_sp VALUES (3)",
+      "COMMIT"
+    ],
+    "sql": "SELECT id FROM bp_sp ORDER BY id",
+    "expect": {"columns": ["id"], "rows": [["1"], ["3"]]},
+    "cleanup": ["DROP TABLE IF EXISTS bp_sp"]
+  },
+  {
+    "id": "errors.division_by_zero_sqlstate",
+    "category": "errors",
+    "description": "division by zero reports SQLSTATE 22012",
+    "sql": "SELECT 1 / 0",
+    "expect_error": {"sqlstate": "22012"}
+  },
+  {
+    "id": "errors.undefined_table_sqlstate",
+    "category": "errors",
+    "description": "querying a missing table reports SQLSTATE 42P01",
+    "sql": "SELECT * FROM bp_no_such_table_xyz",
+    "expect_error": {"sqlstate": "42P01"}
+  },
+  {
+    "id": "errors.syntax_error_sqlstate",
+    "category": "errors",
+    "description": "syntax error reports SQLSTATE 42601",
+    "sql": "SELEC 1",
+    "expect_error": {"sqlstate": "42601"}
+  },
+  {
+    "id": "meta.set_show",
+    "category": "meta",
+    "description": "SET and SHOW round-trip a GUC value",
+    "setup": ["SET search_path TO public"],
+    "sql": "SHOW search_path",
+    "expect": {"columns": ["search_path"], "rows": [["public"]]}
+  },
+  {
+    "id": "meta.select_version_shape",
+    "category": "meta",
+    "description": "version() returns a non-empty PostgreSQL-flavored string",
+    "sql": "SELECT version() IS NOT NULL AS has_version, position('PostgreSQL' in version()) > 0 AS has_pg",
+    "expect": {"columns": ["has_version", "has_pg"], "rows": [["t", "t"]]}
+  }
+]
