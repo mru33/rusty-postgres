@@ -326,6 +326,8 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             pg_wal_replay_pause as crate::function::ScalarFn,
         ),
         ("pg_wal_replay_resume", pg_wal_replay_resume),
+        ("pg_stop_making_pinned_objects", pg_stop_making_pinned_objects),
+        ("pg_sync_replication_slots", pg_sync_replication_slots),
     ] {
         registry.register_builtin(
             name,
@@ -1203,6 +1205,21 @@ fn pg_wal_replay_pause(_: &[Datum]) -> Result<Datum, FuncError> {
 /// `pg_wal_replay_resume()`: resumes WAL replay.
 fn pg_wal_replay_resume(_: &[Datum]) -> Result<Datum, FuncError> {
     WAL_REPLAY_PAUSED.store(false, Ordering::SeqCst);
+    Ok(Datum::Null)
+}
+
+/// `pg_stop_making_pinned_objects()`: initdb bootstrap hook.
+///
+/// This engine has no pinned-object bootstrap mode, so this is a safe no-op.
+fn pg_stop_making_pinned_objects(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `pg_sync_replication_slots()`: sync slots from primary to standby.
+///
+/// No replication slot subsystem is wired into this engine, so this is a
+/// safe no-op.
+fn pg_sync_replication_slots(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Null)
 }
 

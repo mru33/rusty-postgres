@@ -172,6 +172,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             Volatility::Stable,
             pg_get_statisticsobjdef,
         )?;
+        register_function(
+            registry,
+            "pg_get_statisticsobjdef_columns",
+            args,
+            OID_TEXT,
+            Volatility::Stable,
+            pg_get_statisticsobjdef_columns,
+        )?;
+        register_function(
+            registry,
+            "pg_get_statisticsobjdef_expressions",
+            args,
+            OID_TEXT_ARRAY,
+            Volatility::Stable,
+            pg_get_statisticsobjdef_expressions,
+        )?;
     }
     register_function(
         registry,
@@ -405,6 +421,24 @@ fn pg_describe_object(args: &[Datum]) -> Result<Datum, FuncError> {
 /// Returns `NULL` because the catalog introspection snapshot has no extended
 /// statistics definitions.
 fn pg_get_statisticsobjdef(args: &[Datum]) -> Result<Datum, FuncError> {
+    let _ = oid_like_arg(args, 0)?;
+    Ok(Datum::Null)
+}
+
+/// `pg_get_statisticsobjdef_columns(oid)`: column list for an extended
+/// statistics object.
+///
+/// No extended statistics catalog exists, so this returns `NULL`.
+fn pg_get_statisticsobjdef_columns(args: &[Datum]) -> Result<Datum, FuncError> {
+    let _ = oid_like_arg(args, 0)?;
+    Ok(Datum::Null)
+}
+
+/// `pg_get_statisticsobjdef_expressions(oid)`: expression list for an
+/// extended statistics object.
+///
+/// No extended statistics catalog exists, so this returns `NULL`.
+fn pg_get_statisticsobjdef_expressions(args: &[Datum]) -> Result<Datum, FuncError> {
     let _ = oid_like_arg(args, 0)?;
     Ok(Datum::Null)
 }
