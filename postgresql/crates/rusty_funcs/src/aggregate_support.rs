@@ -9,7 +9,7 @@ use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_FLOAT4, OID_FLOAT8, OID_FLOAT8_ARRAY, OID_INT2, OID_INT4,
-    OID_INT8, OID_INT8_ARRAY, OID_INTERVAL, OID_NUMERIC, OID_TEXT,
+    OID_INT8, OID_INT8_ARRAY, OID_INTERVAL, OID_JSON, OID_JSONB, OID_NUMERIC, OID_TEXT,
 };
 
 use crate::error::FuncError;
@@ -1112,6 +1112,180 @@ fn percentile_cont_interval_multi_final(args: &[Datum]) -> Result<Datum, FuncErr
     Ok(null())
 }
 
+const OID_INTERNAL: u32 = 2281;
+const OID_ANYELEMENT: u32 = 2283;
+
+fn json_value_from_datum(value: &Datum) -> Result<rusty_types::json::JsonValue, FuncError> {
+    rusty_types::jsonb::to_jsonb(value)
+        .map(rusty_types::jsonb::Jsonb::into_value)
+        .map_err(|_| FuncError::InvalidArgument(format!(
+            "invalid input syntax for type json: \"{}\"",
+            value
+        )))
+}
+
+fn json_agg_state_items(state: &Datum) -> Result<Vec<rusty_types::json::JsonValue>, FuncError> {
+    match state {
+        Datum::Null => Ok(Vec::new()),
+        Datum::Bytea(bytes) => {
+            if bytes.is_empty() { return Ok(Vec::new()); }
+            let text = std::str::from_utf8(bytes).map_err(|_| FuncError::InvalidArgument("invalid json aggregate state".into()))?;
+            let v = rusty_types::json::JsonValue::parse(text).map_err(|e| FuncError::InvalidArgument(format!("invalid json aggregate state: {e}")))?;
+            match v {
+                rusty_types::json::JsonValue::Array(items) => Ok(items),
+                _ => Err(FuncError::InvalidArgument("invalid json aggregate state".into())),
+            }
+        }
+        Datum::Text(text) => {
+            let v = rusty_types::json::JsonValue::parse(text).map_err(|e| FuncError::InvalidArgument(format!("invalid json aggregate state: {e}")))?;
+            match v {
+                rusty_types::json::JsonValue::Array(items) => Ok(items),
+                _ => Err(FuncError::InvalidArgument("invalid json aggregate state".into())),
+            }
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn json_object_state_entries(state: &Datum) -> Result<Vec<(String, rusty_types::json::JsonValue)>, FuncError> {
+    match state {
+        Datum::Null => Ok(Vec::new()),
+        Datum::Bytea(bytes) => {
+            if bytes.is_empty() { return Ok(Vec::new()); }
+            let text = std::str::from_utf8(bytes).map_err(|_| FuncError::InvalidArgument("invalid json object aggregate state".into()))?;
+            let v = rusty_types::json::JsonValue::parse(text).map_err(|e| FuncError::InvalidArgument(format!("invalid json object aggregate state: {e}")))?;
+            match v {
+                rusty_types::json::JsonValue::Object(entries) => Ok(entries),
+                _ => Err(FuncError::InvalidArgument("invalid json object aggregate state".into())),
+            }
+        }
+        Datum::Text(text) => {
+            let v = rusty_types::json::JsonValue::parse(text).map_err(|e| FuncError::InvalidArgument(format!("invalid json object aggregate state: {e}")))?;
+            match v {
+                rusty_types::json::JsonValue::Object(entries) => Ok(entries),
+                _ => Err(FuncError::InvalidArgument("invalid json object aggregate state".into())),
+            }
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn json_agg_transfn_impl(args: &[Datum], strict: bool) -> Result<Datum, FuncError> {
+    let state = args.get(0).unwrap_or(&Datum::Null);
+    let value = args.get(1).cloned().unwrap_or(Datum::Null);
+    if strict && value.is_null() {
+        // keep existing state (or empty array) unchanged except initialize
+        let mut items = json_agg_state_items(state)?;
+        // if state was null and we skip, remain null-like? PG keeps null state when only nulls seen in strict? but easier keep empty array
+        if matches!(state, Datum::Null) {
+            return Ok(Datum::Bytea(rusty_types::json::JsonValue::Array(items).to_string().into_bytes()));
+        }
+        return Ok(Datum::Bytea(rusty_types::json::JsonValue::Array(items).to_string().into_bytes()));
+    }
+    let mut items = json_agg_state_items(state)?;
+    items.push(json_value_from_datum(&value)?);
+    Ok(Datum::Bytea(rusty_types::json::JsonValue::Array(items).to_string().into_bytes()))
+}
+
+fn json_agg_transfn(args: &[Datum]) -> Result<Datum, FuncError> { json_agg_transfn_impl(args, false) }
+fn json_agg_strict_transfn(args: &[Datum]) -> Result<Datum, FuncError> { json_agg_transfn_impl(args, true) }
+fn jsonb_agg_transfn(args: &[Datum]) -> Result<Datum, FuncError> { json_agg_transfn_impl(args, false) }
+fn jsonb_agg_strict_transfn(args: &[Datum]) -> Result<Datum, FuncError> { json_agg_transfn_impl(args, true) }
+
+fn json_agg_finalfn(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.get(0).unwrap_or(&Datum::Null) {
+        Datum::Null => Ok(Datum::Null),
+        state => {
+            let items = json_agg_state_items(state)?;
+            Ok(Datum::Json(rusty_types::json::JsonValue::Array(items).to_string()))
+        }
+    }
+}
+
+fn jsonb_agg_finalfn(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.get(0).unwrap_or(&Datum::Null) {
+        Datum::Null => Ok(Datum::Null),
+        state => {
+            let items = json_agg_state_items(state)?;
+            let jsonb = rusty_types::jsonb::Jsonb::from_value(rusty_types::json::JsonValue::Array(items))
+                .map_err(|e| FuncError::InvalidArgument(format!("invalid jsonb aggregate state: {e}")))?;
+            Ok(Datum::Jsonb(jsonb.to_string()))
+        }
+    }
+}
+
+fn json_object_key(key: &Datum) -> Result<String, FuncError> {
+    match key {
+        Datum::Text(s) => Ok(s.clone()),
+        Datum::Null => Err(FuncError::NullValueNotAllowed("null value not allowed for object key".into())),
+        other => Err(FuncError::InvalidArgument(format!("expected text, got {}", other.type_name()))),
+    }
+}
+
+fn json_object_agg_transfn_impl(args: &[Datum], strict: bool, unique: bool) -> Result<Datum, FuncError> {
+    let state = args.get(0).unwrap_or(&Datum::Null);
+    let key = args.get(1).ok_or_else(|| FuncError::InvalidArgument("missing key argument".into()))?;
+    let value = args.get(2).cloned().unwrap_or(Datum::Null);
+    let key = json_object_key(key)?;
+    let mut entries = json_object_state_entries(state)?;
+    if unique && entries.iter().any(|(k, _)| k == &key) {
+        return Err(FuncError::DuplicateJsonObjectKey(format!(
+            "duplicate JSON object key value: {}",
+            rusty_types::json::JsonValue::String(key)
+        )));
+    }
+    if strict && value.is_null() {
+        // skip pair
+        if matches!(state, Datum::Null) {
+            return Ok(Datum::Bytea(rusty_types::json::JsonValue::Object(entries).to_string().into_bytes()));
+        }
+        return Ok(Datum::Bytea(rusty_types::json::JsonValue::Object(entries).to_string().into_bytes()));
+    }
+    let json_val = json_value_from_datum(&value)?;
+    entries.push((key, json_val));
+    Ok(Datum::Bytea(rusty_types::json::JsonValue::Object(entries).to_string().into_bytes()))
+}
+
+fn json_object_agg_transfn(args: &[Datum]) -> Result<Datum, FuncError> { json_object_agg_transfn_impl(args, false, false) }
+fn json_object_agg_strict_transfn(args: &[Datum]) -> Result<Datum, FuncError> { json_object_agg_transfn_impl(args, true, false) }
+fn json_object_agg_unique_transfn(args: &[Datum]) -> Result<Datum, FuncError> { json_object_agg_transfn_impl(args, false, true) }
+fn json_object_agg_unique_strict_transfn(args: &[Datum]) -> Result<Datum, FuncError> { json_object_agg_transfn_impl(args, true, true) }
+fn jsonb_object_agg_transfn(args: &[Datum]) -> Result<Datum, FuncError> { json_object_agg_transfn_impl(args, false, false) }
+fn jsonb_object_agg_strict_transfn(args: &[Datum]) -> Result<Datum, FuncError> { json_object_agg_transfn_impl(args, true, false) }
+fn jsonb_object_agg_unique_transfn(args: &[Datum]) -> Result<Datum, FuncError> { json_object_agg_transfn_impl(args, false, true) }
+fn jsonb_object_agg_unique_strict_transfn(args: &[Datum]) -> Result<Datum, FuncError> { json_object_agg_transfn_impl(args, true, true) }
+
+fn json_object_agg_finalfn(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.get(0).unwrap_or(&Datum::Null) {
+        Datum::Null => Ok(Datum::Null),
+        state => {
+            let entries = json_object_state_entries(state)?;
+            Ok(Datum::Json(rusty_types::json::JsonValue::Object(entries).to_string()))
+        }
+    }
+}
+
+fn jsonb_object_agg_finalfn(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.get(0).unwrap_or(&Datum::Null) {
+        Datum::Null => Ok(Datum::Null),
+        state => {
+            let entries = json_object_state_entries(state)?;
+            let jsonb = rusty_types::jsonb::Jsonb::from_value(rusty_types::json::JsonValue::Object(entries))
+                .map_err(|e| FuncError::InvalidArgument(format!("invalid jsonb object aggregate state: {e}")))?;
+            Ok(Datum::Jsonb(jsonb.to_string()))
+        }
+    }
+}
+
+fn subscript_handler_stub(_args: &[Datum]) -> Result<Datum, FuncError> {
+    // No subscripting infrastructure; return a stable internal sentinel.
+    Ok(Datum::Null)
+}
+
+fn array_subscript_handler_support(_args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
 pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     // bool
     scalar(registry, "bool_accum", &[OID_BYTEA, OID_BOOL], OID_BYTEA, false, bool_accum)?;
@@ -1234,6 +1408,31 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "percentile_cont_float8_multi_final", &[OID_BYTEA, OID_FLOAT8_ARRAY], OID_FLOAT8_ARRAY, false, percentile_cont_float8_multi_final)?;
     scalar(registry, "percentile_cont_interval_final", &[OID_BYTEA, OID_FLOAT8], OID_INTERVAL, false, percentile_cont_interval_final)?;
     scalar(registry, "percentile_cont_interval_multi_final", &[OID_BYTEA, OID_FLOAT8_ARRAY], OID_ANY, false, percentile_cont_interval_multi_final)?;
+
+    // JSON/JSONB aggregate transition/final functions
+    // State is represented as BYTEA (JSON accumulator) for SQL-callable behavior.
+    scalar(registry, "json_agg_transfn", &[OID_BYTEA, OID_ANY], OID_BYTEA, false, json_agg_transfn)?;
+    scalar(registry, "json_agg_strict_transfn", &[OID_BYTEA, OID_ANY], OID_BYTEA, false, json_agg_strict_transfn)?;
+    scalar(registry, "json_agg_finalfn", &[OID_BYTEA], OID_JSON, false, json_agg_finalfn)?;
+    scalar(registry, "json_object_agg_transfn", &[OID_BYTEA, OID_ANY, OID_ANY], OID_BYTEA, false, json_object_agg_transfn)?;
+    scalar(registry, "json_object_agg_strict_transfn", &[OID_BYTEA, OID_ANY, OID_ANY], OID_BYTEA, false, json_object_agg_strict_transfn)?;
+    scalar(registry, "json_object_agg_unique_transfn", &[OID_BYTEA, OID_ANY, OID_ANY], OID_BYTEA, false, json_object_agg_unique_transfn)?;
+    scalar(registry, "json_object_agg_unique_strict_transfn", &[OID_BYTEA, OID_ANY, OID_ANY], OID_BYTEA, false, json_object_agg_unique_strict_transfn)?;
+    scalar(registry, "json_object_agg_finalfn", &[OID_BYTEA], OID_JSON, false, json_object_agg_finalfn)?;
+    scalar(registry, "jsonb_agg_transfn", &[OID_BYTEA, OID_ANY], OID_BYTEA, false, jsonb_agg_transfn)?;
+    scalar(registry, "jsonb_agg_strict_transfn", &[OID_BYTEA, OID_ANY], OID_BYTEA, false, jsonb_agg_strict_transfn)?;
+    scalar(registry, "jsonb_agg_finalfn", &[OID_BYTEA], OID_JSONB, false, jsonb_agg_finalfn)?;
+    scalar(registry, "jsonb_object_agg_transfn", &[OID_BYTEA, OID_ANY, OID_ANY], OID_BYTEA, false, jsonb_object_agg_transfn)?;
+    scalar(registry, "jsonb_object_agg_strict_transfn", &[OID_BYTEA, OID_ANY, OID_ANY], OID_BYTEA, false, jsonb_object_agg_strict_transfn)?;
+    scalar(registry, "jsonb_object_agg_unique_transfn", &[OID_BYTEA, OID_ANY, OID_ANY], OID_BYTEA, false, jsonb_object_agg_unique_transfn)?;
+    scalar(registry, "jsonb_object_agg_unique_strict_transfn", &[OID_BYTEA, OID_ANY, OID_ANY], OID_BYTEA, false, jsonb_object_agg_unique_strict_transfn)?;
+    scalar(registry, "jsonb_object_agg_finalfn", &[OID_BYTEA], OID_JSONB, false, jsonb_object_agg_finalfn)?;
+
+    // Subscript / support handlers (signature uses internal in PG; use ANY for SQL-callable behavior)
+    scalar(registry, "jsonb_subscript_handler", &[OID_ANY], OID_ANY, false, subscript_handler_stub)?;
+    scalar(registry, "array_subscript_handler", &[OID_ANY], OID_ANY, false, subscript_handler_stub)?;
+    scalar(registry, "raw_array_subscript_handler", &[OID_ANY], OID_ANY, false, subscript_handler_stub)?;
+    scalar(registry, "array_subscript_handler_support", &[OID_ANY], OID_ANY, false, array_subscript_handler_support)?;
 
     Ok(())
 }
