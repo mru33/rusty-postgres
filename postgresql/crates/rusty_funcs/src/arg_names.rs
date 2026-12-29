@@ -34,6 +34,30 @@ pub fn function_arg_names(name: &str) -> Option<&'static [&'static str]> {
         "date_part" | "date_trunc" => Some(&["field", "source"]),
         "to_char" => Some(&["timestamp", "text"]),
         "to_date" | "to_timestamp" => Some(&["text", "format"]),
+        "pg_create_physical_replication_slot" => Some(&[
+            "slot_name",
+            "immediately_reserve",
+            "temporary",
+        ]),
+        "pg_create_logical_replication_slot" => Some(&[
+            "slot_name",
+            "plugin",
+            "temporary",
+            "twophase",
+        ]),
+        "pg_copy_physical_replication_slot" => {
+            Some(&["src_slot_name", "dst_slot_name", "temporary"])
+        }
+        "pg_copy_logical_replication_slot" => Some(&[
+            "src_slot_name",
+            "dst_slot_name",
+            "temporary",
+            "plugin",
+        ]),
+        "pg_drop_replication_slot" => Some(&["name"]),
+        "pg_replication_slot_advance" => Some(&["slot_name", "upto_lsn"]),
+        "pg_logical_emit_message" => Some(&["transactional", "prefix", "content"]),
+        "pg_get_publication_tables" => Some(&["pubname"]),
         _ => None,
     }
 }

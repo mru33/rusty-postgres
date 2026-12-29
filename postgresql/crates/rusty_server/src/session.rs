@@ -597,6 +597,7 @@ pub fn run<Stream: Connection + 'static>(
         let _ = engine.rollback(&mut session.txn);
         let _ = engine.drop_temporary(session.state.backend_pid);
     }
+    rusty_funcs::replication::cleanup_temporary_slots(session.state.backend_pid);
     session
         .transactions
         .unregister_backend(session.state.backend_pid);
@@ -3774,6 +3775,9 @@ fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
         return true;
     }
     if select_uses_stat_helper(select) {
+        return true;
+    }
+    if select_uses_function(select, "pg_get_publication_tables") {
         return true;
     }
     if !select.order_by.is_empty() || select.limit.is_some() || select.offset.is_some() {

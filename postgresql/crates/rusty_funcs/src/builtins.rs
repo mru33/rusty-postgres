@@ -29,6 +29,7 @@ use crate::network;
 use crate::pattern;
 use crate::privilege;
 use crate::range;
+use crate::replication;
 use crate::registry::{OID_ANY, Registry};
 use crate::session;
 use crate::size;
@@ -88,6 +89,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     crate::stat_helpers::register(registry)?;
     large_object::register(registry)?;
     crate::trigger_funcs::register(registry)?;
+    replication::register(registry)?;
     Ok(())
 }
 

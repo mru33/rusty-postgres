@@ -21,7 +21,7 @@ use rusty_wal::Lsn;
 use crate::error::ReplicationError;
 use crate::origin::ReplicationOrigin;
 use crate::protocol::StandbyMessage;
-use crate::slot::{SlotKind, SlotStore};
+use crate::slot::{ReplicationSlot, SlotKind, SlotStore};
 use crate::subscription::SubscriptionCatalog;
 
 /// Kind of a replication slot as shown in `pg_replication_slots`.
@@ -173,28 +173,36 @@ pub fn replication_slot_rows(
     store: &SlotStore,
     retention: &WalRetention,
 ) -> Result<Vec<ReplicationSlotRow>, ReplicationError> {
-    let mut rows = Vec::new();
-    for slot in store.list()? {
-        rows.push(ReplicationSlotRow {
-            slot_name: slot.name,
-            plugin: slot.plugin,
-            slot_type: slot.kind.into(),
-            database: slot.database,
-            active_pid: slot.active_pid,
-            xmin: (slot.xmin != 0).then_some(slot.xmin),
-            catalog_xmin: (slot.catalog_xmin != 0).then_some(slot.catalog_xmin),
-            restart_lsn: slot.restart_lsn,
-            confirmed_flush_lsn: if slot.kind == SlotKind::Logical {
-                Some(slot.confirmed_flush_lsn)
-            } else {
-                None
-            },
-            wal_status: wal_status(slot.restart_lsn, retention),
-            safe_wal_size: safe_wal_size(slot.restart_lsn, retention),
-            two_phase: slot.two_phase,
-        });
+    Ok(store
+        .list()?
+        .iter()
+        .map(|slot| replication_slot_row(slot, retention))
+        .collect())
+}
+
+/// Builds one `pg_replication_slots` row from a slot.
+pub fn replication_slot_row(
+    slot: &ReplicationSlot,
+    retention: &WalRetention,
+) -> ReplicationSlotRow {
+    ReplicationSlotRow {
+        slot_name: slot.name.clone(),
+        plugin: slot.plugin.clone(),
+        slot_type: slot.kind.into(),
+        database: slot.database.clone(),
+        active_pid: slot.active_pid,
+        xmin: (slot.xmin != 0).then_some(slot.xmin),
+        catalog_xmin: (slot.catalog_xmin != 0).then_some(slot.catalog_xmin),
+        restart_lsn: slot.restart_lsn,
+        confirmed_flush_lsn: if slot.kind == SlotKind::Logical {
+            Some(slot.confirmed_flush_lsn)
+        } else {
+            None
+        },
+        wal_status: wal_status(slot.restart_lsn, retention),
+        safe_wal_size: safe_wal_size(slot.restart_lsn, retention),
+        two_phase: slot.two_phase,
     }
-    Ok(rows)
 }
 
 /// State of a WAL sender in `pg_stat_replication`.

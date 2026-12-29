@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use rusty_catalog::{
-    Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, ColumnStatistics, Oid,
-    PG_CATALOG_NAMESPACE, PG_PROC_RELATION, PG_STATISTIC_RELATION, RelKind, Relation,
-    RelationOptions,
+    Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, ColumnStatistics,
+    FIRST_NORMAL_OBJECT_ID, Oid, PG_CATALOG_NAMESPACE, PG_PROC_RELATION, PG_STATISTIC_RELATION,
+    Persistence, RelKind, Relation, RelationOptions,
 };
 use rusty_types::Datum;
 use rusty_types::catalog::{RegProc, RegType, Xid};
@@ -42,6 +42,8 @@ const PG_TIMEZONE_ABBREVS_OID: u32 = 13_423;
 const PG_CURSORS_OID: u32 = 13_424;
 const PG_HBA_FILE_RULES_OID: u32 = 13_425;
 const PG_IDENT_FILE_MAPPINGS_OID: u32 = 13_426;
+const PG_REPLICATION_SLOTS_OID: u32 = 13_427;
+const PG_PUBLICATION_TABLES_OID: u32 = 13_428;
 
 /// One column of a virtual catalog view.
 struct ViewColumn {
@@ -300,6 +302,31 @@ const PG_IDENT_FILE_MAPPINGS_COLUMNS: &[ViewColumn] = &[
     column("error", oid::OID_TEXT),
 ];
 
+const PG_REPLICATION_SLOTS_COLUMNS: &[ViewColumn] = &[
+    column("slot_name", oid::OID_NAME),
+    column("plugin", oid::OID_NAME),
+    column("slot_type", oid::OID_TEXT),
+    column("datoid", oid::OID_OID),
+    column("database", oid::OID_NAME),
+    column("temporary", oid::OID_BOOL),
+    column("active", oid::OID_BOOL),
+    column("active_pid", oid::OID_INT4),
+    column("xmin", oid::OID_XID),
+    column("catalog_xmin", oid::OID_XID),
+    column("restart_lsn", oid::OID_PG_LSN),
+    column("confirmed_flush_lsn", oid::OID_PG_LSN),
+    column("wal_status", oid::OID_TEXT),
+    column("safe_wal_size", oid::OID_INT8),
+    column("two_phase", oid::OID_BOOL),
+    column("conflicting", oid::OID_BOOL),
+];
+
+const PG_PUBLICATION_TABLES_COLUMNS: &[ViewColumn] = &[
+    column("pubname", oid::OID_NAME),
+    column("schemaname", oid::OID_NAME),
+    column("tablename", oid::OID_NAME),
+];
+
 /// PostgreSQL 18's complete set of operator names, used to pick operator
 /// function definitions out of the built-in registry.
 const PG18_OPERATOR_NAMES: &[&str] = &[
@@ -420,6 +447,16 @@ const VIEW_RELATIONS: &[ViewRelation] = &[
         oid: PG_IDENT_FILE_MAPPINGS_OID,
         name: "pg_ident_file_mappings",
         columns: PG_IDENT_FILE_MAPPINGS_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_REPLICATION_SLOTS_OID,
+        name: "pg_replication_slots",
+        columns: PG_REPLICATION_SLOTS_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_PUBLICATION_TABLES_OID,
+        name: "pg_publication_tables",
+        columns: PG_PUBLICATION_TABLES_COLUMNS,
     },
 ];
 
@@ -1348,11 +1385,131 @@ fn pg_ident_file_mappings_rows() -> Vec<Vec<Datum>> {
     rows
 }
 
+/// Rows of the publication catalogs used to expand publication tables.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PublicationSnapshot {
+    pub(crate) publications: Vec<Vec<Datum>>,
+    pub(crate) relations: Vec<Vec<Datum>>,
+    pub(crate) namespaces: Vec<Vec<Datum>>,
+}
+
+fn catalog_row_oid(row: &[Datum], index: usize) -> Option<u32> {
+    match row.get(index) {
+        Some(Datum::Oid(value)) => Some(*value),
+        Some(Datum::Int4(value)) => u32::try_from(*value).ok(),
+        Some(Datum::Int8(value)) => u32::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+fn catalog_row_text(row: &[Datum], index: usize) -> Option<String> {
+    match row.get(index) {
+        Some(Datum::Text(value)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn catalog_row_bool(row: &[Datum], index: usize) -> Option<bool> {
+    match row.get(index) {
+        Some(Datum::Bool(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+fn is_publishable_relation(relation: &Relation) -> bool {
+    matches!(relation.relkind, RelKind::Table | RelKind::PartitionedTable)
+        && !relation.is_system()
+        && relation.persistence == Persistence::Permanent
+        && relation.oid >= FIRST_NORMAL_OBJECT_ID
+}
+
+/// Expands publications, their table memberships and schema memberships into
+/// publication table rows.
+pub(crate) fn publication_tables(
+    catalog: &Catalog,
+    snapshot: &PublicationSnapshot,
+) -> Vec<rusty_funcs::replication::PublicationTableRow> {
+    let mut rows = Vec::new();
+    for publication in &snapshot.publications {
+        let Some(pubid) = catalog_row_oid(publication, 0) else {
+            continue;
+        };
+        let Some(pubname) = catalog_row_text(publication, 1) else {
+            continue;
+        };
+        let all_tables = catalog_row_bool(publication, 3).unwrap_or(false);
+        let mut relids = BTreeSet::new();
+        if all_tables {
+            for relation in catalog.relations() {
+                if is_publishable_relation(relation) {
+                    relids.insert(relation.oid.value());
+                }
+            }
+        } else {
+            for entry in &snapshot.relations {
+                if catalog_row_oid(entry, 1) == Some(pubid)
+                    && let Some(relid) = catalog_row_oid(entry, 2)
+                    && let Ok(relation) = catalog.relation_by_oid(Oid::new(relid))
+                    && is_publishable_relation(relation)
+                {
+                    relids.insert(relid);
+                }
+            }
+            for entry in &snapshot.namespaces {
+                if catalog_row_oid(entry, 1) == Some(pubid)
+                    && let Some(namespace) = catalog_row_oid(entry, 2)
+                {
+                    for relation in catalog.relations() {
+                        if relation.namespace.value() == namespace
+                            && is_publishable_relation(relation)
+                        {
+                            relids.insert(relation.oid.value());
+                        }
+                    }
+                }
+            }
+        }
+        for relid in relids {
+            let Ok(relation) = catalog.relation_by_oid(Oid::new(relid)) else {
+                continue;
+            };
+            let Some(schema) = schema_name(catalog, relation) else {
+                continue;
+            };
+            rows.push(rusty_funcs::replication::PublicationTableRow {
+                pubname: pubname.clone(),
+                schemaname: schema,
+                tablename: relation.name.clone(),
+                relid,
+            });
+        }
+    }
+    rows.sort_by(|left, right| {
+        (&left.pubname, &left.schemaname, &left.tablename, left.relid).cmp(&(
+            &right.pubname,
+            &right.schemaname,
+            &right.tablename,
+            right.relid,
+        ))
+    });
+    rows
+}
+
+/// Names of the publications in a snapshot.
+pub(crate) fn publication_names(snapshot: &PublicationSnapshot) -> BTreeSet<String> {
+    snapshot
+        .publications
+        .iter()
+        .filter_map(|row| catalog_row_text(row, 1))
+        .collect()
+}
+
 /// Generates the rows of every virtual `pg_catalog` view.
 pub(crate) fn rows(
     catalog: &Catalog,
     ddl: &DdlState,
     prepared: &rusty_txn::PreparedTransactions,
+    publications: &PublicationSnapshot,
 ) -> BTreeMap<u32, Vec<Vec<Datum>>> {
     let mut out = BTreeMap::new();
     out.insert(PG_PROC_RELATION.value(), pg_proc_rows(catalog));
@@ -1634,6 +1791,23 @@ pub(crate) fn rows(
     out.insert(
         PG_IDENT_FILE_MAPPINGS_OID,
         pg_ident_file_mappings_rows(),
+    );
+    out.insert(
+        PG_REPLICATION_SLOTS_OID,
+        rusty_funcs::replication::replication_slot_view_rows().unwrap_or_default(),
+    );
+    out.insert(
+        PG_PUBLICATION_TABLES_OID,
+        publication_tables(catalog, publications)
+            .into_iter()
+            .map(|entry| {
+                vec![
+                    Datum::Text(entry.pubname),
+                    Datum::Text(entry.schemaname),
+                    Datum::Text(entry.tablename),
+                ]
+            })
+            .collect(),
     );
     out
 }

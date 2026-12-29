@@ -140,6 +140,7 @@ mod pg_catalog_intro;
 mod privilege;
 mod range;
 mod registry;
+pub mod replication;
 mod sequence;
 mod session;
 mod session_context;

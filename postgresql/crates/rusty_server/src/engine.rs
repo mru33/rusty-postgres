@@ -1705,6 +1705,7 @@ impl Drop for SessionContextGuard {
         rusty_funcs::set_acl_provider(None);
         rusty_funcs::set_stat_helper_provider(None);
         rusty_funcs::set_txid_status_provider(None);
+        rusty_funcs::replication::set_publication_tables_provider(None);
     }
 }
 
@@ -4865,6 +4866,26 @@ impl EngineInner {
             }
         }
 
+        if statement_calls_named_function(&original_statement, "pg_get_publication_tables") {
+            let publication_snapshot = self.publication_snapshot(&snapshot, current_xid);
+            let names = crate::system_views::publication_names(&publication_snapshot);
+            let tables =
+                crate::system_views::publication_tables(&self.catalog, &publication_snapshot);
+            rusty_funcs::replication::set_publication_tables_provider(Some(Arc::new(
+                move |name: &str| {
+                    if !names.contains(name) {
+                        return None;
+                    }
+                    Some(
+                        tables
+                            .iter()
+                            .filter(|row| row.pubname == name)
+                            .cloned()
+                            .collect(),
+                    )
+                },
+            )));
+        }
         let mut result = self.run(
             &original_statement,
             &params,
@@ -4878,6 +4899,7 @@ impl EngineInner {
             &context.database,
             &mut context.command_id,
         );
+        rusty_funcs::replication::set_publication_tables_provider(None);
         if let (Some(_), Ok(outcome)) = (&event_tag, &result) {
             let tag = outcome.tag.clone();
             let fired = (|| -> Result<(), DbError> {
@@ -9194,6 +9216,25 @@ impl EngineInner {
             }
         }
         Ok(removed)
+    }
+
+    /// Reads the publication catalog rows used to expand published tables.
+    fn publication_snapshot(
+        &mut self,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> crate::system_views::PublicationSnapshot {
+        crate::system_views::PublicationSnapshot {
+            publications: self
+                .system_rows(PG_PUBLICATION_RELATION, snapshot, xid)
+                .unwrap_or_default(),
+            relations: self
+                .system_rows(PG_PUBLICATION_REL_RELATION, snapshot, xid)
+                .unwrap_or_default(),
+            namespaces: self
+                .system_rows(PG_PUBLICATION_NAMESPACE_RELATION, snapshot, xid)
+                .unwrap_or_default(),
+        }
     }
 
     /// Reads every visible row of a system catalog.
@@ -25223,10 +25264,12 @@ impl EngineInner {
             })
             .collect();
         let mut virtual_rows = self.information_schema_rows();
+        let publication_snapshot = self.publication_snapshot(snapshot, xid);
         virtual_rows.extend(crate::system_views::rows(
             &self.catalog,
             &self.ddl,
             &self.transactions.prepared,
+            &publication_snapshot,
         ));
         let check_constraints = self.collect_check_constraints();
         let domain_constraints = self.collect_domain_constraints();
@@ -27676,6 +27719,7 @@ fn static_sqlstate(code: &str) -> &'static str {
         "54000" => "54000",
         "54001" => "54001",
         "55000" => "55000",
+        "55006" => "55006",
         "55P02" => "55P02",
         "55P03" => "55P03",
         "57014" => "57014",
@@ -29611,6 +29655,25 @@ fn with_uses_sequence(with: &rusty_sql::ast::WithClause) -> bool {
         Statement::Select(select) => select_query_uses_sequence(select),
         other => statement_uses_sequence_function(other),
     })
+}
+
+/// Whether a statement calls a function with the given base name.
+fn statement_calls_named_function(statement: &Statement, target: &str) -> bool {
+    let mut probe = statement.clone();
+    let mut found = false;
+    let _ = crate::user_functions::walk_statement_mut(&mut probe, &mut |expr| {
+        if let ExprKind::Function(call) = &expr.kind
+            && call
+                .name
+                .parts
+                .last()
+                .is_some_and(|part| part.value.eq_ignore_ascii_case(target))
+        {
+            found = true;
+        }
+        Ok(())
+    });
+    found
 }
 
 /// Whether a statement in a subquery contains a sequence function call.

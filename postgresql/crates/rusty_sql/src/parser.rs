@@ -10817,6 +10817,8 @@ fn keyword_can_be_name(keyword: Keyword) -> bool {
             | Keyword::Explain
             | Keyword::Set
             | Keyword::Mode
+            | Keyword::Database
+            | Keyword::Temporary
     )
 }
 
