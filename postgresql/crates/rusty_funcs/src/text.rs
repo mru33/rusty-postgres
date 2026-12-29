@@ -791,7 +791,10 @@ fn repeat(args: &[Datum]) -> Result<Datum, FuncError> {
         .len()
         .checked_mul(count as usize)
         .filter(|total| *total <= MAX_STRING_BYTES)
-        .ok_or_else(|| FuncError::InvalidArgument("requested length too large".into()))?;
+        .ok_or_else(|| FuncError::Runtime {
+            sqlstate: "54000",
+            message: "requested length too large".into(),
+        })?;
     let mut result = String::with_capacity(total);
     for _ in 0..count {
         result.push_str(text);
@@ -842,9 +845,10 @@ fn pad(args: &[Datum], on_left: bool, fill: &str) -> Result<Datum, FuncError> {
     }
     let needed = length - chars.len();
     if needed > MAX_STRING_BYTES {
-        return Err(FuncError::InvalidArgument(
-            "requested length too large".into(),
-        ));
+        return Err(FuncError::Runtime {
+            sqlstate: "54000",
+            message: "requested length too large".into(),
+        });
     }
     let mut padding = String::with_capacity(needed);
     for index in 0..needed {

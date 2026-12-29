@@ -147,6 +147,15 @@ pub(crate) fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
     if padding > 2 || (values.len() + padding) % 4 != 0 {
         return Err("invalid base64 end sequence".to_owned());
     }
+    // PostgreSQL rejects non-zero bits in the unused tail of a padded group.
+    let trailing = match padding {
+        1 => values.last().copied().unwrap_or(0) & 0x03,
+        2 => values.last().copied().unwrap_or(0) & 0x0f,
+        _ => 0,
+    };
+    if trailing != 0 {
+        return Err("invalid base64 end sequence".to_owned());
+    }
     let mut out = Vec::with_capacity(values.len() * 3 / 4);
     for chunk in values.chunks(4) {
         let mut triple = 0_u32;

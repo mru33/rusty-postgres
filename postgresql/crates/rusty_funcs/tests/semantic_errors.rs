@@ -109,3 +109,60 @@ fn make_datetime_out_of_range_reports_datetime_field_overflow_sqlstate() {
     assert_eq!(err.sqlstate(), "22008");
     assert_eq!(err.to_string(), "time field value out of range: 25:00:00");
 }
+
+#[test]
+fn decode_base64_rejects_nonzero_padding_bits() {
+    let registry = Registry::bootstrap();
+
+    // "QR==" decodes to the same bytes as "QQ==" ("M") only if the unused
+    // low 4 padding bits are ignored; PostgreSQL rejects them.
+    let err = call_err(
+        &registry,
+        "decode",
+        &[Datum::Text("QR==".into()), Datum::Text("base64".into())],
+    );
+    assert_eq!(err.sqlstate(), "22023");
+    assert_eq!(err.to_string(), "invalid base64 end sequence");
+
+    // One padding char: the low 2 bits of the last sextet must be zero.
+    let err = call_err(
+        &registry,
+        "decode",
+        &[Datum::Text("QUJD=".into()), Datum::Text("base64".into())],
+    );
+    assert_eq!(err.sqlstate(), "22023");
+    assert_eq!(err.to_string(), "invalid base64 end sequence");
+}
+
+#[test]
+fn repeat_and_pad_report_program_limit_exceeded_sqlstate() {
+    let registry = Registry::bootstrap();
+
+    let err = call_err(&registry, "repeat", &[Datum::Text("a".into()), Datum::Int4(i32::MAX)]);
+    assert_eq!(err.sqlstate(), "54000");
+    assert_eq!(err.to_string(), "requested length too large");
+
+    let err = call_err(
+        &registry,
+        "lpad",
+        &[
+            Datum::Text("a".into()),
+            Datum::Int4(i32::MAX),
+            Datum::Text("x".into()),
+        ],
+    );
+    assert_eq!(err.sqlstate(), "54000");
+    assert_eq!(err.to_string(), "requested length too large");
+
+    let err = call_err(
+        &registry,
+        "rpad",
+        &[
+            Datum::Text("a".into()),
+            Datum::Int4(i32::MAX),
+            Datum::Text("x".into()),
+        ],
+    );
+    assert_eq!(err.sqlstate(), "54000");
+    assert_eq!(err.to_string(), "requested length too large");
+}
