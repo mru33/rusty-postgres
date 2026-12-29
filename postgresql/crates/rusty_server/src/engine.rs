@@ -866,6 +866,8 @@ pub(crate) struct EngineInner {
     /// The search_path entries from the current session, without the implicit
     /// `pg_temp` prefix, used to choose where new unqualified objects go.
     session_search_path: Vec<String>,
+    /// Reused catalog snapshot for unchanged (search_path, user, temp ns) within one catalog generation.
+    cached_catalog_snapshot: RefCell<Option<(String, String, Option<String>, Arc<Catalog>)>>,
     /// Per-session sequence values for `currval` and `lastval`.
     sequence_sessions: BTreeMap<i32, SequenceSessionState>,
     next_xid_path: PathBuf,
@@ -1304,6 +1306,7 @@ impl Engine {
             track_undo: false,
             current_xid: TransactionId::INVALID,
             session_search_path: initial_search_path,
+            cached_catalog_snapshot: RefCell::new(None),
             sequence_sessions: BTreeMap::new(),
             next_xid_path,
             relations_path,
@@ -5818,17 +5821,22 @@ impl EngineInner {
         let current_xid = context.xid.unwrap_or(TransactionId::INVALID);
         self.current_xid = current_xid;
 
-        let extras_runtime = Arc::new(Mutex::new(
-            crate::catalog_extras::CatalogExtrasRuntime::new(
-                (*catalog_snapshot).clone(),
-                (*ddl_snapshot).clone(),
-                Arc::clone(&self.commit_ts),
-            ),
-        ));
+        let extras_catalog = Arc::clone(&catalog_snapshot);
+        let extras_ddl = Arc::clone(&ddl_snapshot);
+        let extras_commit_ts = Arc::clone(&self.commit_ts);
+        let extras_runtime: Arc<std::sync::OnceLock<Mutex<crate::catalog_extras::CatalogExtrasRuntime>>> =
+            Arc::new(std::sync::OnceLock::new());
         let runtime_for_provider = Arc::clone(&extras_runtime);
         let previous_extras = rusty_funcs::set_catalog_extras_provider(Some(Arc::new(
             move |request| {
-                runtime_for_provider
+                let runtime = runtime_for_provider.get_or_init(|| {
+                    Mutex::new(crate::catalog_extras::CatalogExtrasRuntime::new(
+                        (*extras_catalog).clone(),
+                        (*extras_ddl).clone(),
+                        Arc::clone(&extras_commit_ts),
+                    ))
+                });
+                runtime
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .evaluate(request)
@@ -5917,9 +5925,14 @@ impl EngineInner {
         rusty_funcs::set_catalog_extras_provider(previous_extras);
         rusty_funcs::replication::set_publication_tables_provider(None);
         let mutations = extras_runtime
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take_mutations();
+            .get()
+            .map(|runtime| {
+                runtime
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take_mutations()
+            })
+            .unwrap_or_default();
         if result.is_ok()
             && !mutations.is_empty()
             && let Err(error) = self.apply_catalog_extras_mutations(
@@ -7419,8 +7432,21 @@ impl EngineInner {
         let temp_namespace = self.temp_namespaces.get(&session.backend_pid).cloned();
         let raw = session
             .setting("search_path")
-            .unwrap_or("\"$user\", public");
-        let mut entries = parse_search_path_guc(raw, &session.user, temp_namespace.as_deref());
+            .unwrap_or("\"$user\", public")
+            .to_owned();
+        if let Some((cached_raw, cached_user, cached_temp, cached)) =
+            self.cached_catalog_snapshot.borrow().as_ref()
+        {
+            if cached_raw == &raw && cached_user == &session.user && cached_temp == &temp_namespace {
+                let catalog = Arc::clone(cached);
+                let resolver_catalog = Arc::clone(&catalog);
+                rusty_funcs::set_relation_oid_resolver(Some(Arc::new(move |name: &str| {
+                    relation_oid_in_catalog(&resolver_catalog, name)
+                })));
+                return catalog;
+            }
+        }
+        let mut entries = parse_search_path_guc(&raw, &session.user, temp_namespace.as_deref());
         // Keep only schemas that exist, like PostgreSQL's lookup path.
         entries.retain(|entry| self.catalog.namespace(entry).is_ok());
         let mut effective = Vec::with_capacity(entries.len() + 1);
@@ -7444,6 +7470,8 @@ impl EngineInner {
             .filter(|entry| temp_namespace.as_deref() != Some(entry.as_str()))
             .collect();
         let catalog = Arc::new(self.catalog.clone());
+        *self.cached_catalog_snapshot.borrow_mut() =
+            Some((raw, session.user.clone(), temp_namespace, Arc::clone(&catalog)));
         let resolver_catalog = Arc::clone(&catalog);
         rusty_funcs::set_relation_oid_resolver(Some(Arc::new(move |name: &str| {
             relation_oid_in_catalog(&resolver_catalog, name)
@@ -11307,6 +11335,7 @@ impl EngineInner {
     fn invalidate_plan_cache(&self) {
         self.plan_cache.borrow_mut().clear();
         *self.virtual_rows_cache.borrow_mut() = None;
+        *self.cached_catalog_snapshot.borrow_mut() = None;
     }
 
     /// Number of plans currently in the plan cache.
@@ -26901,6 +26930,7 @@ impl EngineInner {
             track_undo: false,
             current_xid: TransactionId::INVALID,
             session_search_path: Vec::new(),
+            cached_catalog_snapshot: RefCell::new(None),
             sequence_sessions: BTreeMap::new(),
             next_xid_path: PathBuf::new(),
             relations_path: PathBuf::new(),
