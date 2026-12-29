@@ -117,10 +117,8 @@ impl fmt::Display for ParsedArray {
             }
             f.write_str("=")?;
         }
-        let mut output = String::new();
         let mut elements = self.elements.iter();
-        write_literal(&mut output, &self.dimensions, &mut elements);
-        f.write_str(&output)
+        write_literal(f, &self.dimensions, &mut elements)
     }
 }
 
@@ -207,8 +205,14 @@ where
 /// Formats nested [`Datum`] values as a PostgreSQL array literal.
 pub fn format(values: &[Datum]) -> String {
     let mut output = String::new();
-    write_datum_array(&mut output, values);
+    // Writing to String via fmt::Write is infallible.
+    let _ = write_datum_array(&mut output, values);
     output
+}
+
+/// Writes nested [`Datum`] values as a PostgreSQL array literal into `f`.
+pub fn fmt_into(f: &mut fmt::Formatter<'_>, values: &[Datum]) -> fmt::Result {
+    write_datum_array(f, values)
 }
 
 /// A parsed array element or nested array.
@@ -420,63 +424,66 @@ where
 }
 
 /// Writes a nested datum array literal.
-fn write_datum_array(output: &mut String, values: &[Datum]) {
-    output.push('{');
+fn write_datum_array(output: &mut impl fmt::Write, values: &[Datum]) -> fmt::Result {
+    output.write_char('{')?;
     for (index, value) in values.iter().enumerate() {
         if index != 0 {
-            output.push(',');
+            output.write_char(',')?;
         }
         match value {
-            Datum::Array(items) => write_datum_array(output, items),
-            Datum::Null => output.push_str("NULL"),
-            other => write_quoted_element(output, &other.to_string()),
+            Datum::Array(items) => write_datum_array(output, items)?,
+            Datum::Null => output.write_str("NULL")?,
+            other => {
+                let text = other.to_string();
+                write_quoted_element(output, &text)?;
+            }
         }
     }
-    output.push('}');
+    output.write_char('}')
 }
 
 /// Writes a literal from dimensions and flat elements.
 fn write_literal(
-    output: &mut String,
+    output: &mut impl fmt::Write,
     dimensions: &[ArrayDimension],
     elements: &mut std::slice::Iter<'_, Option<String>>,
-) {
-    output.push('{');
+) -> fmt::Result {
+    output.write_char('{')?;
     let Some(dimension) = dimensions.first() else {
-        output.push('}');
-        return;
+        output.write_char('}')?;
+        return Ok(());
     };
     let length = dimension.length();
     for index in 0..length {
         if index != 0 {
-            output.push(',');
+            output.write_char(',')?;
         }
         if dimensions.len() == 1 {
             match elements.next() {
-                Some(Some(text)) => write_quoted_element(output, text),
-                Some(None) => output.push_str("NULL"),
+                Some(Some(text)) => write_quoted_element(output, text)?,
+                Some(None) => output.write_str("NULL")?,
                 None => {}
             }
         } else {
-            write_literal(output, &dimensions[1..], elements);
+            write_literal(output, &dimensions[1..], elements)?;
         }
     }
-    output.push('}');
+    output.write_char('}')
 }
 
 /// Writes an element, quoting and escaping it when necessary.
-fn write_quoted_element(output: &mut String, text: &str) {
+fn write_quoted_element(output: &mut impl fmt::Write, text: &str) -> fmt::Result {
     if needs_quotes(text) {
-        output.push('"');
+        output.write_char('"')?;
         for character in text.chars() {
             if character == '"' || character == '\\' {
-                output.push('\\');
+                output.write_char('\\')?;
             }
-            output.push(character);
+            output.write_char(character)?;
         }
-        output.push('"');
+        output.write_char('"')
     } else {
-        output.push_str(text);
+        output.write_str(text)
     }
 }
 

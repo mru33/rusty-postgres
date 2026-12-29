@@ -359,8 +359,8 @@ impl fmt::Display for Datum {
             Self::Int4(value) => write!(f, "{value}"),
             Self::Int8(value) => write!(f, "{value}"),
             Self::Oid(value) => write!(f, "{value}"),
-            Self::Float4(value) => f.write_str(&format_float(f64::from(*value), true)),
-            Self::Float8(value) => f.write_str(&format_float(*value, false)),
+            Self::Float4(value) => format_float(f, f64::from(*value), true),
+            Self::Float8(value) => format_float(f, *value, false),
             Self::Numeric(value) => write!(f, "{value}"),
             Self::Text(value) => f.write_str(value),
             Self::Bytea(value) => {
@@ -382,7 +382,7 @@ impl fmt::Display for Datum {
                 Err(_) => f.write_str(value),
             },
             Self::JsonPath(value) => write!(f, "{value}"),
-            Self::Array(values) => f.write_str(&array::format(values)),
+            Self::Array(values) => array::fmt_into(f, values),
             Self::Range(value) => write!(f, "{value}"),
             Self::Multirange(value) => write!(f, "{value}"),
             Self::Uuid(value) => write!(f, "{value}"),
@@ -420,20 +420,20 @@ impl fmt::Display for Datum {
 }
 
 /// Formats a floating-point value the way PostgreSQL's output functions do.
-fn format_float(value: f64, single_precision: bool) -> String {
+fn format_float(f: &mut fmt::Formatter<'_>, value: f64, single_precision: bool) -> fmt::Result {
     if value.is_nan() {
-        return "NaN".to_owned();
+        return f.write_str("NaN");
     }
     if value.is_infinite() {
-        return if value.is_sign_negative() {
-            "-Infinity".to_owned()
+        return f.write_str(if value.is_sign_negative() {
+            "-Infinity"
         } else {
-            "Infinity".to_owned()
-        };
+            "Infinity"
+        });
     }
     if single_precision {
-        (value as f32).to_string()
+        write!(f, "{}", value as f32)
     } else {
-        value.to_string()
+        write!(f, "{value}")
     }
 }
