@@ -122,4 +122,27 @@ Performance parity is tracked separately from functional parity. `rusty-postgres
 | Storage / WAL | Heap and columnar storage, heap WAL replay, columnar WAL snapshots, buffer pool, checkpoints, MVCC vacuum. | Not tuned to PostgreSQL page/buffer/WAL behavior; write amplification and recovery/perf not benchmarked at PostgreSQL scale. |
 | Indexes | B-tree, hash, GIN, and BRIN access methods are implemented with maintenance/restart coverage. | No GiST/SP-GiST/bloom/opclass breadth, no index-only scan/skip-scan parity, limited optimizer integration. |
 | Concurrency | MVCC, row locks, shared lock manager, background autovacuum, basic stats. | Lock/SSI coverage and contention behavior are not PostgreSQL-equivalent; no performance validation under concurrent workloads. |
-| Benchmarks | `rusty_bench` and `no_rust/` reference environment exist. | No published reproducible PostgreSQL-vs-rusty benchmark suite/results in this README yet. |
+| Benchmarks | `rusty_bench` and `scripts/perf_bench.py` provide reproducible local micro-benchmarks; `no_rust/` is the stock PostgreSQL reference environment. | No published side-by-side PostgreSQL 18 vs rusty-postgres benchmark suite/results yet (numbers below are rusty-only). |
+
+### Reproducible local baseline (rusty-postgres only)
+
+Command (debug build, shared target):
+
+```sh
+CARGO_TARGET_DIR="$HOME/rusty_postgres/verify-target" CARGO_INCREMENTAL=0 \
+  flock /tmp/opencode/build.lock cargo build -p rusty_server -p rusty_initdb --bins
+CARGO_TARGET_DIR="$HOME/rusty_postgres/verify-target" python3 scripts/perf_bench.py --rows 1000 --point-selects 200
+```
+
+Measured on 2026-12-29 (local dev machine, debug/unoptimized `postgres`+`initdb` binaries, single client, heap table, fresh `initdb` data dir):
+
+| Workload | Result |
+|---|---:|
+| `initdb` | 277 ms |
+| Server startup to ready (`SELECT 1`) | 319 ms |
+| Insert batch (1,000 rows, single multi-row `INSERT`) | 698 ms total (1,433 rows/s) |
+| Point selects by PK (200 queries) | 269 ms avg latency (3.7 q/s, 53.86 s total) |
+| Seq scan aggregate (`count(*)`, `sum(v)` over 1,000 rows, 5 iters) | 99.9 ms avg (10.0 q/s) |
+| Join aggregate (`bench_items` ⋈ `bench_groups`, 1,000 rows, 5 iters) | 100.5 ms avg (9.9 q/s) |
+
+These numbers are a reproducible rusty-postgres baseline, not a PostgreSQL comparison. They were taken with an unoptimized debug build; release/profiled numbers and a side-by-side PostgreSQL 18 run belong in a future benchmark report.
