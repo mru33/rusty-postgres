@@ -864,7 +864,7 @@ fn make_date_time_and_timestamp() {
             "make_date",
             &[Datum::Int4(2024), Datum::Int4(2), Datum::Int4(30)]
         ),
-        FuncError::InvalidArgument(_)
+        FuncError::DateTimeFieldOutOfRange(_)
     ));
     assert_eq!(
         call(
@@ -880,7 +880,7 @@ fn make_date_time_and_timestamp() {
             "make_time",
             &[Datum::Int4(25), Datum::Int4(0), Datum::Float8(0.0)]
         ),
-        FuncError::InvalidArgument(_)
+        FuncError::DateTimeFieldOutOfRange(_)
     ));
     assert_eq!(
         call(

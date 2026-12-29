@@ -536,10 +536,10 @@ fn pi_sign_and_scale() {
         call(&registry, "sign", &[Datum::Float8(3.5)]),
         Datum::Float8(1.0)
     );
-    assert_eq!(
-        call(&registry, "sign", &[Datum::Float8(f64::NAN)]),
-        Datum::Float8(0.0)
-    );
+    match call(&registry, "sign", &[Datum::Float8(f64::NAN)]) {
+        Datum::Float8(value) => assert!(value.is_nan()),
+        other => panic!("expected float8 NaN, got {other:?}"),
+    }
     assert_eq!(call(&registry, "sign", &[numeric("-2.5")]), numeric("-1"));
     assert_eq!(call(&registry, "sign", &[numeric("0")]), numeric("0"));
     assert_eq!(call(&registry, "sign", &[numeric("2.5")]), numeric("1"));
