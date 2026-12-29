@@ -156,6 +156,7 @@ mod sha2;
 mod size;
 mod stat_funcs;
 mod stat_helpers;
+mod support;
 pub mod stats;
 mod text;
 mod textsearch;

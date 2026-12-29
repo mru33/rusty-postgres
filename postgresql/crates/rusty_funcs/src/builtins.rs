@@ -91,6 +91,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     advisory::register(registry)?;
     aggregate::register(registry)?;
     crate::aggregate_support::register(registry)?;
+    crate::support::register(registry)?;
     register_windows(registry)?;
     crate::sequence::register(registry)?;
     stat_funcs::register(registry)?;
