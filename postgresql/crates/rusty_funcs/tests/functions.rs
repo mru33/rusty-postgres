@@ -669,14 +669,16 @@ fn text_split_part() {
         ),
         text("c")
     );
-    assert_eq!(
-        call(
-            &registry,
-            "split_part",
-            &[text("a,b,c"), text(","), Datum::Int4(0)]
-        ),
-        text("")
+    let err = call_err(
+        &registry,
+        "split_part",
+        &[text("a,b,c"), text(","), Datum::Int4(0)],
     );
+    assert_eq!(
+        err,
+        FuncError::InvalidArgument("field position must not be zero".into())
+    );
+    assert_eq!(err.sqlstate(), "22023");
     assert_eq!(
         call(
             &registry,
