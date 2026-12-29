@@ -26206,6 +26206,7 @@ impl EngineInner {
             clog: Arc::new(Clog::in_memory()),
             next_xid: TransactionId::INVALID,
             last_committed_xact: None,
+            commit_ts: Arc::clone(&source.commit_ts),
             active: BTreeSet::new(),
             temporary: BTreeMap::new(),
             temp_namespaces: BTreeMap::new(),
