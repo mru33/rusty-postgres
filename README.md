@@ -82,23 +82,6 @@ Performance parity is a goal, not current reality. Numbers below are from a loca
 
 **Measurement setup (2026-12-29):** Linux 6.18 (WSL2) x86_64, AMD Ryzen 7 PRO 8840HS (16 logical CPUs), rustc 1.100.1, debug binaries (`CARGO_TARGET_DIR=$HOME/rusty_postgres/verify-target`, `CARGO_INCREMENTAL=0`), single client, fresh `initdb` data dir per run, heap tables.
 
-### Measured local baseline (rusty-postgres only)
-
-```sh
-RUSTY_POSTGRES_BIN="$HOME/rusty_postgres/verify-target/debug/postgres" \
-RUSTY_INITDB_BIN="$HOME/rusty_postgres/verify-target/debug/initdb" \
-python3 scripts/perf_bench.py --rows 1000 --point-selects 200
-```
-
-| Workload | rusty-postgres (debug) |
-|---|---:|
-| `initdb` | 316 ms |
-| Server startup to ready (`SELECT 1`) | 368 ms |
-| Insert batch (1,000 rows, single multi-row `INSERT`) | 683 ms (1,465 rows/s) |
-| Point selects by PK (200 queries) | 263 ms avg (3.8 q/s) |
-| Seq scan aggregate (1,000 rows, 5 iters) | 120 ms avg (8.3 q/s) |
-| Join aggregate (1,000 rows, 5 iters) | 120 ms avg (8.3 q/s) |
-
 ### Side-by-side with PostgreSQL (Docker baseline)
 
 `no_rust/` is gitignored and holds local Docker baseline state only.
