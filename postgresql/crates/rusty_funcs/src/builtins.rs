@@ -11,6 +11,7 @@ use crate::brin;
 use crate::btree;
 use crate::catalog;
 use crate::compare;
+use crate::in_range;
 use crate::datetime;
 use crate::encoding;
 use crate::error::FuncError;
@@ -55,6 +56,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     file_funcs::register(registry)?;
     pattern::register(registry)?;
     compare::register(registry)?;
+    in_range::register(registry)?;
     btree::register(registry)?;
     brin::register(registry)?;
     datetime::register(registry)?;

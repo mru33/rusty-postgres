@@ -10,7 +10,7 @@ use rusty_types::datum::Datum;
 use rusty_types::oid::{
     OID_BOOL, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT4_ARRAY, OID_INT8, OID_NAME,
     OID_NAME_ARRAY, OID_OID, OID_REGCLASS, OID_REGCLASS_ARRAY, OID_REGNAMESPACE, OID_REGPROC, OID_REGPROCEDURE, OID_TEXT,
-    OID_VOID, OID_XID8,
+    OID_TID, OID_VOID, OID_XID, OID_XID8,
 };
 
 use crate::error::FuncError;
@@ -516,6 +516,39 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             Implementation::Scalar(pg_partition_ancestors),
         )?;
     }
+
+    // currtid2(text, tid) -> tid
+    registry.register_builtin(
+        "currtid2",
+        &[OID_TEXT, OID_TID],
+        OID_TID,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(currtid2),
+    )?;
+    // Accept text second arg for convenience where tid literal cast is unavailable.
+    registry.register_builtin(
+        "currtid2",
+        &[OID_TEXT, OID_TEXT],
+        OID_TID,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(currtid2),
+    )?;
+
+    // pg_get_multixact_members(xid) -> setof record (empty when no multixact subsystem)
+    registry.register_builtin(
+        "pg_get_multixact_members",
+        &[OID_XID],
+        OID_TEXT_ARRAY,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        false,
+        Implementation::Scalar(pg_get_multixact_members),
+    )?;
+
 
     // Sequence/relation/default helpers without catalog or storage access.
     for args in RELATION_SIGNATURES {
@@ -1337,4 +1370,42 @@ fn pg_partition_root(args: &[Datum]) -> Result<Datum, FuncError> {
 fn pg_partition_ancestors(args: &[Datum]) -> Result<Datum, FuncError> {
     let oid = relation_oid_arg(args, 0)?;
     Ok(Datum::Array(vec![Datum::Oid(oid)]))
+}
+
+/// `currtid2(relation text, tid tid) -> tid`.
+///
+/// Returns the latest version's TID for a tuple. This engine has no HOT
+/// chain / heap-version visibility in the function layer, so we return the
+/// input TID unchanged when the relation argument is present. This matches
+/// PostgreSQL's behavior when the tuple has no newer version.
+fn currtid2(args: &[Datum]) -> Result<Datum, FuncError> {
+    // relation name argument (text) - accept but no catalog lookup available here.
+    match args.first() {
+        Some(Datum::Text(_)) => {}
+        Some(other) => return Err(wrong_type("text", Some(other))),
+        None => return Err(wrong_type("text", None)),
+    }
+    match args.get(1) {
+        Some(Datum::Tid(tid)) => Ok(Datum::Tid(*tid)),
+        Some(Datum::Text(text)) => {
+            let tid = rusty_types::catalog::Tid::parse(text)
+                .map_err(|e| FuncError::InvalidArgument(e.to_string()))?;
+            Ok(Datum::Tid(tid))
+        }
+        other => Err(wrong_type("tid", other)),
+    }
+}
+
+/// `pg_get_multixact_members(multixid xid) -> setof record`.
+///
+/// No multixact subsystem exists in this engine, so this returns an empty set.
+fn pg_get_multixact_members(args: &[Datum]) -> Result<Datum, FuncError> {
+    // validate argument type
+    match args.first() {
+        Some(Datum::Xid(_)) | Some(Datum::Int4(_)) | Some(Datum::Int8(_)) => {}
+        Some(Datum::Null) => return Ok(Datum::Null),
+        Some(other) => return Err(wrong_type("xid", Some(other))),
+        None => return Err(wrong_type("xid", None)),
+    }
+    Ok(Datum::Array(Vec::new()))
 }

@@ -118,6 +118,7 @@ mod catalog;
 pub mod catalog_extras;
 mod codec;
 mod compare;
+mod in_range;
 mod datetime;
 mod encoding;
 mod error;
