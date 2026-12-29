@@ -748,14 +748,16 @@ fn find_position(haystack: &str, needle: &str) -> Result<Datum, FuncError> {
 
 /// `split_part(text, delimiter, field)`.
 ///
-/// Fields are 1-based; a negative field counts from the end and zero returns
-/// the empty string.
+/// Fields are 1-based; a negative field counts from the end. PostgreSQL
+/// rejects a zero field position.
 fn split_part(args: &[Datum]) -> Result<Datum, FuncError> {
     let text = text_arg(args, 0)?;
     let delimiter = text_arg(args, 1)?;
     let field = int_arg(args, 2)?;
     if field == 0 {
-        return Ok(Datum::Text(String::new()));
+        return Err(FuncError::InvalidArgument(
+            "field position must not be zero".into(),
+        ));
     }
     if delimiter.is_empty() {
         return Ok(Datum::Text(if field == 1 || field == -1 {
