@@ -109,3 +109,17 @@ Recent parity additions: planner/support function names (`array_append_support`,
 - **Function parity is measured by registered name surface.** It does not yet measure full overload/signature, collation, type-coercion, or edge-case compatibility.
 - **Extra registered names** (such as syntax operators and compatibility aliases) are shown separately instead of being counted as PostgreSQL matches.
 - **Direct comparison is test-backed.** Where we claim behavior, it is backed by e2e tests; gaps remain in catalog completeness, planner/executor semantics, SQLSTATE/detail parity, protocol edge cases, and real-client/pg_dump coverage.
+
+## Performance parity
+
+Performance parity is tracked separately from functional parity. `rusty-postgres` is not yet benchmarked as PostgreSQL-equivalent.
+
+| Area | Current state | Gap vs PostgreSQL 18 |
+|---|---|---|
+| Planner statistics | `ANALYZE`/`VACUUM ANALYZE` collect and persist stats; planner uses MCV/distinct/range/null/selectivity inputs for scans/joins. | Not all PostgreSQL stats kinds/planner heuristics are modeled; no automatic `autoanalyze` feedback loop beyond basic autovacuum wiring. |
+| Plan caching | Repeated SELECTs use a bounded engine plan cache, invalidated on writes/DDL/SET. | No PostgreSQL-style generic/custom plan selection, no prepared-plan cache persistence. |
+| Execution | Vectorized batch executor with hash join/aggregate, sort, nested loop, window support, and basic plan nodes. | No JIT, no mature parallel workers, limited operator/vectorization coverage, limited cost-based plan choices. |
+| Storage / WAL | Heap and columnar storage, heap WAL replay, columnar WAL snapshots, buffer pool, checkpoints, MVCC vacuum. | Not tuned to PostgreSQL page/buffer/WAL behavior; write amplification and recovery/perf not benchmarked at PostgreSQL scale. |
+| Indexes | B-tree, hash, GIN, and BRIN access methods are implemented with maintenance/restart coverage. | No GiST/SP-GiST/bloom/opclass breadth, no index-only scan/skip-scan parity, limited optimizer integration. |
+| Concurrency | MVCC, row locks, shared lock manager, background autovacuum, basic stats. | Lock/SSI coverage and contention behavior are not PostgreSQL-equivalent; no performance validation under concurrent workloads. |
+| Benchmarks | `rusty_bench` and `no_rust/` reference environment exist. | No published reproducible PostgreSQL-vs-rusty benchmark suite/results in this README yet. |
