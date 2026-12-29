@@ -475,7 +475,7 @@ fn small_system_info_functions() {
         ),
         Datum::Bool(true)
     );
-    assert_eq!(call(&registry, "inet_client_port", &[]), Datum::Int4(0));
+    assert_eq!(call(&registry, "inet_client_port", &[]), Datum::Null);
     assert_eq!(
         call(&registry, "brin_summarize_new_values", &[Datum::Oid(16384)]),
         Datum::Int4(0)

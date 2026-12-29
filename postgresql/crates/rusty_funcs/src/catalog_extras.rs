@@ -307,6 +307,45 @@ pub enum CatalogExtrasRequest {
         /// Access method or operator class OID.
         oid: u32,
     },
+    /// `row_security_active(relation)`.
+    RowSecurityActive {
+        /// Relation OID.
+        relation_oid: u32,
+    },
+    /// `brin_summarize_new_values(relation)`.
+    BrinSummarizeNewValues {
+        /// Relation OID.
+        relation_oid: u32,
+    },
+    /// `brin_summarize_range(relation, block)`.
+    BrinSummarizeRange {
+        /// Relation OID.
+        relation_oid: u32,
+        /// Heap block number.
+        block_number: i64,
+    },
+    /// `brin_desummarize_range(relation, block)`.
+    BrinDesummarizeRange {
+        /// Relation OID.
+        relation_oid: u32,
+        /// Heap block number.
+        block_number: i64,
+    },
+    /// `gin_clean_pending_list(index)`.
+    GinCleanPendingList {
+        /// GIN index relation OID.
+        relation_oid: u32,
+    },
+    /// `pg_get_function_sqlbody(function_oid)`.
+    GetFunctionSqlBody {
+        /// Function OID.
+        function_oid: u32,
+    },
+    /// `pg_get_partition_constraintdef(relation_oid)`.
+    GetPartitionConstraintDef {
+        /// Relation OID.
+        relation_oid: u32,
+    },
 }
 
 /// Callback evaluating one [`CatalogExtrasRequest`] against live server state.
@@ -357,6 +396,101 @@ fn dispatch(request: CatalogExtrasRequest, fallback: Datum) -> Result<Datum, Fun
         Some(provider) => provider(&request),
         None => Ok(fallback),
     }
+}
+
+/// Provider for index-maintenance requests that need mutable engine state.
+///
+/// This is a thread-local, non-`Send` callback installed by the engine while
+/// evaluating a statement on the engine thread.
+pub type IndexMaintenanceProvider = std::rc::Rc<dyn Fn(&CatalogExtrasRequest) -> Result<Datum, FuncError>>;
+
+thread_local! {
+    /// Per-thread index-maintenance provider installed by the engine.
+    static INDEX_MAINTENANCE_PROVIDER: RefCell<Option<IndexMaintenanceProvider>> =
+        const { RefCell::new(None) };
+}
+
+/// Installs the index-maintenance provider for the current thread.
+pub fn set_index_maintenance_provider(
+    provider: Option<IndexMaintenanceProvider>,
+) -> Option<IndexMaintenanceProvider> {
+    INDEX_MAINTENANCE_PROVIDER.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), provider))
+}
+
+fn dispatch_index(request: CatalogExtrasRequest, fallback: Datum) -> Result<Datum, FuncError> {
+    if let Some(provider) = INDEX_MAINTENANCE_PROVIDER.with(|slot| slot.borrow().clone()) {
+        return provider(&request);
+    }
+    // Fall back to the regular catalog extras provider (returns NULL/default).
+    dispatch(request, fallback)
+}
+
+/// Returns whether row-level security is active for `relation_oid`.
+pub fn row_security_active_relation(relation_oid: u32) -> Result<Datum, FuncError> {
+    dispatch(
+        CatalogExtrasRequest::RowSecurityActive { relation_oid },
+        Datum::Bool(false),
+    )
+}
+
+/// Summarizes new BRIN ranges for `relation_oid`.
+pub fn brin_summarize_new_values_relation(relation_oid: u32) -> Result<Datum, FuncError> {
+    dispatch_index(
+        CatalogExtrasRequest::BrinSummarizeNewValues { relation_oid },
+        Datum::Int4(0),
+    )
+}
+
+/// Summarizes the BRIN range containing `block_number`.
+pub fn brin_summarize_range_relation(
+    relation_oid: u32,
+    block_number: i64,
+) -> Result<Datum, FuncError> {
+    dispatch_index(
+        CatalogExtrasRequest::BrinSummarizeRange {
+            relation_oid,
+            block_number,
+        },
+        Datum::Int8(0),
+    )
+}
+
+/// Desummarizes the BRIN range containing `block_number`.
+pub fn brin_desummarize_range_relation(
+    relation_oid: u32,
+    block_number: i64,
+) -> Result<Datum, FuncError> {
+    dispatch_index(
+        CatalogExtrasRequest::BrinDesummarizeRange {
+            relation_oid,
+            block_number,
+        },
+        Datum::Bool(false),
+    )
+}
+
+/// Cleans the GIN pending list for `relation_oid`.
+pub fn gin_clean_pending_list_relation(relation_oid: u32) -> Result<Datum, FuncError> {
+    dispatch_index(
+        CatalogExtrasRequest::GinCleanPendingList { relation_oid },
+        Datum::Int8(0),
+    )
+}
+
+/// Returns the SQL body of `function_oid` when available.
+pub fn pg_get_function_sqlbody_oid(function_oid: u32) -> Result<Datum, FuncError> {
+    dispatch(
+        CatalogExtrasRequest::GetFunctionSqlBody { function_oid },
+        Datum::Null,
+    )
+}
+
+/// Returns the partition constraint expression for `relation_oid`.
+pub fn pg_get_partition_constraintdef_oid(relation_oid: u32) -> Result<Datum, FuncError> {
+    dispatch(
+        CatalogExtrasRequest::GetPartitionConstraintDef { relation_oid },
+        Datum::Null,
+    )
 }
 
 /// An empty `text[]` result.

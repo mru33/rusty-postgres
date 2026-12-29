@@ -71,6 +71,12 @@ pub struct ConnectionInfo {
     pub local: bool,
     /// The TCP peer address, absent for Unix sockets.
     pub address: Option<IpAddr>,
+    /// The TCP peer port, absent for Unix sockets.
+    pub client_port: Option<i32>,
+    /// The TCP local (server) address, absent for Unix sockets.
+    pub server_address: Option<IpAddr>,
+    /// The TCP local (server) port, absent for Unix sockets.
+    pub server_port: Option<i32>,
 }
 
 /// A byte stream that can be moved to a connection thread.
@@ -526,6 +532,10 @@ pub fn run<Stream: Connection + 'static>(
         pending_notifications: Arc::new(Mutex::new(Vec::new())),
         listening_channels: BTreeSet::new(),
         notify_tx: notification_tx,
+        client_addr: info.address.map(|addr| addr.to_string()),
+        client_port: info.client_port,
+        server_addr: info.server_address.map(|addr| addr.to_string()),
+        server_port: info.server_port,
     };
 
     loop {
@@ -1224,6 +1234,14 @@ struct Session {
     /// Queue to the per-connection notification writer thread, absent when
     /// the transport cannot be cloned (TLS).
     notify_tx: Option<Sender<Notification>>,
+    /// TCP client address, absent for Unix sockets.
+    client_addr: Option<String>,
+    /// TCP client port, absent for Unix sockets.
+    client_port: Option<i32>,
+    /// TCP server address, absent for Unix sockets.
+    server_addr: Option<String>,
+    /// TCP server port, absent for Unix sockets.
+    server_port: Option<i32>,
 }
 
 impl Session {
@@ -3031,6 +3049,10 @@ impl Session {
             setting_details,
             prepared_statements,
             cursors,
+            server_addr: self.server_addr.clone(),
+            server_port: self.server_port,
+            client_addr: self.client_addr.clone(),
+            client_port: self.client_port,
         }
     }
 

@@ -1211,6 +1211,113 @@ impl BrinIndex {
 }
 
 impl BrinIndex {
+    /// Returns whether `range` currently has a summary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] on I/O or corruption.
+    pub fn is_range_summarized(&mut self, range: u32) -> Result<bool, IndexError> {
+        if range >= self.meta.range_count {
+            return Ok(false);
+        }
+        Ok(self.revmap_get(range)? != INVALID_BLOCK)
+    }
+
+    /// Summarizes a single heap block range from the provided values.
+    ///
+    /// Each entry is `(heap_block, optional_key)` and must belong to `range`.
+    /// Returns `Ok(true)` when a summary was created, or `Ok(false)` when the
+    /// range was already summarized.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] on I/O, corruption, or invalid input.
+    pub fn summarize_range(
+        &mut self,
+        range: u32,
+        values: &[(u32, Option<Vec<u8>>)],
+    ) -> Result<bool, IndexError> {
+        for (block, key) in values {
+            if *block / self.meta.pages_per_range != range {
+                return Err(IndexError::Corrupt(format!(
+                    "heap block {block} does not belong to BRIN range {range}"
+                )));
+            }
+            if let Some(key) = key {
+                Self::check_key(key)?;
+            }
+        }
+        self.ensure_range(range)?;
+        let existing = self.revmap_get(range)?;
+        if existing != INVALID_BLOCK {
+            return Ok(false);
+        }
+        let block = self.ensure_summary(range)?;
+        let mut summary = RangeSummary::empty();
+        for (_, key) in values {
+            summary.add(key.as_deref());
+        }
+        let mut page = Page::new();
+        let mut header = BrinPageHeader::new(BrinPageKind::Summary);
+        header.index = range;
+        header.count = 1;
+        write_page(&mut page, &header, &[summary.encode()])?;
+        self.store.write(block, &mut page)?;
+        self.meta.ntuples = self
+            .meta
+            .ntuples
+            .checked_add(values.len() as u64)
+            .ok_or_else(|| IndexError::Corrupt("BRIN total count overflow".into()))?;
+        write_meta(&mut self.store, &self.meta)?;
+        Ok(true)
+    }
+
+    /// Removes the summary for `range`.
+    ///
+    /// Returns `Ok(true)` when a summary existed and was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] on I/O or corruption.
+    pub fn desummarize_range(&mut self, range: u32) -> Result<bool, IndexError> {
+        if range >= self.meta.range_count {
+            return Ok(false);
+        }
+        let block = self.revmap_get(range)?;
+        if block == INVALID_BLOCK {
+            return Ok(false);
+        }
+        // Read summary count so we can adjust ntuples.
+        let page = self.store.read(block)?;
+        let header = read_header(&page)?;
+        if header.kind != BrinPageKind::Summary || header.index != range || header.count != 1 {
+            return Err(IndexError::Corrupt(format!(
+                "block {block} is not the summary for BRIN range {range}"
+            )));
+        }
+        let items = read_items(&page)?;
+        if items.len() != 1 {
+            return Err(IndexError::Corrupt(format!(
+                "BRIN summary page {block} has {} items",
+                items.len()
+            )));
+        }
+        let summary = RangeSummary::decode(&items[0])?;
+        let count = summary
+            .value_count
+            .checked_add(summary.null_count)
+            .ok_or_else(|| IndexError::Corrupt("BRIN summary count overflow".into()))?;
+        self.meta.ntuples = self.meta.ntuples.saturating_sub(count);
+        self.revmap_set(range, INVALID_BLOCK)?;
+        // Mark the old summary page as free.
+        let mut free = Page::new();
+        let header = BrinPageHeader::new(BrinPageKind::Free);
+        write_page(&mut free, &header, &[])?;
+        self.store.write(block, &mut free)?;
+        write_meta(&mut self.store, &self.meta)?;
+        Ok(true)
+    }
+
     /// Runs the BRIN verification and returns a structured report.
     #[must_use]
     pub fn brin_check(&mut self) -> CheckReport {
