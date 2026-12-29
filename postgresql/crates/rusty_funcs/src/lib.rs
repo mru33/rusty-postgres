@@ -139,6 +139,7 @@ mod pattern;
 mod pg_catalog_intro;
 mod privilege;
 mod range;
+mod record;
 mod registry;
 pub mod replication;
 mod sequence;
@@ -152,6 +153,7 @@ mod stat_helpers;
 pub mod stats;
 mod text;
 mod textsearch;
+mod textsearch_state;
 mod trigger_funcs;
 mod type_casts;
 mod typeinfo;
@@ -190,7 +192,14 @@ pub use privilege::{
     PrivilegeObject, PrivilegeProvider, PrivilegeProviderError, PrivilegeRequest, PrivilegeUser,
     set_privilege_provider,
 };
+pub use record::{RecordField, record_fields};
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};
+pub use textsearch_state::{
+    TextSearchCatalog, TextSearchConfiguration, TextSearchDictionary, TextSearchParser,
+    TextSearchProvider, TextSearchTemplate, configuration_by_oid, dictionary_by_oid,
+    normalized_name, parser_by_oid, resolve_configuration_name, resolve_dictionary_name,
+    resolve_parser_name, set_text_search_provider, text_search_catalog, token_type_id,
+};
 pub use sequence::{SequenceProvider, set_sequence_provider};
 pub use session_context::{
     BackendControl, CursorInfo, NotifyProvider, PreparedStatementInfo, SessionContext, SettingDetail,

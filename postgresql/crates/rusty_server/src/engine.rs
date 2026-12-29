@@ -89,6 +89,7 @@ use rusty_sql::ast::{
     CreateIndexStmt, CreateLanguageStmt, CreateMaterializedViewStmt, CreatePolicyStmt,
     CreatePublicationStmt, CreateRoleStmt, CreateSchemaStmt, CreateSequenceStmt,
     CreateSubscriptionStmt, CreateTableAsStmt, CreateTableStmt, CreateTablespaceStmt, AlterTablespaceStmt, AlterTablespaceAction,
+    CreateTextSearchStmt, AlterTextSearchStmt, TextSearchAction, TextSearchKind,
     CreateTransformStmt, CreateTriggerStmt, CreateTypeStmt, CreateViewStmt, DoStmt, DropObjectType, DropStmt, Expr,
     ExprKind, FromItem, FromRelation, FunctionParamMode, GrantObjects, GrantPrivilege, GrantStmt, GrantTarget, Ident, IndexColumn,
     InsertSource, Literal, ObjectName, PolicyCommand, RoleSpec,
@@ -1704,6 +1705,7 @@ impl Drop for SessionContextGuard {
         rusty_funcs::set_privilege_provider(None);
         rusty_funcs::set_acl_provider(None);
         rusty_funcs::set_stat_helper_provider(None);
+        rusty_funcs::set_text_search_provider(None);
         rusty_funcs::set_txid_status_provider(None);
         rusty_funcs::replication::set_publication_tables_provider(None);
     }
@@ -4701,6 +4703,8 @@ impl EngineInner {
         rusty_funcs::set_stat_helper_provider(Some(Arc::new(move |request| {
             state.evaluate(request)
         })));
+        let text_search = self.ddl.text_search.clone();
+        rusty_funcs::set_text_search_provider(Some(Arc::new(move || text_search.clone())));
         let clog = Arc::clone(&self.clog);
         let next_xid = self.next_xid;
         rusty_funcs::set_txid_status_provider(Some(Arc::new(move |xid| {
@@ -6495,18 +6499,8 @@ impl EngineInner {
             Statement::AlterExtension(alter) => {
                 self.alter_extension(alter, snapshot, xid, command_id)
             }
-            Statement::CreateTextSearch(stmt) => Ok(QueryResult::command(match stmt.kind {
-                rusty_sql::ast::TextSearchKind::Configuration => "CREATE TEXT SEARCH CONFIGURATION",
-                rusty_sql::ast::TextSearchKind::Dictionary => "CREATE TEXT SEARCH DICTIONARY",
-                rusty_sql::ast::TextSearchKind::Parser => "CREATE TEXT SEARCH PARSER",
-                rusty_sql::ast::TextSearchKind::Template => "CREATE TEXT SEARCH TEMPLATE",
-            })),
-            Statement::AlterTextSearch(stmt) => Ok(QueryResult::command(match stmt.kind {
-                rusty_sql::ast::TextSearchKind::Configuration => "ALTER TEXT SEARCH CONFIGURATION",
-                rusty_sql::ast::TextSearchKind::Dictionary => "ALTER TEXT SEARCH DICTIONARY",
-                rusty_sql::ast::TextSearchKind::Parser => "ALTER TEXT SEARCH PARSER",
-                rusty_sql::ast::TextSearchKind::Template => "ALTER TEXT SEARCH TEMPLATE",
-            })),
+            Statement::CreateTextSearch(stmt) => self.create_text_search(stmt),
+            Statement::AlterTextSearch(stmt) => self.alter_text_search(stmt),
             Statement::CreateForeignDataWrapper(_) => Ok(QueryResult::command("CREATE FOREIGN DATA WRAPPER")),
             Statement::CreateServer(_) => Ok(QueryResult::command("CREATE SERVER")),
             Statement::AlterServer(_) => Ok(QueryResult::command("ALTER SERVER")),
@@ -15741,6 +15735,18 @@ impl EngineInner {
         current_database: &str,
     ) -> Result<QueryResult, DbError> {
         match drop.object_type {
+            DropObjectType::TextSearchConfiguration => {
+                self.drop_text_search_objects(drop, TextSearchKind::Configuration)
+            }
+            DropObjectType::TextSearchDictionary => {
+                self.drop_text_search_objects(drop, TextSearchKind::Dictionary)
+            }
+            DropObjectType::TextSearchParser => {
+                self.drop_text_search_objects(drop, TextSearchKind::Parser)
+            }
+            DropObjectType::TextSearchTemplate => {
+                self.drop_text_search_objects(drop, TextSearchKind::Template)
+            }
             DropObjectType::Table => {
                 for name in &drop.names {
                     self.drop_relation_object(
@@ -18848,6 +18854,295 @@ impl EngineInner {
             xid,
             command_id,
         )
+    }
+
+    /// Executes `CREATE TEXT SEARCH ...`.
+    fn create_text_search(
+        &mut self,
+        create: &CreateTextSearchStmt,
+    ) -> Result<QueryResult, DbError> {
+        let name = create
+            .name
+            .parts
+            .last()
+            .map(|part| part.value.clone())
+            .unwrap_or_default();
+        let options = text_search_options(&create.options);
+        match create.kind {
+            TextSearchKind::Dictionary => {
+                let template = text_search_option(&options, "template");
+                let dict_options: Vec<(String, String)> = options
+                    .iter()
+                    .filter(|(key, _)| key != "template")
+                    .cloned()
+                    .collect();
+                self.ddl
+                    .text_search
+                    .create_dictionary(&name, template, &dict_options)
+                    .map_err(text_search_error)?;
+            }
+            TextSearchKind::Parser => {
+                self.ddl
+                    .text_search
+                    .create_parser(&name)
+                    .map_err(text_search_error)?;
+            }
+            TextSearchKind::Template => {
+                self.ddl
+                    .text_search
+                    .create_template(&name)
+                    .map_err(text_search_error)?;
+            }
+            TextSearchKind::Configuration => {
+                let parser = text_search_option(&options, "parser");
+                let copy = text_search_option(&options, "copy").map(str::to_owned);
+                let oid = self
+                    .ddl
+                    .text_search
+                    .create_configuration(&name, parser)
+                    .map_err(text_search_error)?;
+                if let Some(copy) = copy
+                    && let Some(source) = rusty_funcs::resolve_configuration_name(&copy)
+                    && let Some(source) = rusty_funcs::configuration_by_oid(source)
+                    && let Some(configuration) =
+                        self.ddl.text_search.find_configuration_mut(&name)
+                {
+                    configuration.mappings = source.mappings;
+                    let _ = oid;
+                }
+            }
+        }
+        self.persist_ddl()?;
+        self.invalidate_plan_cache();
+        Ok(QueryResult::command(text_search_create_tag(create.kind)))
+    }
+
+    /// Executes `ALTER TEXT SEARCH ...`.
+    fn alter_text_search(
+        &mut self,
+        alter: &AlterTextSearchStmt,
+    ) -> Result<QueryResult, DbError> {
+        let name = alter
+            .name
+            .parts
+            .last()
+            .map(|part| part.value.clone())
+            .unwrap_or_default();
+        match &alter.action {
+            TextSearchAction::Options(options) => {
+                let options = text_search_options(options);
+                match alter.kind {
+                    TextSearchKind::Dictionary => {
+                        self.ddl
+                            .text_search
+                            .alter_dictionary(&name, &options)
+                            .map_err(text_search_error)?;
+                    }
+                    _ => {
+                        if !self.text_search_object_exists(alter.kind, &name) {
+                            return Err(text_search_missing_error(alter.kind, &name));
+                        }
+                    }
+                }
+            }
+            TextSearchAction::AddMapping {
+                token_types,
+                dictionaries,
+            }
+            | TextSearchAction::AlterMapping {
+                token_types,
+                dictionaries,
+            } => {
+                let replace = matches!(alter.action, TextSearchAction::AlterMapping { .. });
+                self.set_text_search_mapping(
+                    &name,
+                    token_types,
+                    dictionaries,
+                    replace,
+                )?;
+            }
+            TextSearchAction::DropMapping {
+                if_exists,
+                token_types,
+            } => {
+                let config = self
+                    .ddl
+                    .text_search
+                    .find_configuration_mut(&name)
+                    .ok_or_else(|| text_search_missing_error(TextSearchKind::Configuration, &name))?;
+                for token_type in token_types {
+                    let tokid = text_search_token_type(token_type)?;
+                    if config.mappings.remove(&tokid).is_none() && !if_exists {
+                        return Err(DbError::new(
+                            "42704",
+                            format!("mapping for token type \"{}\" does not exist", token_type.value),
+                        ));
+                    }
+                }
+            }
+            TextSearchAction::RenameTo(new_name) => {
+                let new_name = new_name.value.clone();
+                if self.text_search_object_exists(alter.kind, &new_name) {
+                    return Err(text_search_duplicate_error(alter.kind, &new_name));
+                }
+                let renamed = match alter.kind {
+                    TextSearchKind::Dictionary => self
+                        .ddl
+                        .text_search
+                        .dictionaries
+                        .iter_mut()
+                        .find(|entry| entry.name == rusty_funcs::normalized_name(&name))
+                        .map(|entry| {
+                            entry.name = rusty_funcs::normalized_name(&new_name);
+                        }),
+                    TextSearchKind::Configuration => self
+                        .ddl
+                        .text_search
+                        .configurations
+                        .iter_mut()
+                        .find(|entry| entry.name == rusty_funcs::normalized_name(&name))
+                        .map(|entry| {
+                            entry.name = rusty_funcs::normalized_name(&new_name);
+                        }),
+                    TextSearchKind::Parser => self
+                        .ddl
+                        .text_search
+                        .parsers
+                        .iter_mut()
+                        .find(|entry| entry.name == rusty_funcs::normalized_name(&name))
+                        .map(|entry| {
+                            entry.name = rusty_funcs::normalized_name(&new_name);
+                        }),
+                    TextSearchKind::Template => self
+                        .ddl
+                        .text_search
+                        .templates
+                        .iter_mut()
+                        .find(|entry| entry.name == rusty_funcs::normalized_name(&name))
+                        .map(|entry| {
+                            entry.name = rusty_funcs::normalized_name(&new_name);
+                        }),
+                };
+                if renamed.is_none() {
+                    return Err(text_search_missing_error(alter.kind, &name));
+                }
+                let _ = renamed;
+            }
+            TextSearchAction::OwnerTo(_) | TextSearchAction::SetSchema(_) => {
+                if !self.text_search_object_exists(alter.kind, &name) {
+                    return Err(text_search_missing_error(alter.kind, &name));
+                }
+            }
+        }
+        self.persist_ddl()?;
+        self.invalidate_plan_cache();
+        Ok(QueryResult::command(text_search_alter_tag(alter.kind)))
+    }
+
+    /// Returns whether a text search object exists in the built-in or user
+    /// catalog.
+    fn text_search_object_exists(&self, kind: TextSearchKind, name: &str) -> bool {
+        match kind {
+            TextSearchKind::Dictionary => self.ddl.text_search.dictionary_exists(name),
+            TextSearchKind::Configuration => self.ddl.text_search.configuration_exists(name),
+            TextSearchKind::Parser => self.ddl.text_search.parser_exists(name),
+            TextSearchKind::Template => self.ddl.text_search.template_exists(name),
+        }
+    }
+
+    /// Adds or replaces token-type mappings of a user-created configuration.
+    fn set_text_search_mapping(
+        &mut self,
+        name: &str,
+        token_types: &[Ident],
+        dictionaries: &[ObjectName],
+        replace: bool,
+    ) -> Result<(), DbError> {
+        let mut dictionary_oids = Vec::with_capacity(dictionaries.len());
+        let mut dictionary_names = Vec::with_capacity(dictionaries.len());
+        for dictionary in dictionaries {
+            let short = dictionary
+                .parts
+                .last()
+                .map(|part| part.value.clone())
+                .unwrap_or_default();
+            let oid = rusty_funcs::resolve_dictionary_name(&short).ok_or_else(|| {
+                DbError::new(
+                    "42704",
+                    format!("text search dictionary \"{short}\" does not exist"),
+                )
+            })?;
+            dictionary_oids.push(oid);
+            dictionary_names.push(short);
+        }
+        let config_exists = self.ddl.text_search.find_configuration(name).is_some();
+        if !config_exists {
+            if self.ddl.text_search.configuration_exists(name) {
+                return Err(DbError::new(
+                    "0A000",
+                    format!("cannot alter text search configuration \"{name}\""),
+                ));
+            }
+            return Err(text_search_missing_error(
+                TextSearchKind::Configuration,
+                name,
+            ));
+        }
+        let config = self
+            .ddl
+            .text_search
+            .find_configuration_mut(name)
+            .ok_or_else(|| text_search_missing_error(TextSearchKind::Configuration, name))?;
+        for token_type in token_types {
+            let tokid = text_search_token_type(token_type)?;
+            if !replace && config.mappings.contains_key(&tokid) {
+                return Err(DbError::new(
+                    "42710",
+                    format!(
+                        "mapping for token type \"{}\" already exists",
+                        token_type.value
+                    ),
+                ));
+            }
+            config.mappings.insert(tokid, dictionary_oids.clone());
+        }
+        let _ = dictionary_names;
+        Ok(())
+    }
+
+    /// Drops user-created text search objects.
+    fn drop_text_search_objects(
+        &mut self,
+        drop: &DropStmt,
+        kind: TextSearchKind,
+    ) -> Result<QueryResult, DbError> {
+        for object in &drop.names {
+            let name = object
+                .parts
+                .last()
+                .map(|part| part.value.clone())
+                .unwrap_or_default();
+            let result = match kind {
+                TextSearchKind::Dictionary => self.ddl.text_search.drop_dictionary(&name),
+                TextSearchKind::Configuration => self.ddl.text_search.drop_configuration(&name),
+                TextSearchKind::Parser => self.ddl.text_search.drop_parser(&name),
+                TextSearchKind::Template => self.ddl.text_search.drop_template(&name),
+            };
+            if let Err(error) = result {
+                if drop.if_exists {
+                    continue;
+                }
+                return Err(text_search_error(error));
+            }
+        }
+        self.persist_ddl()?;
+        self.invalidate_plan_cache();
+        Ok(QueryResult::command(match kind {
+            TextSearchKind::Dictionary => "DROP TEXT SEARCH DICTIONARY",
+            TextSearchKind::Configuration => "DROP TEXT SEARCH CONFIGURATION",
+            TextSearchKind::Parser => "DROP TEXT SEARCH PARSER",
+            TextSearchKind::Template => "DROP TEXT SEARCH TEMPLATE",
+        }))
     }
 
     /// Executes `CREATE EXTENSION`.
@@ -35112,6 +35407,96 @@ fn relation_kind_name(kind: RelKind) -> &'static str {
         RelKind::PartitionedTable => "partitioned table",
         RelKind::PartitionedIndex => "partitioned index",
     }
+}
+
+/// Collects the options of a text search DDL statement.
+fn text_search_options(options: &[RawOption]) -> Vec<(String, String)> {
+    options
+        .iter()
+        .map(|option| {
+            let value = option
+                .value
+                .as_deref()
+                .map(unquote_option)
+                .unwrap_or_default();
+            (option.name.to_ascii_lowercase(), value)
+        })
+        .collect()
+}
+
+/// Returns an option value by lower-case key.
+fn text_search_option<'a>(options: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    options
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+/// Converts a function error from the text search catalog into a DbError.
+fn text_search_error(error: rusty_funcs::FuncError) -> DbError {
+    DbError::new(error.sqlstate(), error.to_string())
+}
+
+/// Returns the command tag of a `CREATE TEXT SEARCH` statement.
+fn text_search_create_tag(kind: TextSearchKind) -> &'static str {
+    match kind {
+        TextSearchKind::Configuration => "CREATE TEXT SEARCH CONFIGURATION",
+        TextSearchKind::Dictionary => "CREATE TEXT SEARCH DICTIONARY",
+        TextSearchKind::Parser => "CREATE TEXT SEARCH PARSER",
+        TextSearchKind::Template => "CREATE TEXT SEARCH TEMPLATE",
+    }
+}
+
+/// Returns the command tag of an `ALTER TEXT SEARCH` statement.
+fn text_search_alter_tag(kind: TextSearchKind) -> &'static str {
+    match kind {
+        TextSearchKind::Configuration => "ALTER TEXT SEARCH CONFIGURATION",
+        TextSearchKind::Dictionary => "ALTER TEXT SEARCH DICTIONARY",
+        TextSearchKind::Parser => "ALTER TEXT SEARCH PARSER",
+        TextSearchKind::Template => "ALTER TEXT SEARCH TEMPLATE",
+    }
+}
+
+/// Builds a missing text search object error.
+fn text_search_missing_error(kind: TextSearchKind, name: &str) -> DbError {
+    DbError::new(
+        "42704",
+        format!("{} \"{name}\" does not exist", text_search_kind_name(kind)),
+    )
+}
+
+/// Builds a duplicate text search object error.
+fn text_search_duplicate_error(kind: TextSearchKind, name: &str) -> DbError {
+    DbError::new(
+        "42710",
+        format!("{} \"{name}\" already exists", text_search_kind_name(kind)),
+    )
+}
+
+/// Returns the PostgreSQL object kind name.
+fn text_search_kind_name(kind: TextSearchKind) -> &'static str {
+    match kind {
+        TextSearchKind::Configuration => "text search configuration",
+        TextSearchKind::Dictionary => "text search dictionary",
+        TextSearchKind::Parser => "text search parser",
+        TextSearchKind::Template => "text search template",
+    }
+}
+
+/// Resolves a token type alias used in `ALTER TEXT SEARCH CONFIGURATION`.
+fn text_search_token_type(token_type: &Ident) -> Result<i32, DbError> {
+    if let Some(id) = rusty_funcs::token_type_id(&token_type.value) {
+        return Ok(id);
+    }
+    token_type
+        .value
+        .parse::<i32>()
+        .map_err(|_| {
+            DbError::new(
+                "42704",
+                format!("token type \"{}\" does not exist", token_type.value),
+            )
+        })
 }
 
 /// Strips the single quotes the parser keeps in a raw option value.

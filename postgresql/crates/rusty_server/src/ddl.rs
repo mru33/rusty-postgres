@@ -14,6 +14,10 @@ use rusty_catalog::{
     AuthMemberEntry, BOOTSTRAP_SUPERUSER, ColumnStatistics, ForeignKeyAction, FunctionEntry,
     FunctionKind, RelationStatistics, RoleEntry, Volatility,
 };
+use rusty_funcs::{
+    TextSearchCatalog, TextSearchConfiguration, TextSearchDictionary, TextSearchParser,
+    TextSearchTemplate,
+};
 use rusty_sql::ast::TriggerFireMode;
 
 use crate::error::{DbError, sqlstate};
@@ -23,7 +27,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 13;
+const DDL_VERSION: u32 = 14;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -529,6 +533,9 @@ pub(crate) struct DdlState {
     /// Whether the default extension set has been installed once, so that
     /// dropping `plpgsql` is preserved across restarts.
     pub extensions_initialized: bool,
+    /// User-created text search parsers, templates, dictionaries and
+    /// configurations.
+    pub text_search: TextSearchCatalog,
 }
 
 impl DdlState {
@@ -1375,6 +1382,55 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                     },
                 );
             }
+            b'b' => {
+                let oid = reader.u32()?;
+                let name = reader.string()?;
+                let template = reader.string()?;
+                let options = reader.str_map()?;
+                state.text_search.dictionaries.push(TextSearchDictionary {
+                    oid,
+                    name,
+                    template,
+                    options,
+                });
+            }
+            b'q' => {
+                let oid = reader.u32()?;
+                let name = reader.string()?;
+                let parser = reader.u32()?;
+                let count = reader.u32()? as usize;
+                let mut mappings = BTreeMap::new();
+                for _ in 0..count {
+                    let token = reader.i32()?;
+                    let dictionaries = reader.u32_vec()?;
+                    mappings.insert(token, dictionaries);
+                }
+                state
+                    .text_search
+                    .configurations
+                    .push(TextSearchConfiguration {
+                        oid,
+                        name,
+                        parser,
+                        mappings,
+                    });
+            }
+            b'h' => {
+                let oid = reader.u32()?;
+                let name = reader.string()?;
+                state
+                    .text_search
+                    .parsers
+                    .push(TextSearchParser { oid, name });
+            }
+            b'w' => {
+                let oid = reader.u32()?;
+                let name = reader.string()?;
+                state
+                    .text_search
+                    .templates
+                    .push(TextSearchTemplate { oid, name });
+            }
             other => {
                 return Err(corrupt(&format!("unknown record tag {other}")));
             }
@@ -1741,6 +1797,34 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
                 put_u64(&mut body, frequency.to_bits());
             }
         }
+    }
+    for dictionary in &state.text_search.dictionaries {
+        put_u8(&mut body, b'b');
+        put_u32(&mut body, dictionary.oid);
+        put_str(&mut body, &dictionary.name);
+        put_str(&mut body, &dictionary.template);
+        put_str_map(&mut body, &dictionary.options);
+    }
+    for configuration in &state.text_search.configurations {
+        put_u8(&mut body, b'q');
+        put_u32(&mut body, configuration.oid);
+        put_str(&mut body, &configuration.name);
+        put_u32(&mut body, configuration.parser);
+        put_u32(&mut body, configuration.mappings.len() as u32);
+        for (token, dictionaries) in &configuration.mappings {
+            put_i32(&mut body, *token);
+            put_u32_vec(&mut body, dictionaries);
+        }
+    }
+    for parser in &state.text_search.parsers {
+        put_u8(&mut body, b'h');
+        put_u32(&mut body, parser.oid);
+        put_str(&mut body, &parser.name);
+    }
+    for template in &state.text_search.templates {
+        put_u8(&mut body, b'w');
+        put_u32(&mut body, template.oid);
+        put_str(&mut body, &template.name);
     }
     let checksum = rusty_storage::crc32c(&body);
     put_u32(&mut body, checksum);

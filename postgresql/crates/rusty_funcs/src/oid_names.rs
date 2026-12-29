@@ -7,8 +7,7 @@ use rusty_types::oid::{
     OID_JSON, OID_JSONB, OID_JSONPATH, OID_MACADDR, OID_MONEY, OID_NAME, OID_NUMERIC,
     OID_NUMMULTIRANGE, OID_NUMRANGE, OID_OID, OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP,
     OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSMULTIRANGE, OID_TSQUERY, OID_TSRANGE, OID_TSTZRANGE,
-    OID_TSVECTOR,
-    OID_UUID, OID_VARCHAR, OID_XID8, OID_XML,
+    OID_TSVECTOR, OID_RECORD, OID_UUID, OID_VARCHAR, OID_XID8, OID_XML,
 };
 
 use rusty_types::oid::{
@@ -59,6 +58,7 @@ pub const fn type_name(oid: u32) -> &'static str {
         OID_XML => "xml",
         OID_TSVECTOR => "tsvector",
         OID_TSQUERY => "tsquery",
+        OID_RECORD => "record",
         OID_JSONPATH => "jsonpath",
         OID_VARCHAR => "character varying",
         OID_BPCHAR => "character",

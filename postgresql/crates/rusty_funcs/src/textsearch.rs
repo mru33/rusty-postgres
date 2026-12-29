@@ -3,8 +3,8 @@
 use rusty_types::datum::Datum;
 use rusty_types::json::JsonValue;
 use rusty_types::oid::{
-    OID_BOOL, OID_CHAR_ARRAY, OID_FLOAT4, OID_INT4, OID_JSON, OID_JSONB, OID_TEXT, OID_TSQUERY,
-    OID_TSVECTOR,
+    OID_BOOL, OID_CHAR_ARRAY, OID_FLOAT4, OID_INT4, OID_JSON, OID_JSONB, OID_OID,
+    OID_REGDICTIONARY, OID_TEXT, OID_TSQUERY, OID_TSVECTOR,
 };
 use rusty_types::tsquery::{
     TsQuery, TsQueryLexeme, phraseto_tsquery as phrase_query, plainto_tsquery as plain_query,
@@ -16,6 +16,12 @@ use crate::compare::{cmp, eq, ge, gt, le, lt, ne, register_predicates};
 use crate::error::FuncError;
 use crate::oid_names::OID_TEXT_ARRAY;
 use crate::registry::{Registry, scalar};
+use crate::textsearch_state::{
+    DEFAULT_TOKEN_TYPES, configuration_by_oid_with, default_parser_tokens,
+    dictionary_by_oid_with, dictionary_name, lexize, lexize_oid_with, parser_by_oid_with,
+    resolve_configuration_name_with, resolve_dictionary_name_with,
+    resolve_parser_name_with, text_search_catalog, token_type,
+};
 
 /// Registers text-search functions and operators.
 pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
@@ -331,6 +337,118 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_TSQUERY,
         true,
         ts_rewrite,
+    )?;
+    scalar(
+        registry,
+        "ts_match_vq",
+        &[OID_TSVECTOR, OID_TSQUERY],
+        OID_BOOL,
+        true,
+        ts_match_vq,
+    )?;
+    scalar(
+        registry,
+        "ts_match_qv",
+        &[OID_TSQUERY, OID_TSVECTOR],
+        OID_BOOL,
+        true,
+        ts_match_qv,
+    )?;
+    scalar(
+        registry,
+        "ts_match_tt",
+        &[OID_TEXT, OID_TEXT],
+        OID_BOOL,
+        true,
+        ts_match_tt,
+    )?;
+    scalar(
+        registry,
+        "ts_match_tq",
+        &[OID_TEXT, OID_TSQUERY],
+        OID_BOOL,
+        true,
+        ts_match_tq,
+    )?;
+    scalar(
+        registry,
+        "ts_lexize",
+        &[OID_REGDICTIONARY, OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        ts_lexize,
+    )?;
+    scalar(
+        registry,
+        "ts_lexize",
+        &[OID_OID, OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        ts_lexize,
+    )?;
+    scalar(
+        registry,
+        "ts_parse",
+        &[OID_TEXT, OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        ts_parse,
+    )?;
+    scalar(
+        registry,
+        "ts_parse",
+        &[OID_OID, OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        ts_parse,
+    )?;
+    scalar(
+        registry,
+        "ts_token_type",
+        &[OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        ts_token_type,
+    )?;
+    scalar(
+        registry,
+        "ts_token_type",
+        &[OID_OID],
+        OID_TEXT_ARRAY,
+        true,
+        ts_token_type,
+    )?;
+    scalar(
+        registry,
+        "ts_debug",
+        &[OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        ts_debug,
+    )?;
+    scalar(
+        registry,
+        "ts_debug",
+        &[rusty_types::oid::OID_REGCONFIG, OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        ts_debug,
+    )?;
+    scalar(
+        registry,
+        "ts_debug",
+        &[OID_OID, OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        ts_debug,
+    )?;
+    scalar(
+        registry,
+        "ts_debug",
+        &[OID_TEXT, OID_TEXT],
+        OID_TEXT_ARRAY,
+        true,
+        ts_debug,
     )?;
     for (name, args, function) in [
         (
@@ -1192,6 +1310,257 @@ fn ts_rewrite(args: &[Datum]) -> Result<Datum, FuncError> {
     }
     let rewritten = rewrite_query_node(query, target, substitute).unwrap_or(TsQuery::Empty);
     Ok(Datum::TsQuery(rewritten))
+}
+
+/// `ts_match_vq(tsvector, tsquery)`.
+fn ts_match_vq(args: &[Datum]) -> Result<Datum, FuncError> {
+    let vector = tsvector_arg(args, 0)?;
+    let query = tsquery_arg(args, 1)?;
+    Ok(Datum::Bool(query.matches(vector)))
+}
+
+/// `ts_match_qv(tsquery, tsvector)`.
+fn ts_match_qv(args: &[Datum]) -> Result<Datum, FuncError> {
+    let query = tsquery_arg(args, 0)?;
+    let vector = tsvector_arg(args, 1)?;
+    Ok(Datum::Bool(query.matches(vector)))
+}
+
+/// `ts_match_tt(text, text)`: `to_tsvector` of the document matched against
+/// the second text interpreted as a tsquery.
+fn ts_match_tt(args: &[Datum]) -> Result<Datum, FuncError> {
+    let document = text_arg(args, 0)?;
+    let query_text = text_arg(args, 1)?;
+    let vector = build_vector(&simple_words(document, &[]))?;
+    let query = parse_query(query_text).map_err(|_| FuncError::Runtime {
+        sqlstate: "42601",
+        message: format!("syntax error in tsquery: \"{query_text}\""),
+    })?;
+    Ok(Datum::Bool(query.matches(&vector)))
+}
+
+/// `ts_match_tq(text, tsquery)`.
+fn ts_match_tq(args: &[Datum]) -> Result<Datum, FuncError> {
+    let document = text_arg(args, 0)?;
+    let query = tsquery_arg(args, 1)?;
+    let vector = build_vector(&simple_words(document, &[]))?;
+    Ok(Datum::Bool(query.matches(&vector)))
+}
+
+/// Formats one composite text-search row.
+fn text_search_row(fields: &[Datum]) -> Datum {
+    Datum::Text(rusty_types::composite::format(fields))
+}
+
+/// Resolves a dictionary name to its OID, reporting `42704` when unknown.
+fn resolve_dictionary_oid(name: &str) -> Result<u32, FuncError> {
+    let catalog = text_search_catalog();
+    resolve_dictionary_name_with(&catalog, name).ok_or_else(|| FuncError::Runtime {
+        sqlstate: "42704",
+        message: format!("text search dictionary \"{name}\" does not exist"),
+    })
+}
+
+/// Extracts a dictionary OID or name from an argument.
+fn dictionary_arg(args: &[Datum], index: usize) -> Result<u32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Oid(value)) => Ok(*value),
+        Some(Datum::Int4(value)) => u32::try_from(*value).map_err(|_| FuncError::Overflow),
+        Some(Datum::Int8(value)) => u32::try_from(*value).map_err(|_| FuncError::Overflow),
+        Some(Datum::Text(name)) => match name.trim().parse::<u32>() {
+            Ok(oid) => Ok(oid),
+            Err(_) => resolve_dictionary_oid(name),
+        },
+        other => Err(wrong_type("regdictionary", other)),
+    }
+}
+
+/// Resolves a parser name to its OID.
+fn resolve_parser_oid(name: &str) -> Result<u32, FuncError> {
+    let catalog = text_search_catalog();
+    resolve_parser_name_with(&catalog, name).ok_or_else(|| FuncError::Runtime {
+        sqlstate: "42704",
+        message: format!("text search parser \"{name}\" does not exist"),
+    })
+}
+
+/// Extracts a parser OID or name from an argument.
+fn parser_arg(args: &[Datum], index: usize) -> Result<u32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Oid(value)) => Ok(*value),
+        Some(Datum::Int4(value)) => u32::try_from(*value).map_err(|_| FuncError::Overflow),
+        Some(Datum::Int8(value)) => u32::try_from(*value).map_err(|_| FuncError::Overflow),
+        Some(Datum::Text(name)) => match name.trim().parse::<u32>() {
+            Ok(oid) => Ok(oid),
+            Err(_) => resolve_parser_oid(name),
+        },
+        other => Err(wrong_type("oid", other)),
+    }
+}
+
+/// Resolves a configuration name to its OID.
+fn resolve_configuration_oid(name: &str) -> Result<u32, FuncError> {
+    let catalog = text_search_catalog();
+    resolve_configuration_name_with(&catalog, name).ok_or_else(|| FuncError::Runtime {
+        sqlstate: "42704",
+        message: format!("text search configuration \"{name}\" does not exist"),
+    })
+}
+
+/// Extracts a configuration OID or name from an argument.
+fn configuration_arg(args: &[Datum], index: usize) -> Result<u32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Oid(value)) => Ok(*value),
+        Some(Datum::Int4(value)) => u32::try_from(*value).map_err(|_| FuncError::Overflow),
+        Some(Datum::Int8(value)) => u32::try_from(*value).map_err(|_| FuncError::Overflow),
+        Some(Datum::Text(name)) => match name.trim().parse::<u32>() {
+            Ok(oid) => Ok(oid),
+            Err(_) => resolve_configuration_oid(name),
+        },
+        other => Err(wrong_type("regconfig", other)),
+    }
+}
+
+/// `ts_lexize(regdictionary, text)`.
+fn ts_lexize(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = dictionary_arg(args, 0)?;
+    let token = text_arg(args, 1)?;
+    let catalog = text_search_catalog();
+    let dictionary = dictionary_by_oid_with(&catalog, oid).ok_or_else(|| FuncError::Runtime {
+        sqlstate: "42704",
+        message: format!("cache lookup failed for text search dictionary {oid}"),
+    })?;
+    match lexize(&dictionary, token) {
+        None => Ok(Datum::Null),
+        Some(lexemes) => Ok(Datum::Array(
+            lexemes.into_iter().map(Datum::Text).collect(),
+        )),
+    }
+}
+
+/// `ts_parse(parser, document)`.
+fn ts_parse(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = parser_arg(args, 0)?;
+    let document = text_arg(args, 1)?;
+    let catalog = text_search_catalog();
+    if parser_by_oid_with(&catalog, oid).is_none() {
+        return Err(FuncError::Runtime {
+            sqlstate: "42704",
+            message: format!("cache lookup failed for text search parser {oid}"),
+        });
+    }
+    let rows = default_parser_tokens(document)
+        .into_iter()
+        .map(|(tokid, token)| {
+            text_search_row(&[Datum::Int4(tokid), Datum::Text(token)])
+        })
+        .collect();
+    Ok(Datum::Array(rows))
+}
+
+/// `ts_token_type(parser)`.
+fn ts_token_type(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = parser_arg(args, 0)?;
+    let catalog = text_search_catalog();
+    if parser_by_oid_with(&catalog, oid).is_none() {
+        return Err(FuncError::Runtime {
+            sqlstate: "42704",
+            message: format!("cache lookup failed for text search parser {oid}"),
+        });
+    }
+    let rows = DEFAULT_TOKEN_TYPES
+        .iter()
+        .map(|entry| {
+            text_search_row(&[
+                Datum::Int4(entry.id),
+                Datum::Text(entry.alias.to_owned()),
+                Datum::Text(entry.description.to_owned()),
+            ])
+        })
+        .collect();
+    Ok(Datum::Array(rows))
+}
+
+/// `ts_debug(config, document)` and `ts_debug(document)`.
+fn ts_debug(args: &[Datum]) -> Result<Datum, FuncError> {
+    let (configuration_oid, document) = if args.len() >= 2 {
+        (configuration_arg(args, 0)?, text_arg(args, 1)?)
+    } else {
+        let document = text_arg(args, 0)?;
+        let configured = crate::session_context::session_context()
+            .and_then(|context| {
+                context
+                    .setting("default_text_search_config")
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "simple".to_owned());
+        let oid = resolve_configuration_name_with(&text_search_catalog(), &configured)
+            .ok_or_else(|| FuncError::Runtime {
+                sqlstate: "42704",
+                message: format!("text search configuration \"{configured}\" does not exist"),
+            })?;
+        (oid, document)
+    };
+    let catalog = text_search_catalog();
+    let configuration = configuration_by_oid_with(&catalog, configuration_oid).ok_or_else(|| {
+        FuncError::Runtime {
+            sqlstate: "42704",
+            message: format!(
+                "cache lookup failed for text search configuration {configuration_oid}"
+            ),
+        }
+    })?;
+    let tokens = default_parser_tokens(document);
+    let mut rows = Vec::with_capacity(tokens.len());
+    for (tokid, token) in tokens {
+        let entry = token_type(tokid);
+        let alias = entry.map_or("", |entry| entry.alias);
+        let description = entry.map_or("", |entry| entry.description);
+        let dictionary_oids: Vec<u32> = configuration
+            .mappings
+            .get(&tokid)
+            .cloned()
+            .unwrap_or_default();
+        let dictionary_names: Vec<String> = dictionary_oids
+            .iter()
+            .map(|oid| dictionary_name(*oid).unwrap_or_else(|| oid.to_string()))
+            .collect();
+        let mut selected: Option<(String, Option<Vec<String>>)> = None;
+        for oid in &dictionary_oids {
+            let name = dictionary_name(*oid).unwrap_or_else(|| oid.to_string());
+            let lexemes = lexize_oid_with(&catalog, *oid, &token)?;
+            if lexemes.is_some() {
+                selected = Some((name, lexemes));
+                break;
+            }
+            if selected.is_none() && oid == dictionary_oids.first().unwrap_or(oid) {
+                selected = Some((name, lexemes));
+            }
+        }
+        let (dictionary, lexemes) = match selected {
+            Some((name, lexemes)) => (Datum::Text(name), lexemes),
+            None => (Datum::Null, None),
+        };
+        let lexemes = match lexemes {
+            Some(lexemes) => Datum::Array(lexemes.into_iter().map(Datum::Text).collect()),
+            None => Datum::Null,
+        };
+        let dictionaries = Datum::Array(
+            dictionary_names
+                .into_iter()
+                .map(Datum::Text)
+                .collect(),
+        );
+        rows.push(text_search_row(&[
+            Datum::Text(alias.to_owned()),
+            Datum::Text(description.to_owned()),
+            Datum::Text(token),
+            dictionaries,
+            dictionary,
+            lexemes,
+        ]));
+    }
+    Ok(Datum::Array(rows))
 }
 
 /// Categories selected by a `json_to_tsvector` filter.
