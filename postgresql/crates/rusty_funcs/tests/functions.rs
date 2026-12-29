@@ -482,6 +482,52 @@ fn float_division_by_zero_is_rejected() {
 }
 
 #[test]
+fn float_overflow_reports_out_of_range() {
+    let registry = Registry::bootstrap();
+    let overflow = FuncError::OutOfRange("value out of range: overflow".into());
+
+    for (name, left, right) in [
+        ("float8pl", Datum::Float8(1e308), Datum::Float8(1e308)),
+        ("float8mi", Datum::Float8(-1e308), Datum::Float8(1e308)),
+        ("float8mul", Datum::Float8(1e308), Datum::Float8(1e308)),
+        ("float8div", Datum::Float8(1e308), Datum::Float8(1e-308)),
+    ] {
+        let err = call_err(&registry, name, &[left, right]);
+        assert_eq!(err, overflow, "{name}");
+        assert_eq!(err.sqlstate(), "22003", "{name}");
+    }
+
+    for (name, left, right) in [
+        ("float4pl", Datum::Float4(3.0e38), Datum::Float4(3.0e38)),
+        ("float4mi", Datum::Float4(-3.0e38), Datum::Float4(3.0e38)),
+        ("float4mul", Datum::Float4(3.0e38), Datum::Float4(3.0e38)),
+        ("float4div", Datum::Float4(3.0e38), Datum::Float4(1.0e-38)),
+    ] {
+        let err = call_err(&registry, name, &[left, right]);
+        assert_eq!(err, overflow, "{name}");
+        assert_eq!(err.sqlstate(), "22003", "{name}");
+    }
+
+    // Infinite inputs are not overflow errors.
+    assert_eq!(
+        call(
+            &registry,
+            "float8pl",
+            &[Datum::Float8(f64::INFINITY), Datum::Float8(1.0)]
+        ),
+        Datum::Float8(f64::INFINITY)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "float8mul",
+            &[Datum::Float8(f64::INFINITY), Datum::Float8(2.0)]
+        ),
+        Datum::Float8(f64::INFINITY)
+    );
+}
+
+#[test]
 fn float4_keeps_single_precision() {
     let registry = Registry::bootstrap();
     assert_eq!(
@@ -661,14 +707,16 @@ fn text_split_part() {
         ),
         text("b")
     );
-    assert_eq!(
-        call(
-            &registry,
-            "split_part",
-            &[text("a,b,c"), text(","), Datum::Int4(-1)]
-        ),
-        text("c")
+    let err = call_err(
+        &registry,
+        "split_part",
+        &[text("a,b,c"), text(","), Datum::Int4(-1)],
     );
+    assert_eq!(
+        err,
+        FuncError::InvalidArgument("field position must be greater than zero".into())
+    );
+    assert_eq!(err.sqlstate(), "22023");
     let err = call_err(
         &registry,
         "split_part",
@@ -676,7 +724,7 @@ fn text_split_part() {
     );
     assert_eq!(
         err,
-        FuncError::InvalidArgument("field position must not be zero".into())
+        FuncError::InvalidArgument("field position must be greater than zero".into())
     );
     assert_eq!(err.sqlstate(), "22023");
     assert_eq!(
