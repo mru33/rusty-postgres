@@ -661,6 +661,44 @@ fn array_fill_builds_arrays() {
         ),
         Datum::Array(vec![int_array(&[7, 7]), int_array(&[7, 7])])
     );
+    // PostgreSQL allows zero-length dimensions.
+    assert_eq!(
+        call(&registry, "array_fill", &[Datum::Int4(7), int_array(&[0])]),
+        Datum::Array(vec![])
+    );
+}
+
+#[test]
+fn array_fill_rejects_invalid_dimensions() {
+    let registry = Registry::bootstrap();
+    let err = call_err(
+        &registry,
+        "array_fill",
+        &[Datum::Int4(7), int_array(&[-1])],
+    );
+    assert_eq!(err.sqlstate(), "22023");
+    assert_eq!(
+        err.to_string(),
+        "dimension values must not be negative"
+    );
+
+    let err = call_err(
+        &registry,
+        "array_fill",
+        &[
+            Datum::Int4(7),
+            Datum::Array(vec![Datum::Null]),
+        ],
+    );
+    assert_eq!(err.sqlstate(), "22023");
+    assert_eq!(err.to_string(), "dimension values cannot be null");
+
+    let err = call_err(&registry, "array_fill", &[Datum::Int4(7), Datum::Null]);
+    assert_eq!(err.sqlstate(), "22023");
+    assert_eq!(
+        err.to_string(),
+        "dimension array or low bound array cannot be null"
+    );
 }
 
 #[test]

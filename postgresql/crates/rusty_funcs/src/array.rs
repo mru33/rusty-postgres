@@ -610,30 +610,46 @@ fn array_fill_with_lower(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// Extracts an array of integer dimensions.
 fn int_array_arg(args: &[Datum], index: usize) -> Result<Vec<usize>, FuncError> {
+    if matches!(args.get(index), Some(Datum::Null)) {
+        return Err(FuncError::InvalidArgument(
+            "dimension array or low bound array cannot be null".into(),
+        ));
+    }
     let items = array_arg(args, index)?;
+    if items.is_empty() {
+        return Err(FuncError::InvalidArgument(
+            "dimension array or low bound array cannot be empty".into(),
+        ));
+    }
+    if items.len() > 6 {
+        return Err(FuncError::InvalidArgument(format!(
+            "number of array dimensions ({}) exceeds the maximum allowed (6)",
+            items.len()
+        )));
+    }
     let mut dimensions = Vec::with_capacity(items.len());
     for item in items {
-        match item {
-            Datum::Int4(value) if *value > 0 => {
-                dimensions.push(usize::try_from(*value).map_err(|_| FuncError::Overflow)?);
-            }
-            Datum::Int2(value) if *value > 0 => {
-                dimensions.push(usize::try_from(*value).map_err(|_| FuncError::Overflow)?);
-            }
-            Datum::Int8(value) if *value > 0 => {
-                dimensions.push(usize::try_from(*value).map_err(|_| FuncError::Overflow)?);
+        let value = match item {
+            Datum::Int4(value) => i64::from(*value),
+            Datum::Int2(value) => i64::from(*value),
+            Datum::Int8(value) => *value,
+            Datum::Null => {
+                return Err(FuncError::InvalidArgument(
+                    "dimension values cannot be null".into(),
+                ));
             }
             _ => {
-                return Err(FuncError::InvalidArgument(format!(
-                    "array size exceeds the maximum allowed ({MAX_ARRAY_ELEMENTS})"
-                )));
+                return Err(FuncError::InvalidArgument(
+                    "dimension values must be integers".into(),
+                ));
             }
+        };
+        if value < 0 {
+            return Err(FuncError::InvalidArgument(
+                "dimension values must not be negative".into(),
+            ));
         }
-    }
-    if dimensions.is_empty() {
-        return Err(FuncError::InvalidArgument(
-            "number of dimensions must be between 1 and 6".into(),
-        ));
+        dimensions.push(usize::try_from(value).map_err(|_| FuncError::Overflow)?);
     }
     Ok(dimensions)
 }

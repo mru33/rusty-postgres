@@ -350,10 +350,9 @@ fn json_strip_nulls_is_recursive() {
 #[test]
 fn json_invalid_input_is_reported() {
     let registry = Registry::bootstrap();
-    assert!(matches!(
-        call_err(&registry, "json_typeof", &[json("not json")]),
-        FuncError::InvalidArgument(_)
-    ));
+    let err = call_err(&registry, "json_typeof", &[json("not json")]);
+    assert_eq!(err.sqlstate(), "22P02");
+    assert!(matches!(err, FuncError::InvalidTextRepresentation(_)));
 }
 
 // ---------------------------------------------------------------------------
