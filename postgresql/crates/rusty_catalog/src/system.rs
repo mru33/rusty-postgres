@@ -55,6 +55,7 @@ const OID: Oid = Oid::new(rusty_types::oid::OID_OID);
 const OID_ARRAY: Oid = Oid::new(rusty_types::oid::OID_OID_ARRAY);
 const TEXT_ARRAY: Oid = Oid::new(rusty_types::oid::OID_TEXT_ARRAY);
 const FLOAT4: Oid = Oid::new(rusty_types::oid::OID_FLOAT4);
+const PG_LSN: Oid = Oid::new(rusty_types::oid::OID_PG_LSN);
 
 /// One attribute of a system relation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -477,13 +478,22 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
         columns: &[
             col("oid", OID, true),
             col("subdbid", OID, true),
+            col("subskiplsn", PG_LSN, false),
             col("subname", NAME, true),
             col("subowner", OID, true),
             col("subenabled", BOOL, true),
+            col("subbinary", BOOL, false),
+            col("substream", CHAR, false),
+            col("subtwophasestate", CHAR, false),
+            col("subdisableonerr", BOOL, false),
+            col("subpasswordrequired", BOOL, false),
+            col("subrunasowner", BOOL, false),
+            col("subfailover", BOOL, false),
             col("subconninfo", TEXT, true),
             col("subslotname", NAME, false),
             col("subsynccommit", TEXT, true),
             col("subpublications", TEXT, true),
+            col("suborigin", TEXT, false),
         ],
     },
     SystemRelation {
@@ -508,7 +518,7 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("srsubid", OID, true),
             col("srrelid", OID, true),
             col("srsubstate", CHAR, true),
-            col("srsublsn", TEXT, false),
+            col("srsublsn", PG_LSN, false),
         ],
     },
     SystemRelation {

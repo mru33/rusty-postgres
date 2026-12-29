@@ -95,7 +95,9 @@ version = "0.1.0"
 dependencies = [
  "rusty_encoding",
  "rusty_regex",
+ "rusty_replication",
  "rusty_types",
+ "rusty_wal",
 ]
 
 [[package]]

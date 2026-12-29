@@ -2725,6 +2725,11 @@ fn from_function_error(error: rusty_funcs::FuncError, position: Option<usize>) -
         "42P01" => SqlState::UndefinedTable,
         "42703" => SqlState::UndefinedColumn,
         "58P01" => SqlState::UndefinedFile,
+        "42710" => SqlState::DuplicateObject,
+        "42602" => SqlState::InvalidName,
+        "55006" => SqlState::ObjectInUse,
+        "55000" => SqlState::ObjectNotInPrerequisiteState,
+        "0A000" => SqlState::FeatureNotSupported,
         _ => SqlState::FeatureNotSupported,
     };
     PlannerError::Message {

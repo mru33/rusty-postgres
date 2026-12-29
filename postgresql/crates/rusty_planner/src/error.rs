@@ -69,6 +69,14 @@ pub enum SqlState {
     FeatureNotSupported,
     /// `42601`: malformed statement.
     SyntaxError,
+    /// `42710`: an object being created already exists.
+    DuplicateObject,
+    /// `42602`: an identifier contains invalid characters or is too short.
+    InvalidName,
+    /// `55006`: an object is in use by another process.
+    ObjectInUse,
+    /// `55000`: an object is not in a state that allows the operation.
+    ObjectNotInPrerequisiteState,
 }
 
 impl SqlState {
@@ -94,6 +102,10 @@ impl SqlState {
             Self::InvalidParameterValue => "22023",
             Self::FeatureNotSupported => "0A000",
             Self::SyntaxError => "42601",
+            Self::DuplicateObject => "42710",
+            Self::InvalidName => "42602",
+            Self::ObjectInUse => "55006",
+            Self::ObjectNotInPrerequisiteState => "55000",
         }
     }
 
@@ -119,6 +131,10 @@ impl SqlState {
             Self::InvalidParameterValue => "invalid_parameter_value",
             Self::FeatureNotSupported => "feature_not_supported",
             Self::SyntaxError => "syntax_error",
+            Self::DuplicateObject => "duplicate_object",
+            Self::InvalidName => "invalid_name",
+            Self::ObjectInUse => "object_in_use",
+            Self::ObjectNotInPrerequisiteState => "object_not_in_prerequisite_state",
         }
     }
 }
