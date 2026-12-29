@@ -47,6 +47,17 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     ] {
         scalar(registry, name, pair, OID_BOOL, true, function)?;
     }
+    // Record image comparison operators (PG pg_operator.dat).
+    for (name, function) in [
+        ("*=", record_image_eq as crate::function::ScalarFn),
+        ("*<>", record_image_ne),
+        ("*<", record_image_lt),
+        ("*<=", record_image_le),
+        ("*>", record_image_gt),
+        ("*>=", record_image_ge),
+    ] {
+        scalar(registry, name, pair, OID_BOOL, true, function)?;
+    }
     scalar(registry, "btrecordcmp", pair, OID_INT4, true, btrecordcmp)?;
     scalar(
         registry,
