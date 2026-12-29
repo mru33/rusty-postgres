@@ -1039,7 +1039,13 @@ fn invalid_text(type_name: &str, text: &str) -> FuncError {
 /// Maps a [`TypeError`] from a parser to a user-facing [`FuncError`].
 fn map_type_error(error: TypeError, type_name: &str, input: &str) -> FuncError {
     match error {
-        TypeError::NumericOverflow => FuncError::Overflow,
+        TypeError::NumericOverflow => {
+            if type_name == "interval" {
+                FuncError::DateTimeFieldOutOfRange("interval out of range".into())
+            } else {
+                FuncError::Overflow
+            }
+        }
         TypeError::InvalidInput(_) => {
             if matches!(
                 type_name,
@@ -1059,9 +1065,7 @@ fn map_type_error(error: TypeError, type_name: &str, input: &str) -> FuncError {
         }
         TypeError::OutOfRange(_) => {
             if type_name == "interval" {
-                FuncError::InvalidDatetimeFormat(format!(
-                    "invalid input syntax for type interval: \"{input}\""
-                ))
+                FuncError::DateTimeFieldOutOfRange("interval out of range".into())
             } else {
                 FuncError::DateTimeFieldOutOfRange(format!(
                     "date/time field value out of range: \"{input}\""

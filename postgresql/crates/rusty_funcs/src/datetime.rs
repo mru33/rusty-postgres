@@ -1854,9 +1854,9 @@ fn timestamp_shift(args: &[Datum], sign: i64) -> Result<Datum, FuncError> {
     Ok(Datum::Timestamp(timestamp.add_interval(interval).map_err(
         |error| match error {
             rusty_types::TypeError::OutOfRange(_) => {
-                FuncError::InvalidArgument("timestamp out of range".into())
+                FuncError::DateTimeFieldOutOfRange("timestamp out of range".into())
             }
-            _ => FuncError::Overflow,
+            _ => FuncError::DateTimeFieldOutOfRange("timestamp out of range".into()),
         },
     )?))
 }
@@ -1867,19 +1867,19 @@ fn scale_interval(interval: Interval, sign: i64) -> Result<Interval, FuncError> 
         i32::try_from(
             i64::from(interval.months)
                 .checked_mul(sign)
-                .ok_or(FuncError::Overflow)?,
+                .ok_or_else(|| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?,
         )
-        .map_err(|_| FuncError::Overflow)?,
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?,
         i32::try_from(
             i64::from(interval.days)
                 .checked_mul(sign)
-                .ok_or(FuncError::Overflow)?,
+                .ok_or_else(|| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?,
         )
-        .map_err(|_| FuncError::Overflow)?,
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?,
         interval
             .micros
             .checked_mul(sign)
-            .ok_or(FuncError::Overflow)?,
+            .ok_or_else(|| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?,
     ))
 }
 
@@ -1890,10 +1890,11 @@ fn timestamp_minus_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
     let difference = left
         .micros()
         .checked_sub(right.micros())
-        .ok_or(FuncError::Overflow)?;
+        .ok_or_else(|| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?;
     let days = difference.div_euclid(MICROS_PER_DAY);
     let micros = difference.rem_euclid(MICROS_PER_DAY);
-    let days = i32::try_from(days).map_err(|_| FuncError::Overflow)?;
+    let days = i32::try_from(days)
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?;
     Ok(Datum::Interval(Interval::new(0, days, micros)))
 }
 
@@ -2253,8 +2254,12 @@ fn justify_hours(args: &[Datum]) -> Result<Datum, FuncError> {
     let interval = interval_arg(args, 0)?;
     let days = interval.micros / MICROS_PER_DAY;
     let micros = interval.micros % MICROS_PER_DAY;
-    let days = i32::try_from(days).map_err(|_| FuncError::Overflow)?;
-    let days = interval.days.checked_add(days).ok_or(FuncError::Overflow)?;
+    let days = i32::try_from(days)
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?;
+    let days = interval
+        .days
+        .checked_add(days)
+        .ok_or_else(|| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?;
     Ok(Datum::Interval(Interval::new(
         interval.months,
         days,
@@ -2270,7 +2275,7 @@ fn justify_days(args: &[Datum]) -> Result<Datum, FuncError> {
     let months = interval
         .months
         .checked_add(months)
-        .ok_or(FuncError::Overflow)?;
+        .ok_or_else(|| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?;
     Ok(Datum::Interval(Interval::new(
         months,
         days,
@@ -2406,7 +2411,7 @@ fn interval_add(args: &[Datum]) -> Result<Datum, FuncError> {
             if left.is_positive_infinity() == right.is_positive_infinity() {
                 return Ok(Datum::Interval(left));
             }
-            return Err(FuncError::InvalidArgument("interval out of range".into()));
+            return Err(FuncError::DateTimeFieldOutOfRange("interval out of range".into()));
         }
         let infinite = if left.is_finite() { right } else { left };
         let finite = if left.is_finite() { left } else { right };
@@ -2430,15 +2435,15 @@ fn interval_add(args: &[Datum]) -> Result<Datum, FuncError> {
     let months = left
         .months
         .checked_add(right.months)
-        .ok_or(FuncError::Overflow)?;
+        .ok_or_else(|| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?;
     let days = left
         .days
         .checked_add(right.days)
-        .ok_or(FuncError::Overflow)?;
+        .ok_or_else(|| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?;
     let micros = left
         .micros
         .checked_add(right.micros)
-        .ok_or(FuncError::Overflow)?;
+        .ok_or_else(|| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?;
     Ok(Datum::Interval(Interval::new(months, days, micros)))
 }
 
@@ -2460,9 +2465,18 @@ fn interval_neg_value(interval: Interval) -> Result<Interval, FuncError> {
         });
     }
     Ok(Interval::new(
-        interval.months.checked_neg().ok_or(FuncError::Overflow)?,
-        interval.days.checked_neg().ok_or(FuncError::Overflow)?,
-        interval.micros.checked_neg().ok_or(FuncError::Overflow)?,
+        interval
+            .months
+            .checked_neg()
+            .ok_or_else(|| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?,
+        interval
+            .days
+            .checked_neg()
+            .ok_or_else(|| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?,
+        interval
+            .micros
+            .checked_neg()
+            .ok_or_else(|| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?,
     ))
 }
 
@@ -2477,7 +2491,7 @@ fn interval_neg(args: &[Datum]) -> Result<Datum, FuncError> {
 fn scale_interval_float(interval: Interval, factor: f64) -> Result<Interval, FuncError> {
     if !interval.is_finite() {
         if factor == 0.0 || factor.is_nan() {
-            return Err(FuncError::InvalidArgument("interval out of range".into()));
+            return Err(FuncError::DateTimeFieldOutOfRange("interval out of range".into()));
         }
         if (factor > 0.0) == interval.is_positive_infinity() {
             return Ok(Interval::INFINITY);
@@ -2486,7 +2500,7 @@ fn scale_interval_float(interval: Interval, factor: f64) -> Result<Interval, Fun
     }
     if !factor.is_finite() {
         if interval.is_zero() {
-            return Err(FuncError::InvalidArgument("interval out of range".into()));
+            return Err(FuncError::DateTimeFieldOutOfRange("interval out of range".into()));
         }
         return Ok(if factor.is_sign_negative() {
             Interval::NEG_INFINITY
@@ -2502,11 +2516,14 @@ fn scale_interval_float(interval: Interval, factor: f64) -> Result<Interval, Fun
     let fractional_days = days - whole_days;
     let micros = interval.micros as f64 * factor + fractional_days * MICROS_PER_DAY as f64;
     if !months.is_finite() || !days.is_finite() || !micros.is_finite() {
-        return Err(FuncError::Overflow);
+        return Err(FuncError::DateTimeFieldOutOfRange("interval out of range".into()));
     }
-    let months = i32::try_from(whole_months as i64).map_err(|_| FuncError::Overflow)?;
-    let days = i32::try_from(whole_days as i64).map_err(|_| FuncError::Overflow)?;
-    let micros = i64::try_from(micros.round() as i128).map_err(|_| FuncError::Overflow)?;
+    let months = i32::try_from(whole_months as i64)
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?;
+    let days = i32::try_from(whole_days as i64)
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?;
+    let micros = i64::try_from(micros.round() as i128)
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("interval out of range".into()))?;
     Ok(Interval::new(months, days, micros))
 }
 
@@ -2548,14 +2565,15 @@ fn date_minus_interval(args: &[Datum]) -> Result<Datum, FuncError> {
 fn date_interval(args: &[Datum], sign: i64) -> Result<Datum, FuncError> {
     let date = date_arg(args, 0)?;
     let interval = scale_interval(interval_arg(args, 1)?, sign)?;
-    let base = Timestamp::from_date_time(date, Time::MIDNIGHT).map_err(|_| FuncError::Overflow)?;
+    let base = Timestamp::from_date_time(date, Time::MIDNIGHT)
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("timestamp out of range".into()))?;
     base.add_interval(interval)
         .map(Datum::Timestamp)
         .map_err(|error| match error {
             rusty_types::TypeError::OutOfRange(_) => {
-                FuncError::InvalidArgument("timestamp out of range".into())
+                FuncError::DateTimeFieldOutOfRange("timestamp out of range".into())
             }
-            _ => FuncError::Overflow,
+            _ => FuncError::DateTimeFieldOutOfRange("timestamp out of range".into()),
         })
 }
 
@@ -2608,9 +2626,9 @@ fn timestamptz_plus_interval(args: &[Datum]) -> Result<Datum, FuncError> {
         .map(|value| Datum::TimestampTz(TimestampTz::from_micros(value.micros())))
         .map_err(|error| match error {
             rusty_types::TypeError::OutOfRange(_) => {
-                FuncError::InvalidArgument("timestamp out of range".into())
+                FuncError::DateTimeFieldOutOfRange("timestamp out of range".into())
             }
-            _ => FuncError::Overflow,
+            _ => FuncError::DateTimeFieldOutOfRange("timestamp out of range".into()),
         })
 }
 
@@ -2624,9 +2642,9 @@ fn timestamptz_minus_interval(args: &[Datum]) -> Result<Datum, FuncError> {
         .map(|value| Datum::TimestampTz(TimestampTz::from_micros(value.micros())))
         .map_err(|error| match error {
             rusty_types::TypeError::OutOfRange(_) => {
-                FuncError::InvalidArgument("timestamp out of range".into())
+                FuncError::DateTimeFieldOutOfRange("timestamp out of range".into())
             }
-            _ => FuncError::Overflow,
+            _ => FuncError::DateTimeFieldOutOfRange("timestamp out of range".into()),
         })
 }
 
