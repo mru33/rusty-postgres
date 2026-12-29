@@ -1,0 +1,13 @@
+# Keep Docker build context small (avoid blowing up WSL/Docker disk)
+.git
+tmp
+target
+targets
+.verify
+no_rust
+**/target
+**/.DS_Store
+**/*.log
+**/*.pid
+books
+pgadmin
