@@ -34,6 +34,10 @@ impl ExecNode for FilterNode {
                 Ok(mask) => mask,
                 Err(error) => return Some(Err(error)),
             };
+            // Fast path: keep the original batch when every row matches.
+            if mask.len() == batch.len() && mask.iter().all(|&keep| keep) {
+                return Some(Ok(batch));
+            }
             let filtered = batch.filter(&mask);
             if !filtered.is_empty() {
                 return Some(Ok(filtered));

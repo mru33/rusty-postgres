@@ -569,11 +569,12 @@ impl CompiledExpr {
                     .map(|arg| arg.eval(batch))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut out = Vec::with_capacity(batch.len());
+                let mut datums: Vec<Datum> = Vec::with_capacity(arg_vectors.len());
                 for row in 0..batch.len() {
-                    let datums: Vec<Datum> = arg_vectors
-                        .iter()
-                        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
-                        .collect();
+                    datums.clear();
+                    for vector in &arg_vectors {
+                        datums.push(vector.get(row).unwrap_or(Datum::Null));
+                    }
                     let value = if *user_defined {
                         self.user_functions
                             .as_ref()
