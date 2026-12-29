@@ -14,6 +14,7 @@
 //! | [`FuncError::InvalidArgument`] | `22023` | `invalid_parameter_value` |
 //! | [`FuncError::InvalidArgumentForPowerFunction`] | `2201F` | `invalid_argument_for_power_function` |
 //! | [`FuncError::InvalidArgumentForLogarithm`] | `2201E` | `invalid_argument_for_logarithm` |
+//! | [`FuncError::InvalidArgumentForWidthBucket`] | `2201G` | `invalid_argument_for_width_bucket_function` |
 //! | [`FuncError::OutOfRange`] | `22003` | `numeric_value_out_of_range` |
 //! | [`FuncError::NullValueNotAllowed`] | `23502` | `not_null_violation` |
 //! | [`FuncError::DuplicateJsonObjectKey`] | `22033` | `duplicate_json_object_key_value` |
@@ -65,6 +66,11 @@ pub enum FuncError {
     ///
     /// The string is the user-facing message.
     InvalidArgumentForLogarithm(String),
+    /// An argument to `width_bucket` is outside the accepted domain
+    /// (`2201G`).
+    ///
+    /// The string is the user-facing message.
+    InvalidArgumentForWidthBucket(String),
     /// A numeric or floating-point result is outside the representable range
     /// (`22003`).
     ///
@@ -118,6 +124,7 @@ impl FuncError {
             Self::InvalidArgument(_) => "22023",
             Self::InvalidArgumentForPowerFunction(_) => "2201F",
             Self::InvalidArgumentForLogarithm(_) => "2201E",
+            Self::InvalidArgumentForWidthBucket(_) => "2201G",
             Self::OutOfRange(_) => "22003",
             Self::UndefinedType(_) => "42704",
             Self::NullValueNotAllowed(_) => "23502",
@@ -161,6 +168,7 @@ impl fmt::Display for FuncError {
             Self::InvalidArgument(message)
             | Self::InvalidArgumentForPowerFunction(message)
             | Self::InvalidArgumentForLogarithm(message)
+            | Self::InvalidArgumentForWidthBucket(message)
             | Self::OutOfRange(message)
             | Self::NullValueNotAllowed(message)
             | Self::DuplicateJsonObjectKey(message)

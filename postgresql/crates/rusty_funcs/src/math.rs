@@ -863,24 +863,23 @@ fn mod_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
     numeric_ops::modulo(&numeric_arg(args, 0)?, &numeric_arg(args, 1)?).map(Datum::Numeric)
 }
 
-/// Shared `width_bucket` computation.
-fn bucket(operand: f64, low: f64, high: f64, count: i32) -> Result<Datum, FuncError> {
-    if count <= 0 {
-        return Err(FuncError::InvalidArgument(
-            "count must be greater than zero".into(),
-        ));
-    }
-    if low == high {
-        return Err(FuncError::InvalidArgument(
-            "lower bound cannot equal upper bound".into(),
-        ));
-    }
-    let bucket = if operand < low {
+/// Shared `width_bucket` computation after argument validation.
+fn bucket_value(operand: f64, low: f64, high: f64, count: i32) -> Result<Datum, FuncError> {
+    let bucket = if low < high {
+        if operand < low {
+            0
+        } else if operand >= high {
+            i64::from(count) + 1
+        } else {
+            let fraction = (operand - low) / (high - low);
+            (fraction * f64::from(count)).floor() as i64 + 1
+        }
+    } else if operand > low {
         0
-    } else if operand >= high {
+    } else if operand <= high {
         i64::from(count) + 1
     } else {
-        let fraction = (operand - low) / (high - low);
+        let fraction = (low - operand) / (low - high);
         (fraction * f64::from(count)).floor() as i64 + 1
     };
     i32::try_from(bucket)
@@ -888,9 +887,33 @@ fn bucket(operand: f64, low: f64, high: f64, count: i32) -> Result<Datum, FuncEr
         .map_err(|_| FuncError::Overflow)
 }
 
+fn width_bucket_f64(operand: f64, low: f64, high: f64, count: i32) -> Result<Datum, FuncError> {
+    if count <= 0 {
+        return Err(FuncError::InvalidArgumentForWidthBucket(
+            "count must be greater than zero".into(),
+        ));
+    }
+    if operand.is_nan() || low.is_nan() || high.is_nan() {
+        return Err(FuncError::InvalidArgumentForWidthBucket(
+            "operand, lower bound, and upper bound cannot be NaN".into(),
+        ));
+    }
+    if low.is_infinite() || high.is_infinite() {
+        return Err(FuncError::InvalidArgumentForWidthBucket(
+            "lower and upper bounds must be finite".into(),
+        ));
+    }
+    if low == high {
+        return Err(FuncError::InvalidArgumentForWidthBucket(
+            "lower bound cannot equal upper bound".into(),
+        ));
+    }
+    bucket_value(operand, low, high, count)
+}
+
 /// `width_bucket(float8, float8, float8, int4)`.
 fn width_bucket_float8(args: &[Datum]) -> Result<Datum, FuncError> {
-    bucket(
+    width_bucket_f64(
         float8_arg(args, 0)?,
         float8_arg(args, 1)?,
         float8_arg(args, 2)?,
@@ -900,18 +923,37 @@ fn width_bucket_float8(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `width_bucket(numeric, numeric, numeric, int4)`.
 fn width_bucket_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
-    let as_f64 = |value: Numeric| value.to_string().parse::<f64>().unwrap_or(f64::NAN);
-    bucket(
-        as_f64(numeric_arg(args, 0)?),
-        as_f64(numeric_arg(args, 1)?),
-        as_f64(numeric_arg(args, 2)?),
-        int4_arg(args, 3)?,
-    )
+    let operand = numeric_arg(args, 0)?;
+    let low = numeric_arg(args, 1)?;
+    let high = numeric_arg(args, 2)?;
+    let count = int4_arg(args, 3)?;
+    if count <= 0 {
+        return Err(FuncError::InvalidArgumentForWidthBucket(
+            "count must be greater than zero".into(),
+        ));
+    }
+    if operand.is_nan() || low.is_nan() || high.is_nan() {
+        return Err(FuncError::InvalidArgumentForWidthBucket(
+            "operand, lower bound, and upper bound cannot be NaN".into(),
+        ));
+    }
+    if low.is_infinite() || high.is_infinite() {
+        return Err(FuncError::InvalidArgumentForWidthBucket(
+            "lower and upper bounds must be finite".into(),
+        ));
+    }
+    if low == high {
+        return Err(FuncError::InvalidArgumentForWidthBucket(
+            "lower bound cannot equal upper bound".into(),
+        ));
+    }
+    let as_f64 = |value: &Numeric| value.to_string().parse::<f64>().unwrap_or(f64::NAN);
+    bucket_value(as_f64(&operand), as_f64(&low), as_f64(&high), count)
 }
 
 /// `width_bucket(int4, int4, int4, int4)`.
 fn width_bucket_int4(args: &[Datum]) -> Result<Datum, FuncError> {
-    bucket(
+    width_bucket_f64(
         f64::from(int4_arg(args, 0)?),
         f64::from(int4_arg(args, 1)?),
         f64::from(int4_arg(args, 2)?),

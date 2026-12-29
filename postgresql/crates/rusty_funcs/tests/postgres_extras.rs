@@ -863,19 +863,112 @@ fn width_bucket_places_values() {
         ),
         Datum::Int4(3)
     );
+    let err = call_err(
+        &registry,
+        "width_bucket",
+        &[
+            Datum::Float8(1.0),
+            Datum::Float8(0.0),
+            Datum::Float8(10.0),
+            Datum::Int4(0),
+        ],
+    );
+    assert!(matches!(err, FuncError::InvalidArgumentForWidthBucket(_)));
+    assert_eq!(err.sqlstate(), "2201G");
+}
+
+#[test]
+fn width_bucket_rejects_nan_infinite_bounds_and_handles_descending() {
+    let registry = Registry::bootstrap();
+
+    let nan_err = call_err(
+        &registry,
+        "width_bucket",
+        &[
+            Datum::Float8(f64::NAN),
+            Datum::Float8(0.0),
+            Datum::Float8(10.0),
+            Datum::Int4(5),
+        ],
+    );
     assert!(matches!(
-        call_err(
+        nan_err,
+        FuncError::InvalidArgumentForWidthBucket(_)
+    ));
+    assert_eq!(nan_err.sqlstate(), "2201G");
+    assert_eq!(
+        nan_err.to_string(),
+        "operand, lower bound, and upper bound cannot be NaN"
+    );
+
+    let inf_bound_err = call_err(
+        &registry,
+        "width_bucket",
+        &[
+            Datum::Float8(1.0),
+            Datum::Float8(f64::NEG_INFINITY),
+            Datum::Float8(10.0),
+            Datum::Int4(5),
+        ],
+    );
+    assert_eq!(inf_bound_err.sqlstate(), "2201G");
+    assert_eq!(
+        inf_bound_err.to_string(),
+        "lower and upper bounds must be finite"
+    );
+
+    let equal_bounds_err = call_err(
+        &registry,
+        "width_bucket",
+        &[
+            Datum::Float8(1.0),
+            Datum::Float8(5.0),
+            Datum::Float8(5.0),
+            Datum::Int4(5),
+        ],
+    );
+    assert_eq!(equal_bounds_err.sqlstate(), "2201G");
+    assert_eq!(
+        equal_bounds_err.to_string(),
+        "lower bound cannot equal upper bound"
+    );
+
+    // Descending bounds are supported by PostgreSQL.
+    assert_eq!(
+        call(
             &registry,
             "width_bucket",
             &[
-                Datum::Float8(1.0),
-                Datum::Float8(0.0),
+                Datum::Float8(5.0),
                 Datum::Float8(10.0),
-                Datum::Int4(0)
+                Datum::Float8(0.0),
+                Datum::Int4(5),
             ]
         ),
-        FuncError::InvalidArgument(_)
-    ));
+        Datum::Int4(3)
+    );
+
+    // Infinite operand is allowed when bounds are finite.
+    assert_eq!(
+        call(
+            &registry,
+            "width_bucket",
+            &[
+                Datum::Float8(f64::INFINITY),
+                Datum::Float8(0.0),
+                Datum::Float8(10.0),
+                Datum::Int4(5),
+            ]
+        ),
+        Datum::Int4(6)
+    );
+
+    let numeric_nan_err = call_err(
+        &registry,
+        "width_bucket",
+        &[numeric("NaN"), numeric("0"), numeric("10"), Datum::Int4(5)],
+    );
+    assert_eq!(numeric_nan_err.sqlstate(), "2201G");
 }
 
 #[test]
