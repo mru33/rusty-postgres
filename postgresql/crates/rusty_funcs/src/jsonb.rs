@@ -821,22 +821,6 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
-        "jsonb_populate_record",
-        &[OID_ANY, OID_JSONB],
-        OID_ANY,
-        true,
-        jsonb_populate_record,
-    )?;
-    scalar(
-        registry,
-        "jsonb_to_record",
-        &[OID_JSONB],
-        OID_ANY,
-        true,
-        jsonb_to_record,
-    )?;
-    scalar(
-        registry,
         "jsonb_subscript",
         &[OID_JSONB, OID_TEXT],
         OID_JSONB,
@@ -2321,20 +2305,6 @@ fn set_lax_impl(args: &[Datum], create: bool, treatment: &str) -> Result<Datum, 
         }
         other => Err(wrong_type("jsonb", Some(other))),
     }
-}
-
-/// `jsonb_populate_record(base, jsonb)`: recognized but not implemented.
-fn jsonb_populate_record(_: &[Datum]) -> Result<Datum, FuncError> {
-    Err(FuncError::Unsupported(
-        "jsonb_populate_record is not supported".into(),
-    ))
-}
-
-/// `jsonb_to_record(jsonb)`: recognized but not implemented.
-fn jsonb_to_record(_: &[Datum]) -> Result<Datum, FuncError> {
-    Err(FuncError::Unsupported(
-        "jsonb_to_record is not supported".into(),
-    ))
 }
 
 /// `jsonb_subscript_set(target, key, value)`.

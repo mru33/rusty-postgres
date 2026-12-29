@@ -21864,6 +21864,7 @@ impl EngineInner {
                                         span: rusty_sql::Span::default(),
                                     },
                                     columns: view_columns,
+                                    column_types: Vec::new(),
                                     span: rusty_sql::Span::default(),
                                 }),
                             };
@@ -23414,6 +23415,7 @@ impl EngineInner {
                                 span,
                             },
                             columns,
+                            column_types: Vec::new(),
                             span,
                         }),
                     },
@@ -33821,12 +33823,31 @@ fn is_alias_column(name: &str) -> bool {
 fn apply_type_metadata_to_catalog(catalog: &mut Catalog, ddl: &DdlState) {
     for meta in ddl.types.values() {
         if meta.kind == UserTypeKind::Composite {
+            let attnums: Vec<i16> = catalog
+                .relation_by_oid(Oid::new(meta.relation_oid))
+                .map(|relation| {
+                    relation
+                        .visible_attributes()
+                        .map(|attribute| attribute.attnum)
+                        .collect()
+                })
+                .unwrap_or_default();
             catalog.set_composite_fields(
                 Oid::new(meta.oid),
                 meta.attributes
                     .iter()
-                    .map(|attribute| {
-                        (attribute.name.clone(), Oid::new(attribute.type_oid))
+                    .enumerate()
+                    .map(|(index, attribute)| {
+                        let attnum = attnums
+                            .get(index)
+                            .copied()
+                            .unwrap_or(i16::try_from(index + 1).unwrap_or(i16::MAX));
+                        let type_oid = ddl
+                            .declared_types
+                            .get(&(meta.relation_oid, attnum))
+                            .copied()
+                            .unwrap_or(attribute.type_oid);
+                        (attribute.name.clone(), Oid::new(type_oid))
                     })
                     .collect(),
             );

@@ -37,6 +37,21 @@ pub struct RangeTblEntry {
     pub function: Option<FromFunction>,
 }
 
+/// One analyzed JSON record conversion call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonRecordCall {
+    /// Which conversion is performed.
+    pub kind: rusty_funcs::JsonRecordKind,
+    /// Whether the JSON argument is the binary (`jsonb`) form.
+    pub is_jsonb: bool,
+    /// Base record for `*populate_record*` calls.
+    pub base: Option<Box<Expr>>,
+    /// JSON/JSONB argument.
+    pub json: Box<Expr>,
+    /// Target fields in output order.
+    pub fields: Vec<rusty_funcs::RecordField>,
+}
+
 /// One analyzed set-returning function call in a `FROM` clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FromFunctionCall {
@@ -44,6 +59,8 @@ pub struct FromFunctionCall {
     pub name: String,
     /// Analyzed argument expressions.
     pub args: Vec<Expr>,
+    /// JSON record conversion when this call is one of the record functions.
+    pub record: Option<JsonRecordCall>,
 }
 
 /// A `FROM` item that scans one or more set-returning function calls at
@@ -483,6 +500,14 @@ pub enum Expr {
         /// Result type OID.
         result_type: u32,
     },
+    /// A JSON record conversion (`json[b]_populate_record[set]`,
+    /// `json[b]_to_record[set]` or `jsonb_populate_record_valid`).
+    JsonRecord {
+        /// Conversion kind, arguments and target fields.
+        call: JsonRecordCall,
+        /// Result type OID.
+        result_type: u32,
+    },
     /// An aggregate call.
     Aggregate(AggregateExpr),
     /// A `CASE` expression.
@@ -641,6 +666,7 @@ impl Expr {
             Self::Op { result_type, .. }
             | Self::Unary { result_type, .. }
             | Self::Func { result_type, .. }
+            | Self::JsonRecord { result_type, .. }
             | Self::Case { result_type, .. }
             | Self::Coalesce { result_type, .. }
             | Self::NullIf { result_type, .. }
@@ -730,6 +756,12 @@ impl Expr {
             | Self::Least { args, .. }
             | Self::Coalesce { args, .. } => args.iter().any(Self::contains_aggregate),
             Self::Func { args, .. } => args.iter().any(Self::contains_aggregate),
+            Self::JsonRecord { call, .. } => {
+                call.base
+                    .as_deref()
+                    .is_some_and(Self::contains_aggregate)
+                    || call.json.contains_aggregate()
+            }
             Self::Case {
                 operand,
                 whens,
@@ -916,6 +948,12 @@ impl Expr {
                     }
                 }
             }
+            Self::JsonRecord { call, .. } => {
+                if let Some(base) = &call.base {
+                    base.collect_vars(out);
+                }
+                call.json.collect_vars(out);
+            }
             Self::Const(_) | Self::Param(_) | Self::Default => {}
         }
     }
@@ -1042,6 +1080,12 @@ impl Expr {
                         expr.collect_non_aggregate_vars(out);
                     }
                 }
+            }
+            Self::JsonRecord { call, .. } => {
+                if let Some(base) = &call.base {
+                    base.collect_non_aggregate_vars(out);
+                }
+                call.json.collect_non_aggregate_vars(out);
             }
             Self::Var(var) => out.push(var.clone()),
             Self::Const(_) | Self::Param(_) | Self::Default => {}
@@ -1201,6 +1245,12 @@ impl Expr {
                         expr.collect_subqueries(out);
                     }
                 }
+            }
+            Self::JsonRecord { call, .. } => {
+                if let Some(base) = &call.base {
+                    base.collect_subqueries(out);
+                }
+                call.json.collect_subqueries(out);
             }
             Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => {}
         }
@@ -1362,6 +1412,12 @@ impl Expr {
                     }
                 }
             }
+            Self::JsonRecord { call, .. } => {
+                if let Some(base) = &call.base {
+                    base.collect_aggregates(out);
+                }
+                call.json.collect_aggregates(out);
+            }
             Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => {}
         }
     }
@@ -1497,6 +1553,12 @@ impl Expr {
                         expr.collect_windows(out);
                     }
                 }
+            }
+            Self::JsonRecord { call, .. } => {
+                if let Some(base) = &call.base {
+                    base.collect_windows(out);
+                }
+                call.json.collect_windows(out);
             }
             Self::WindowFunc(_)
             | Self::ScalarSubquery(_)

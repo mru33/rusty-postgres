@@ -58,6 +58,14 @@ pub fn function_arg_names(name: &str) -> Option<&'static [&'static str]> {
         "pg_replication_slot_advance" => Some(&["slot_name", "upto_lsn"]),
         "pg_logical_emit_message" => Some(&["transactional", "prefix", "content"]),
         "pg_get_publication_tables" => Some(&["pubname"]),
+        "json_populate_record"
+        | "jsonb_populate_record"
+        | "json_populate_recordset"
+        | "jsonb_populate_recordset"
+        | "jsonb_populate_record_valid" => Some(&["base", "from_json"]),
+        "json_to_record" | "jsonb_to_record" | "json_to_recordset" | "jsonb_to_recordset" => {
+            Some(&["from_json"])
+        }
         _ => None,
     }
 }

@@ -707,6 +707,7 @@ impl<'a> Planner<'a> {
             .map(|call| FunctionCallPlan {
                 name: call.name.clone(),
                 args: call.args.clone(),
+                record: call.record.clone(),
             })
             .collect();
         let rows = 100.0;
@@ -2791,6 +2792,12 @@ fn from_function_params(function: &FromFunction) -> Vec<Var> {
     for call in &function.functions {
         for arg in &call.args {
             arg.collect_vars(&mut vars);
+        }
+        if let Some(record) = &call.record {
+            if let Some(base) = &record.base {
+                base.collect_vars(&mut vars);
+            }
+            record.json.collect_vars(&mut vars);
         }
     }
     let mut params: Vec<Var> = vars

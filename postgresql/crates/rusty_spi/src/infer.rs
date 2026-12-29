@@ -372,6 +372,12 @@ fn infer_expr(expr: &mut Expr, context: &Context<'_>) {
                 }
             }
         }
+        Expr::JsonRecord { call, .. } => {
+            if let Some(base) = &mut call.base {
+                infer_expr(base, context);
+            }
+            infer_expr(&mut call.json, context);
+        }
         Expr::Var(_) | Expr::Const(_) | Expr::Default => {}
     }
 }

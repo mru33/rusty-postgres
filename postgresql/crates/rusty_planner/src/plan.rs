@@ -9,7 +9,7 @@ use rusty_catalog::Oid;
 
 use crate::cost::Cost;
 use crate::index::PathKey;
-use crate::query::{Assignment, Expr, JoinType, SortGroupClause, TargetEntry};
+use crate::query::{Assignment, Expr, JoinType, JsonRecordCall, SortGroupClause, TargetEntry};
 
 /// One column of a plan node's output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -539,6 +539,8 @@ pub struct FunctionCallPlan {
     /// Argument expressions, already analyzed (outer references keep their
     /// `varlevelsup`).
     pub args: Vec<Expr>,
+    /// JSON record conversion when this call is one of the record functions.
+    pub record: Option<JsonRecordCall>,
 }
 
 /// A scan of set-returning functions in `FROM`, evaluated when the node runs.

@@ -22,8 +22,8 @@ use std::sync::OnceLock;
 
 use rusty_catalog::{Catalog, CatalogError, Oid, PartitionKey, RelKind, Relation};
 use rusty_funcs::{
-    JsonBehaviorKind, JsonFuncKind, Registry, ResolvedJsonOutcome, eval_json_function,
-    resolve_json_outcome,
+    JsonBehaviorKind, JsonFuncKind, JsonRecordKind, RecordField, RecordFieldType, Registry,
+    ResolvedJsonOutcome, eval_json_function, resolve_json_outcome,
 };
 use rusty_sql::Span;
 use rusty_sql::ast::{
@@ -54,7 +54,8 @@ use crate::query::{
     CreateDomainQuery, CreateIndexColumn, CreateIndexQuery, CreateSchemaQuery, CreateSequenceQuery,
     CreateTableQuery, CreateTypeQuery, CreateViewQuery, DeleteQuery, DropObjectKind,
     DropObjectQuery, DropTarget, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType,
-    JsonBehaviorExpr, MergeActionPlan, MergeQuery, MergeWhenPlan, OnConflictAction, OnConflictPlan,
+    JsonBehaviorExpr, JsonRecordCall, MergeActionPlan, MergeQuery, MergeWhenPlan,
+    OnConflictAction, OnConflictPlan,
     OnConflictTarget, OpKind, Param, Query, RangeTblEntry, ResolvedColumn, SelectQuery,
     SortGroupClause, TargetEntry, TruncateQuery, TruncateTarget, UnaryKind, UpdateQuery, Var,
     WindowFrame, WindowFrameBound, WindowFrameExclusion, WindowFrameMode, WindowFuncExpr,
@@ -180,6 +181,7 @@ fn expression_output_name(expr: &Expr) -> String {
             _ => name.clone(),
         },
         Expr::JsonFunction { kind, .. } => kind.sql_name().to_owned(),
+        Expr::JsonRecord { call, .. } => call.kind.function_name(call.is_jsonb).to_owned(),
         Expr::Aggregate(aggregate) => aggregate.name.clone(),
         Expr::Cast { expr, .. } => expression_output_name(expr),
         Expr::FieldAccess { field, .. } => field.clone(),
@@ -866,6 +868,12 @@ fn contains_subquery(expr: &Expr) -> bool {
                     .and_then(|behavior| behavior.expr.as_deref())
                     .is_some_and(contains_subquery)
         }
+        Expr::JsonRecord { call, .. } => {
+            call.base
+                .as_deref()
+                .is_some_and(contains_subquery)
+                || contains_subquery(&call.json)
+        }
         Expr::Var(_) | Expr::Const(_) | Expr::Param(_) | Expr::Default => false,
     }
 }
@@ -1547,6 +1555,8 @@ struct AnalyzedFromFunction {
     result_type: u32,
     /// The constant value, when every argument is constant.
     constant: Option<Datum>,
+    /// JSON record conversion when this is one of the record functions.
+    record: Option<JsonRecordCall>,
 }
 
 /// One evaluated set-returning function call in a `FROM` clause.
@@ -1778,7 +1788,37 @@ fn analyze_from_functions(
             };
             let expected_name = function_basename(&call.name);
             let ctx = Ctx::new(catalog, &[], &levels);
-            let analyzed = analyze_expr(expression, &ctx, false)?;
+            let record_function = if functions.len() == 1 {
+                JsonRecordKind::from_function_name(&expected_name)
+            } else {
+                None
+            };
+            let analyzed = if let Some((kind, is_jsonb)) = record_function {
+                analyze_json_record_expr(
+                    &ctx,
+                    call,
+                    kind,
+                    is_jsonb,
+                    alias.as_ref(),
+                    false,
+                )?
+            } else {
+                analyze_expr(expression, &ctx, false)?
+            };
+            let analyzed = match analyzed {
+                Expr::JsonRecord { call: record, .. } => {
+                    let name = record.kind.function_name(record.is_jsonb).to_owned();
+                    analyzed_functions.push(AnalyzedFromFunction {
+                        name,
+                        args: Vec::new(),
+                        result_type: OID_TEXT,
+                        constant: None,
+                        record: Some(record),
+                    });
+                    continue;
+                }
+                other => other,
+            };
             let Expr::Func {
                 name,
                 args,
@@ -1799,6 +1839,7 @@ fn analyze_from_functions(
                 args: args.clone(),
                 result_type: *result_type,
                 constant: eval_constant_expression(&analyzed)?,
+                record: None,
             });
         }
     }
@@ -1836,15 +1877,23 @@ fn analyze_from_functions(
         );
     }
 
-    let mut columns: Vec<(String, u32)> = analyzed_functions
-        .iter()
-        .map(|function| {
-            (
+    let mut columns: Vec<(String, u32)> = Vec::new();
+    for function in &analyzed_functions {
+        if let Some(record) = &function.record {
+            if record.kind == JsonRecordKind::PopulateRecordValid {
+                columns.push((function.name.clone(), OID_BOOL));
+            } else {
+                for field in &record.fields {
+                    columns.push((field.name.clone(), field.field_type.output_oid()));
+                }
+            }
+        } else {
+            columns.push((
                 function.name.clone(),
                 infer_from_function_type(&Datum::Null, function.result_type, &function.args),
-            )
-        })
-        .collect();
+            ));
+        }
+    }
     if with_ordinality {
         columns.push(("ordinality".to_owned(), OID_INT8));
     }
@@ -1881,6 +1930,7 @@ fn analyze_from_functions(
                 .map(|function| crate::query::FromFunctionCall {
                     name: function.name.clone(),
                     args: function.args.clone(),
+                    record: function.record.clone(),
                 })
                 .collect(),
             with_ordinality,
@@ -2582,6 +2632,27 @@ fn eval_constant_expression(expr: &Expr) -> Result<Option<Datum>, PlannerError> 
                 .call(name, &values)
                 .map(Some)
                 .map_err(|error| from_function_error(error, None))
+        }
+        Expr::JsonRecord { call, .. } => {
+            let base = match &call.base {
+                Some(base) => match eval_constant_expression(base)? {
+                    Some(value) => Some(value),
+                    None => return Ok(None),
+                },
+                None => None,
+            };
+            let Some(json) = eval_constant_expression(&call.json)? else {
+                return Ok(None);
+            };
+            rusty_funcs::eval_json_record(
+                call.kind,
+                call.is_jsonb,
+                &call.fields,
+                base.as_ref(),
+                &json,
+            )
+            .map(Some)
+            .map_err(|error| from_function_error(error, None))
         }
         Expr::JsonFunction {
             kind,
@@ -3964,6 +4035,26 @@ fn analyze_expr(
                 return Ok(Expr::Var(whole_row_var(&rte, column, level)));
             }
             let base = analyze_expr(inner, ctx, allow_aggregates)?;
+            if let Expr::JsonRecord { call, .. } = &base {
+                let found = call
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, field_def)| field_def.name == field.value)
+                    .map(|(index, field_def)| (index, field_def.field_type.output_oid()));
+                let Some((index, result_type)) = found else {
+                    return Err(PlannerError::UndefinedColumn {
+                        name: field.value.clone(),
+                        position: position(field.span),
+                    });
+                };
+                return Ok(Expr::FieldAccess {
+                    expr: Box::new(base),
+                    index,
+                    field: field.value.clone(),
+                    result_type,
+                });
+            }
             let composite = composite_type_of_expr(ctx, &base)
                 .or_else(|| match &inner.kind {
                     ExprKind::Cast { type_name, .. } => {
@@ -3999,11 +4090,21 @@ fn analyze_expr(
                     position: position(field.span),
                 });
             };
+            let result_type = result_type.value();
+            let result_type = if ctx
+                .catalog
+                .composite_fields(Oid::new(result_type))
+                .is_some()
+            {
+                OID_TEXT
+            } else {
+                result_type
+            };
             Ok(Expr::FieldAccess {
                 expr: Box::new(base),
                 index,
                 field: field.value.clone(),
-                result_type: result_type.value(),
+                result_type,
             })
         }
         ExprKind::Grouping(args) => {
@@ -4978,6 +5079,13 @@ fn analyze_function(
         }
     }
 
+    if let Some((kind, is_jsonb)) = JsonRecordKind::from_function_name(&name) {
+        if matches!(kind, JsonRecordKind::ToRecord | JsonRecordKind::ToRecordSet) {
+            return Err(column_definition_list_required(position));
+        }
+        return analyze_json_record_expr(ctx, call, kind, is_jsonb, None, allow_aggregates);
+    }
+
     // Scalar functions.
     let mut args = Vec::new();
     for arg in &call.args {
@@ -5655,6 +5763,209 @@ fn coerce_to_target_column(
         }
         other => coerce_to(other, column.type_oid, position),
     }
+}
+
+/// Builds the PostgreSQL error raised when a `record`-returning function has
+/// no column definition list.
+fn column_definition_list_required(position: Option<usize>) -> PlannerError {
+    PlannerError::Syntax {
+        message: "a column definition list is required for functions returning \"record\""
+            .to_owned(),
+        position,
+    }
+}
+
+/// Builds the descriptor for a type OID, recursing into composite fields.
+fn record_field_type_from_oid(catalog: &Catalog, type_oid: u32, depth: usize) -> RecordFieldType {
+    if depth < 32
+        && let Some(fields) = record_fields_from_composite_type(catalog, type_oid)
+        && !fields.is_empty()
+    {
+        return RecordFieldType::Composite { type_oid, fields };
+    }
+    if depth < 32
+        && let Some(element_oid) = rusty_types::typeio::array_element_oid(type_oid)
+    {
+        return RecordFieldType::Array {
+            type_oid,
+            element: Box::new(record_field_type_from_oid(catalog, element_oid, depth + 1)),
+        };
+    }
+    RecordFieldType::Scalar { type_oid }
+}
+
+/// Builds field descriptors from a composite type's catalog attributes.
+fn record_fields_from_composite_type(catalog: &Catalog, type_oid: u32) -> Option<Vec<RecordField>> {
+    let attributes = catalog.composite_fields(Oid::new(type_oid))?;
+    Some(
+        attributes
+            .iter()
+            .map(|(name, field_oid)| RecordField {
+                name: name.clone(),
+                field_type: record_field_type_from_oid(catalog, field_oid.value(), 0),
+            })
+            .collect(),
+    )
+}
+
+/// Builds field descriptors from a range-table entry's columns.
+fn record_fields_from_rte(catalog: &Catalog, rte: &RangeTblEntry) -> Vec<RecordField> {
+    rte
+        .columns
+        .iter()
+        .filter(|column| !column.hidden_from_star)
+        .map(|column| {
+            let type_oid = if rte.relation_oid.is_valid() {
+                catalog
+                    .declared_type(rte.relation_oid, column.attnum)
+                    .map_or(column.type_oid, |declared| declared.value())
+            } else {
+                column.type_oid
+            };
+            RecordField {
+                name: column.name.clone(),
+                field_type: record_field_type_from_oid(catalog, type_oid, 0),
+            }
+        })
+        .collect()
+}
+
+/// Builds field descriptors from a column definition list on a function alias.
+fn record_fields_from_alias(
+    catalog: &Catalog,
+    alias: &Alias,
+) -> Result<Vec<RecordField>, PlannerError> {
+    if alias.columns.is_empty()
+        || alias.column_types.len() != alias.columns.len()
+        || alias.column_types.iter().any(Option::is_none)
+    {
+        return Err(column_definition_list_required(position(alias.span)));
+    }
+    let mut fields = Vec::with_capacity(alias.columns.len());
+    for (column, type_name) in alias.columns.iter().zip(&alias.column_types) {
+        let type_name = type_name.as_ref().expect("checked above");
+        let field_type = record_field_type_from_type_name(catalog, type_name)?;
+        fields.push(RecordField {
+            name: column.value.clone(),
+            field_type,
+        });
+    }
+    Ok(fields)
+}
+
+/// Builds a field descriptor from a parsed type name in a column definition
+/// list.
+fn record_field_type_from_type_name(
+    catalog: &Catalog,
+    type_name: &TypeName,
+) -> Result<RecordFieldType, PlannerError> {
+    if type_name.array_dims.is_empty() {
+        if let Some(composite) = resolve_composite_type(catalog, type_name) {
+            return Ok(record_field_type_from_oid(catalog, composite.value(), 0));
+        }
+        let resolved = resolve_type_name(catalog, type_name)?;
+        return Ok(record_field_type_from_oid(catalog, resolved, 0));
+    }
+    let element_oid = resolve_base_type_name(catalog, type_name)?;
+    let array_oid = resolve_type_name(catalog, type_name)?;
+    Ok(RecordFieldType::Array {
+        type_oid: array_oid,
+        element: Box::new(record_field_type_from_oid(catalog, element_oid, 0)),
+    })
+}
+
+/// Analyzes the first argument of `*populate_record*` and returns its
+/// expression plus the record's fields.
+fn analyze_record_base(
+    ctx: &Ctx<'_>,
+    arg: &SqlExpr,
+    allow_aggregates: bool,
+    function_name: &str,
+) -> Result<(Expr, Vec<RecordField>), PlannerError> {
+    if let Some((level, rte)) = whole_row_of_sql_expr(ctx, arg)? {
+        let fields = record_fields_from_rte(ctx.catalog, &rte);
+        return Ok((whole_row_expr(&rte, level), fields));
+    }
+    let analyzed = analyze_expr(arg, ctx, allow_aggregates)?;
+    if let Expr::JsonRecord { call, .. } = &analyzed {
+        let fields = call.fields.clone();
+        return Ok((analyzed, fields));
+    }
+    let composite = match &arg.kind {
+        ExprKind::Cast { type_name, .. } => resolve_composite_type(ctx.catalog, type_name),
+        _ => None,
+    }
+    .or_else(|| composite_type_of_expr(ctx, &analyzed));
+    let Some(composite) = composite else {
+        return Err(PlannerError::TypeMismatch {
+            message: format!("first argument of {function_name} must be a row type"),
+            position: position(arg.span),
+        });
+    };
+    let fields = record_fields_from_composite_type(ctx.catalog, composite.value())
+        .ok_or_else(|| PlannerError::TypeMismatch {
+            message: format!("first argument of {function_name} must be a row type"),
+            position: position(arg.span),
+        })?;
+    Ok((analyzed, fields))
+}
+
+/// Analyzes a JSON record conversion call into an [`Expr::JsonRecord`].
+///
+/// `alias_fields` supplies the column definition list for `*to_record*`
+/// calls made from a `FROM` item; when it is absent those calls report
+/// SQLSTATE `42601`.
+fn analyze_json_record_expr(
+    ctx: &Ctx<'_>,
+    call: &sql::FunctionCall,
+    kind: JsonRecordKind,
+    is_jsonb: bool,
+    alias_fields: Option<&Alias>,
+    allow_aggregates: bool,
+) -> Result<Expr, PlannerError> {
+    let function_name = kind.function_name(is_jsonb);
+    let resolved_call = resolve_builtin_named_arguments(call, function_name)?;
+    let call = resolved_call.as_ref().unwrap_or(call);
+    let expected_args = if kind.takes_base() { 2 } else { 1 };
+    if call.args.len() != expected_args || call.star || call.distinct {
+        return Err(PlannerError::Message {
+            sqlstate: SqlState::UndefinedFunction,
+            message: format!("function {function_name}(...) does not exist"),
+            position: position(call.span),
+        });
+    }
+    let (base, fields, json_arg) = if kind.takes_base() {
+        let raw_base = call.args[0].expr();
+        let (base_expr, fields) =
+            analyze_record_base(ctx, raw_base, allow_aggregates, function_name)?;
+        (Some(Box::new(base_expr)), fields, call.args[1].expr())
+    } else {
+        let Some(alias) = alias_fields else {
+            return Err(column_definition_list_required(position(call.span)));
+        };
+        let fields = record_fields_from_alias(ctx.catalog, alias)?;
+        (None, fields, call.args[0].expr())
+    };
+    let mut json = analyze_expr(json_arg, ctx, allow_aggregates)?;
+    let expected = if is_jsonb { OID_JSONB } else { OID_JSON };
+    if json.expr_type() == OID_UNKNOWN {
+        json = coerce_to(json, expected, position(json_arg.span))?;
+    }
+    let result_type = if kind == JsonRecordKind::PopulateRecordValid {
+        OID_BOOL
+    } else {
+        OID_TEXT
+    };
+    Ok(Expr::JsonRecord {
+        call: JsonRecordCall {
+            kind,
+            is_jsonb,
+            base,
+            json: Box::new(json),
+            fields,
+        },
+        result_type,
+    })
 }
 
 /// Resolves a raw type name to a type OID.

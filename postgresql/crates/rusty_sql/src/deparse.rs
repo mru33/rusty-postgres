@@ -313,7 +313,16 @@ impl Deparser {
         if !alias.columns.is_empty() {
             self.space();
             self.push_char('(');
-            self.ident_list(&alias.columns);
+            for (index, column) in alias.columns.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.ident(column);
+                if let Some(type_name) = alias.column_types.get(index).and_then(Option::as_ref) {
+                    self.space();
+                    self.type_name(type_name);
+                }
+            }
             self.push_char(')');
         }
     }

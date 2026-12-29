@@ -3657,6 +3657,36 @@ fn select_uses_function(select: &rusty_sql::ast::SelectStmt, target: &str) -> bo
     found
 }
 
+/// Whether a constant SELECT calls a JSON record conversion function, which
+/// needs the planner to resolve the target record type.
+fn select_uses_json_record_function(select: &rusty_sql::ast::SelectStmt) -> bool {
+    use rusty_sql::ast::{ExprKind, Statement};
+
+    const NAMES: [&str; 9] = [
+        "json_populate_record",
+        "jsonb_populate_record",
+        "json_populate_recordset",
+        "jsonb_populate_recordset",
+        "jsonb_populate_record_valid",
+        "json_to_record",
+        "jsonb_to_record",
+        "json_to_recordset",
+        "jsonb_to_recordset",
+    ];
+    let mut probe = Statement::Select(select.clone());
+    let mut found = false;
+    let _ = crate::user_functions::walk_statement_mut(&mut probe, &mut |expr| {
+        if let ExprKind::Function(call) = &expr.kind
+            && let Some(part) = call.name.parts.last()
+            && NAMES.contains(&part.value.to_ascii_lowercase().as_str())
+        {
+            found = true;
+        }
+        Ok(())
+    });
+    found
+}
+
 /// Whether a constant SELECT calls a statistics/catalog helper that needs the
 /// engine's live provider state.
 fn select_uses_stat_helper(select: &rusty_sql::ast::SelectStmt) -> bool {
@@ -3778,6 +3808,9 @@ fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
         return true;
     }
     if select_uses_function(select, "pg_get_publication_tables") {
+        return true;
+    }
+    if select_uses_json_record_function(select) {
         return true;
     }
     if !select.order_by.is_empty() || select.limit.is_some() || select.offset.is_some() {
