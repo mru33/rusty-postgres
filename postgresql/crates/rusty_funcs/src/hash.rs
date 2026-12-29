@@ -19,6 +19,8 @@ use rusty_types::range::{Bound, MultirangeDatum, Range, RangeDatum};
 
 use crate::error::FuncError;
 use crate::function::ScalarFn;
+use crate::privilege::{AclItem, parse_acl_item};
+use crate::record::{RecordField, record_fields};
 use crate::registry::{OID_ANY, Registry, scalar};
 
 /// Canonical quiet NaN bit pattern used by PostgreSQL's `get_float8_nan()`.
@@ -462,6 +464,38 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_INT8,
         true,
         hashenumextended,
+    )?;
+    scalar(
+        registry,
+        "hash_record",
+        &[OID_ANY],
+        OID_INT4,
+        true,
+        hash_record,
+    )?;
+    scalar(
+        registry,
+        "hash_record_extended",
+        &[OID_ANY, OID_INT8],
+        OID_INT8,
+        true,
+        hash_record_extended,
+    )?;
+    scalar(
+        registry,
+        "hash_aclitem",
+        &[OID_ANY],
+        OID_INT4,
+        true,
+        hash_aclitem,
+    )?;
+    scalar(
+        registry,
+        "hash_aclitem_extended",
+        &[OID_ANY, OID_INT8],
+        OID_INT8,
+        true,
+        hash_aclitem_extended,
     )?;
     Ok(())
 }
@@ -2009,6 +2043,115 @@ fn hashenumextended(args: &[Datum]) -> Result<Datum, FuncError> {
             other.type_name()
         ))),
     }
+}
+
+/// `hash_record(record)`: hashes each field and combines with PostgreSQL's
+/// `(result << 5) - result + element_hash` loop.
+fn hash_record(args: &[Datum]) -> Result<Datum, FuncError> {
+    let fields = record_fields(arg(args, 0)?)?;
+    let mut result = 0u32;
+    for field in fields {
+        let element_hash = match field {
+            RecordField::Null => 0,
+            RecordField::Typed(datum) => hash_datum_32(&datum)?,
+            RecordField::Text(text) => hash_bytes(text.as_bytes()),
+        };
+        result = result
+            .wrapping_shl(5)
+            .wrapping_sub(result)
+            .wrapping_add(element_hash);
+    }
+    Ok(Datum::Int4(result as i32))
+}
+
+/// `hash_record_extended(record, int8)`.
+fn hash_record_extended(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seed = seed_arg(args)?;
+    let fields = record_fields(arg(args, 0)?)?;
+    let mut result = 0u64;
+    for field in fields {
+        let element_hash = match field {
+            RecordField::Null => 0,
+            RecordField::Typed(datum) => hash_datum_64(&datum, seed)?,
+            RecordField::Text(text) => hash_bytes_extended(text.as_bytes(), seed),
+        };
+        result = result
+            .wrapping_shl(5)
+            .wrapping_sub(result)
+            .wrapping_add(element_hash);
+    }
+    Ok(Datum::Int8(result as i64))
+}
+
+/// Resolves the role OID stored in an `aclitem` text for hashing.
+fn aclitem_role_oid(name: &str) -> u32 {
+    let name = name.trim();
+    if name.is_empty() {
+        return 0;
+    }
+    if name.eq_ignore_ascii_case("postgres") {
+        return 10;
+    }
+    if name.eq_ignore_ascii_case("pg_database_owner") {
+        return 6171;
+    }
+    match name.parse::<u32>() {
+        Ok(oid) => oid,
+        Err(_) => hash_bytes(name.as_bytes()),
+    }
+}
+
+/// Computes PostgreSQL's `uint32` ACL privilege bitmask for a parsed item.
+fn aclitem_privilege_bits(item: &AclItem) -> u32 {
+    let mut bits = 0u32;
+    for &(character, _grant_option) in &item.privileges {
+        bits |= match character {
+            'a' => 1 << 0,
+            'r' => 1 << 1,
+            'w' => 1 << 2,
+            'd' => 1 << 3,
+            'D' => 1 << 4,
+            'x' => 1 << 5,
+            't' => 1 << 6,
+            'X' => 1 << 7,
+            'U' => 1 << 8,
+            'C' => 1 << 9,
+            'T' => 1 << 10,
+            'c' => 1 << 11,
+            's' => 1 << 12,
+            'A' => 1 << 13,
+            'm' => 1 << 14,
+            _ => 0,
+        };
+    }
+    bits
+}
+
+/// Computes PostgreSQL's `hash_aclitem` sum: privilege bits plus grantee and
+/// grantor OIDs, truncated to 32 bits.
+fn aclitem_hash_sum(item: &AclItem) -> u32 {
+    aclitem_privilege_bits(item)
+        .wrapping_add(aclitem_role_oid(&item.grantee))
+        .wrapping_add(aclitem_role_oid(&item.grantor))
+}
+
+/// `hash_aclitem(aclitem)`.
+fn hash_aclitem(args: &[Datum]) -> Result<Datum, FuncError> {
+    let item = parse_acl_item(text_arg(args, 0)?)?;
+    Ok(Datum::Int4(aclitem_hash_sum(&item) as i32))
+}
+
+/// `hash_aclitem_extended(aclitem, int8)`.
+fn hash_aclitem_extended(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seed = seed_arg(args)?;
+    let item = parse_acl_item(text_arg(args, 0)?)?;
+    let sum = aclitem_hash_sum(&item);
+    let result = if seed == 0 {
+        u64::from(sum)
+    } else {
+        hash_bytes_uint32_extended(sum, seed)
+    };
+    Ok(Datum::Int8(result as i64))
 }
 
 const _: [ScalarFn; 0] = [];

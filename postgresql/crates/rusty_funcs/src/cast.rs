@@ -294,6 +294,34 @@ fn to_reg_oid(value: &Datum, target: u32) -> Result<Datum, FuncError> {
             OID_REGNAMESPACE => crate::typeinfo::resolve_namespace_name(trimmed),
             OID_REGROLE => crate::typeinfo::resolve_role_name(trimmed),
             OID_REGCOLLATION => crate::typeinfo::resolve_collation_name(trimmed),
+            OID_REGDICTIONARY => {
+                if let Ok(oid) = trimmed.parse::<u32>() {
+                    return Ok(Datum::Oid(oid));
+                }
+                let resolved = crate::textsearch_state::resolve_dictionary_name(trimmed);
+                if resolved.is_none() {
+                    return Err(FuncError::Runtime {
+                        sqlstate: "42704",
+                        message: format!("text search dictionary \"{trimmed}\" does not exist"),
+                    });
+                }
+                resolved
+            }
+            OID_REGCONFIG => {
+                if let Ok(oid) = trimmed.parse::<u32>() {
+                    return Ok(Datum::Oid(oid));
+                }
+                let resolved = crate::textsearch_state::resolve_configuration_name(trimmed);
+                if resolved.is_none() {
+                    return Err(FuncError::Runtime {
+                        sqlstate: "42704",
+                        message: format!(
+                            "text search configuration \"{trimmed}\" does not exist"
+                        ),
+                    });
+                }
+                resolved
+            }
             _ => None,
         };
         if let Some(oid) = resolved {
@@ -1052,7 +1080,10 @@ fn to_tsquery(value: &Datum) -> Result<Datum, FuncError> {
         Datum::TsQuery(query) => Ok(Datum::TsQuery(query.clone())),
         Datum::Text(text) => TsQuery::parse(text)
             .map(Datum::TsQuery)
-            .map_err(|error| FuncError::InvalidArgument(error.to_string())),
+            .map_err(|_| FuncError::Runtime {
+                sqlstate: "42601",
+                message: format!("syntax error in tsquery: \"{text}\""),
+            }),
         other => Err(undefined_cast(other, OID_TSQUERY)),
     }
 }

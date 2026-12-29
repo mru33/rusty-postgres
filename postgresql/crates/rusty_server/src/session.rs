@@ -3747,6 +3747,61 @@ fn select_uses_stat_helper(select: &rusty_sql::ast::SelectStmt) -> bool {
     found
 }
 
+/// Whether a constant SELECT calls a text search function or casts to a text
+/// search registry type, which may depend on DDL-created objects.
+fn select_uses_text_search(select: &rusty_sql::ast::SelectStmt) -> bool {
+    use rusty_sql::ast::{ExprKind, Statement};
+
+    const NAMES: [&str; 13] = [
+        "ts_lexize",
+        "ts_parse",
+        "ts_token_type",
+        "ts_debug",
+        "to_tsvector",
+        "to_tsquery",
+        "plainto_tsquery",
+        "phraseto_tsquery",
+        "websearch_to_tsquery",
+        "setweight",
+        "strip",
+        "ts_rank",
+        "ts_rank_cd",
+    ];
+    let mut probe = Statement::Select(select.clone());
+    let mut found = false;
+    let _ = crate::user_functions::walk_statement_mut(&mut probe, &mut |expr| {
+        match &expr.kind {
+            ExprKind::Function(call) => {
+                if let Some(part) = call.name.parts.last() {
+                    let name = part.value.to_ascii_lowercase();
+                    if NAMES.contains(&name.as_str()) {
+                        found = true;
+                    }
+                }
+            }
+            ExprKind::Cast { type_name, .. } => {
+                if type_name.words.last().is_some_and(|word| {
+                    word.eq_ignore_ascii_case("regconfig")
+                        || word.eq_ignore_ascii_case("regdictionary")
+                }) {
+                    found = true;
+                }
+            }
+            ExprKind::TypedLiteral(typed) => {
+                if typed.type_name.words.last().is_some_and(|word| {
+                    word.eq_ignore_ascii_case("regconfig")
+                        || word.eq_ignore_ascii_case("regdictionary")
+                }) {
+                    found = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    found
+}
+
 /// Whether a constant SELECT needs the engine because it contains a
 /// `regclass` cast or `to_regclass` call that must resolve live relations.
 fn select_uses_regclass(select: &rusty_sql::ast::SelectStmt) -> bool {
@@ -3805,6 +3860,9 @@ fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
         return true;
     }
     if select_uses_stat_helper(select) {
+        return true;
+    }
+    if select_uses_text_search(select) {
         return true;
     }
     if select_uses_function(select, "pg_get_publication_tables") {

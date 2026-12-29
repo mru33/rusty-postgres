@@ -121,6 +121,12 @@ pub const OID_TSVECTOR: u32 = 3614;
 /// `tsquery`.
 pub const OID_TSQUERY: u32 = 3615;
 
+/// `record`, the pseudo-type of anonymous composite values.
+pub const OID_RECORD: u32 = 2249;
+
+/// `aclitem`.
+pub const OID_ACLITEM: u32 = 1033;
+
 /// `jsonpath`.
 pub const OID_JSONPATH: u32 = 4072;
 

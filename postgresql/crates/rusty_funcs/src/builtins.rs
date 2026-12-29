@@ -66,6 +66,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     json_record::register(registry)?;
     jsonpath::register(registry)?;
     textsearch::register(registry)?;
+    crate::record::register(registry)?;
     money::register(registry)?;
     xml::register(registry)?;
     typeinfo::register(registry)?;
