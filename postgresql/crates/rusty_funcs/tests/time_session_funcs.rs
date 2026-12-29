@@ -178,7 +178,11 @@ fn make_timestamptz_interprets_fields_in_utc_or_named_zone() {
             Datum::Float8(23.5),
         ],
     );
-    assert!(matches!(error, FuncError::InvalidArgument(_)));
+    assert_eq!(error.sqlstate(), "22008");
+    assert_eq!(
+        error.to_string(),
+        "date field value out of range: 2013-13-15"
+    );
 }
 
 #[test]

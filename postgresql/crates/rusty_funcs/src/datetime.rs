@@ -1814,7 +1814,7 @@ fn date_shift(args: &[Datum], sign: i32) -> Result<Datum, FuncError> {
     let days = days.checked_mul(sign).ok_or(FuncError::Overflow)?;
     let shifted = date
         .add_days(days)
-        .map_err(|_| FuncError::InvalidArgument("date out of range".into()))?;
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("date out of range".into()))?;
     Ok(Datum::Date(shifted))
 }
 
@@ -1927,12 +1927,12 @@ fn float8_arg(args: &[Datum], index: usize) -> Result<f64, FuncError> {
 fn checked_date(year: i32, month: i32, day: i32) -> Result<Date, FuncError> {
     let valid = (1..=12).contains(&month) && (1..=31).contains(&day);
     if !valid {
-        return Err(FuncError::InvalidArgument(format!(
+        return Err(FuncError::DateTimeFieldOutOfRange(format!(
             "date field value out of range: {year}-{month:02}-{day:02}"
         )));
     }
     Date::from_ymd(year, month as u32, day as u32).map_err(|_| {
-        FuncError::InvalidArgument(format!(
+        FuncError::DateTimeFieldOutOfRange(format!(
             "date field value out of range: {year}-{month:02}-{day:02}"
         ))
     })
@@ -1947,8 +1947,9 @@ fn rebuild_timestamp(
     micro: u32,
 ) -> Result<Timestamp, FuncError> {
     let time = Time::from_hms_micro(hour, minute, second, micro)
-        .map_err(|_| FuncError::InvalidArgument("timestamp out of range".into()))?;
-    Timestamp::from_date_time(date, time).map_err(|_| FuncError::Overflow)
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("timestamp out of range".into()))?;
+    Timestamp::from_date_time(date, time)
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("timestamp out of range".into()))
 }
 
 /// Truncates a timestamp to a field.
@@ -2052,6 +2053,25 @@ fn make_date(args: &[Datum]) -> Result<Datum, FuncError> {
     checked_date(year, month, day).map(Datum::Date)
 }
 
+/// Formats a seconds value for time-out-of-range messages.
+fn format_time_seconds(second: f64) -> String {
+    if second.is_finite() && second.fract() == 0.0 {
+        format!("{second:02.0}")
+    } else {
+        // Keep a compact representation for fractional seconds.
+        let mut s = format!("{second}");
+        if s.contains('.') {
+            while s.ends_with('0') {
+                s.pop();
+            }
+            if s.ends_with('.') {
+                s.push('0');
+            }
+        }
+        s
+    }
+}
+
 /// Builds a time from fields, rounding the seconds to microseconds.
 fn checked_time(hour: i32, minute: i32, second: f64) -> Result<Time, FuncError> {
     let valid = (0..=23).contains(&hour)
@@ -2059,15 +2079,20 @@ fn checked_time(hour: i32, minute: i32, second: f64) -> Result<Time, FuncError> 
         && second.is_finite()
         && (0.0..60.0).contains(&second);
     if !valid {
-        return Err(FuncError::InvalidArgument(
-            "time field value out of range".into(),
-        ));
+        let sec = format_time_seconds(second);
+        return Err(FuncError::DateTimeFieldOutOfRange(format!(
+            "time field value out of range: {hour}:{minute:02}:{sec}"
+        )));
     }
     let micros = (second * 1_000_000.0).round() as i64;
     let whole = (micros / 1_000_000) as u32;
     let fraction = (micros % 1_000_000) as u32;
-    Time::from_hms_micro(hour as u32, minute as u32, whole, fraction)
-        .map_err(|_| FuncError::InvalidArgument("time field value out of range".into()))
+    Time::from_hms_micro(hour as u32, minute as u32, whole, fraction).map_err(|_| {
+        let sec = format_time_seconds(second);
+        FuncError::DateTimeFieldOutOfRange(format!(
+            "time field value out of range: {hour}:{minute:02}:{sec}"
+        ))
+    })
 }
 
 /// `make_time(hour, minute, second)`.
@@ -2090,7 +2115,7 @@ fn make_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
     let time = checked_time(hour, minute, second)?;
     Timestamp::from_date_time(date, time)
         .map(Datum::Timestamp)
-        .map_err(|_| FuncError::InvalidArgument("timestamp field value out of range".into()))
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("timestamp out of range".into()))
 }
 
 /// `make_timestamptz(year, month, day, hour, minute, second)`.
@@ -2100,7 +2125,7 @@ fn make_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
     let date = checked_date(int4_arg(args, 0)?, int4_arg(args, 1)?, int4_arg(args, 2)?)?;
     let time = checked_time(int4_arg(args, 3)?, int4_arg(args, 4)?, float8_arg(args, 5)?)?;
     let timestamp = Timestamp::from_date_time(date, time)
-        .map_err(|_| FuncError::InvalidArgument("timestamp field value out of range".into()))?;
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("timestamp out of range".into()))?;
     Ok(Datum::TimestampTz(TimestampTz::from_micros(
         timestamp.micros(),
     )))
@@ -2111,7 +2136,7 @@ fn make_timestamptz_zone(args: &[Datum]) -> Result<Datum, FuncError> {
     let date = checked_date(int4_arg(args, 0)?, int4_arg(args, 1)?, int4_arg(args, 2)?)?;
     let time = checked_time(int4_arg(args, 3)?, int4_arg(args, 4)?, float8_arg(args, 5)?)?;
     let timestamp = Timestamp::from_date_time(date, time)
-        .map_err(|_| FuncError::InvalidArgument("timestamp field value out of range".into()))?;
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("timestamp out of range".into()))?;
     let zone = resolve_timezone(text_arg(args, 6)?)?;
     timestamp
         .at_time_zone(&zone)
@@ -2672,7 +2697,7 @@ fn timestamptz_shift_at_zone(args: &[Datum], sign: i64) -> Result<Datum, FuncErr
     let local = timestamp.at_time_zone(&zone);
     let shifted = local.add_interval(interval).map_err(|error| match error {
         rusty_types::TypeError::OutOfRange(_) => {
-            FuncError::InvalidArgument("timestamp out of range".into())
+            FuncError::DateTimeFieldOutOfRange("timestamp out of range".into())
         }
         _ => FuncError::Overflow,
     })?;
@@ -2691,7 +2716,7 @@ fn interval_plus_date(args: &[Datum]) -> Result<Datum, FuncError> {
         .map(Datum::Timestamp)
         .map_err(|error| match error {
             rusty_types::TypeError::OutOfRange(_) => {
-                FuncError::InvalidArgument("timestamp out of range".into())
+                FuncError::DateTimeFieldOutOfRange("timestamp out of range".into())
             }
             _ => FuncError::Overflow,
         })
@@ -2706,7 +2731,7 @@ fn interval_plus_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
         .map(Datum::Timestamp)
         .map_err(|error| match error {
             rusty_types::TypeError::OutOfRange(_) => {
-                FuncError::InvalidArgument("timestamp out of range".into())
+                FuncError::DateTimeFieldOutOfRange("timestamp out of range".into())
             }
             _ => FuncError::Overflow,
         })
@@ -2722,7 +2747,7 @@ fn interval_plus_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
         .map(|value| Datum::TimestampTz(TimestampTz::from_micros(value.micros())))
         .map_err(|error| match error {
             rusty_types::TypeError::OutOfRange(_) => {
-                FuncError::InvalidArgument("timestamp out of range".into())
+                FuncError::DateTimeFieldOutOfRange("timestamp out of range".into())
             }
             _ => FuncError::Overflow,
         })
@@ -2734,7 +2759,7 @@ fn integer_plus_date(args: &[Datum]) -> Result<Datum, FuncError> {
     let date = date_arg(args, 1)?;
     date.add_days(days)
         .map(Datum::Date)
-        .map_err(|_| FuncError::InvalidArgument("date out of range".into()))
+        .map_err(|_| FuncError::DateTimeFieldOutOfRange("date out of range".into()))
 }
 
 /// `timestamptz - timestamptz`.

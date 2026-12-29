@@ -58,3 +58,54 @@ fn infinite_interval_mismatch_reports_interval_out_of_range_sqlstate() {
     assert_eq!(err.sqlstate(), "22008");
     assert_eq!(err.to_string(), "interval out of range");
 }
+
+#[test]
+fn make_datetime_out_of_range_reports_datetime_field_overflow_sqlstate() {
+    let registry = Registry::bootstrap();
+
+    let err = call_err(
+        &registry,
+        "make_date",
+        &[Datum::Int4(0), Datum::Int4(1), Datum::Int4(1)],
+    );
+    assert_eq!(err.sqlstate(), "22008");
+    assert_eq!(err.to_string(), "date field value out of range: 0-01-01");
+
+    let err = call_err(
+        &registry,
+        "make_time",
+        &[Datum::Int4(24), Datum::Int4(0), Datum::Float8(0.0)],
+    );
+    assert_eq!(err.sqlstate(), "22008");
+    assert_eq!(err.to_string(), "time field value out of range: 24:00:00");
+
+    let err = call_err(
+        &registry,
+        "make_timestamp",
+        &[
+            Datum::Int4(0),
+            Datum::Int4(1),
+            Datum::Int4(1),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Float8(0.0),
+        ],
+    );
+    assert_eq!(err.sqlstate(), "22008");
+    assert_eq!(err.to_string(), "date field value out of range: 0-01-01");
+
+    let err = call_err(
+        &registry,
+        "make_timestamptz",
+        &[
+            Datum::Int4(2024),
+            Datum::Int4(1),
+            Datum::Int4(1),
+            Datum::Int4(25),
+            Datum::Int4(0),
+            Datum::Float8(0.0),
+        ],
+    );
+    assert_eq!(err.sqlstate(), "22008");
+    assert_eq!(err.to_string(), "time field value out of range: 25:00:00");
+}
