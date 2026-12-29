@@ -112,6 +112,7 @@ mod array;
 mod bitstring;
 mod brin;
 mod btree;
+mod index_support;
 mod builtins;
 mod cast;
 mod catalog;
