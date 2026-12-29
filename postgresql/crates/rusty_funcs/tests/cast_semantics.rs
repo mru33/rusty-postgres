@@ -2,7 +2,7 @@
 
 use rusty_funcs::{FuncError, cast};
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_BOOL, OID_INT2, OID_INT4, OID_INT8};
+use rusty_types::oid::{OID_BOOL, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB, OID_OID};
 
 fn text(value: &str) -> Datum {
     Datum::Text(value.to_owned())
@@ -74,4 +74,37 @@ fn float_nan_and_infinity_to_int_are_out_of_range() {
     let err = cast(&inf, OID_INT8).unwrap_err();
     assert_eq!(err, FuncError::BigintOverflow);
     assert_eq!(err.sqlstate(), "22003");
+}
+
+#[test]
+fn invalid_json_cast_uses_22p02() {
+    // PostgreSQL reports invalid JSON input as invalid_text_representation (22P02).
+    let err = cast(&text("not json"), OID_JSON).unwrap_err();
+    assert_eq!(err.sqlstate(), "22P02");
+    assert!(err.to_string().contains("invalid input syntax for type json"));
+
+    let err = cast(&text("{]"), OID_JSONB).unwrap_err();
+    assert_eq!(err.sqlstate(), "22P02");
+    assert!(err.to_string().contains("invalid input syntax for type json"));
+}
+
+#[test]
+fn oid_out_of_range_uses_22003_and_oid_message() {
+    // PostgreSQL: SELECT '-1'::oid => ERROR:  oid out of range (22003)
+    let err = cast(&text("-1"), OID_OID).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(err.to_string(), "oid out of range");
+
+    let err = cast(&text("4294967296"), OID_OID).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(err.to_string(), "oid out of range");
+
+    // Syntactically valid but too-large integer text is out of range, not bad syntax.
+    let err = cast(&text("999999999999999999999999999999"), OID_OID).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(err.to_string(), "oid out of range");
+
+    let err = cast(&Datum::Int4(-1), OID_OID).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(err.to_string(), "oid out of range");
 }
