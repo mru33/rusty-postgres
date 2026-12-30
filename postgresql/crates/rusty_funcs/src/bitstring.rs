@@ -377,37 +377,45 @@ fn position(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// Replaces a span of a bit string.
+///
+/// Mirrors PostgreSQL's `bit_overlay`: a non-positive start is a substring
+/// error, `start + length` must fit an `int4`, and a negative length only
+/// moves the suffix start backwards.
 fn overlay_impl(args: &[Datum], length: Option<i32>) -> Result<Datum, FuncError> {
     let source = bits_arg(args, 0)?;
     let replacement = bits_arg(args, 1)?;
     let start = int_arg(args, 2)?;
-    if start < 1 {
-        return Err(FuncError::InvalidArgument(
-            "overlay position must be at least 1".into(),
-        ));
+    if start <= 0 {
+        return Err(FuncError::Runtime {
+            sqlstate: "22011",
+            message: "negative substring length not allowed".into(),
+        });
     }
     let source_text = source.to_string();
     let replacement_text = replacement.to_string();
-    let start_index = usize::try_from(start - 1).unwrap_or(usize::MAX);
     let source_chars: Vec<char> = source_text.chars().collect();
-    let replace_len = match length {
-        Some(length) if length < 0 => {
-            return Err(FuncError::Runtime {
-                sqlstate: "22011",
-                message: "negative substring length not allowed".into(),
-            });
-        }
-        Some(length) => length as usize,
-        None => replacement_text.chars().count(),
-    };
-    let prefix_len = start_index.min(source_chars.len());
-    let replace_end = prefix_len
-        .saturating_add(replace_len)
+    let replacement_len = replacement_text.chars().count() as i64;
+    let count = length.map(i64::from).unwrap_or(replacement_len);
+    let suffix_start = i64::from(start)
+        .checked_add(count)
+        .filter(|value| *value >= i64::from(i32::MIN) && *value <= i64::from(i32::MAX))
+        .ok_or_else(|| FuncError::Runtime {
+            sqlstate: "22003",
+            message: "integer out of range".into(),
+        })?;
+    let prefix_len = usize::try_from(start - 1)
+        .unwrap_or(usize::MAX)
         .min(source_chars.len());
+    let suffix_skip = if suffix_start > 1 {
+        usize::try_from(suffix_start - 1).unwrap_or(usize::MAX)
+    } else {
+        0
+    }
+    .min(source_chars.len());
     let mut result = String::new();
     result.extend(&source_chars[..prefix_len]);
     result.push_str(&replacement_text);
-    result.extend(&source_chars[replace_end..]);
+    result.extend(&source_chars[suffix_skip..]);
     let bits = BitString::parse(&result)
         .map_err(|_| FuncError::InvalidArgument("invalid bit string result from overlay".into()))?;
     Ok(same_variant(&args[0], bits))

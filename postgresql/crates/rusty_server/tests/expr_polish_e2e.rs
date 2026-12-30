@@ -154,6 +154,57 @@ fn extract_parses_fields_and_preserves_other_special_functions() {
         Some("aXXef")
     );
 
+    // TRIM's SQL-standard form reorders (characters FROM string) and maps
+    // the direction keyword to btrim/ltrim/rtrim.
+    assert_eq!(
+        scalar(&mut client, "SELECT TRIM('x' FROM 'xxaxx')").as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT TRIM(LEADING 'x' FROM 'xxaxx')"
+        )
+        .as_deref(),
+        Some("axx")
+    );
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT TRIM(TRAILING 'x' FROM 'xxaxx')"
+        )
+        .as_deref(),
+        Some("xxa")
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT TRIM(LEADING FROM '  x  ')").as_deref(),
+        Some("x  ")
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT TRIM('ab' FROM 'aXbYb')").as_deref(),
+        Some("XbY")
+    );
+
+    // A negative OVERLAY length shifts the suffix start instead of erroring.
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT OVERLAY('hello' PLACING 'x' FROM 2 FOR -1)"
+        )
+        .as_deref(),
+        Some("hxhello")
+    );
+    let overlay_start_error = client
+        .simple_query("SELECT OVERLAY('hello' PLACING 'x' FROM 0 FOR 3)")
+        .expect_err("non-positive overlay start is rejected");
+    assert_eq!(overlay_start_error.sqlstate(), Some("22011"));
+    let overlay_overflow_error = client
+        .simple_query(
+            "SELECT OVERLAY('abcdef' PLACING 'X' FROM 2147483647 FOR 1)",
+        )
+        .expect_err("overlay start plus length overflow is rejected");
+    assert_eq!(overlay_overflow_error.sqlstate(), Some("22003"));
+
     client.close().expect("clean termination");
     handle.shutdown();
     handle.wait();

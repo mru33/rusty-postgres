@@ -122,18 +122,119 @@ fn overlay_replaces_a_span() {
         ),
         text("aXY")
     );
+    // Zero-length spans insert without deleting.
+    assert_eq!(
+        call(
+            &registry,
+            "overlay",
+            &[text("abcdef"), text("X"), Datum::Int4(2), Datum::Int4(0)]
+        ),
+        text("aXbcdef")
+    );
+    // A start past the end appends the replacement.
+    assert_eq!(
+        call(
+            &registry,
+            "overlay",
+            &[text("abcdef"), text("X"), Datum::Int4(100), Datum::Int4(2)]
+        ),
+        text("abcdefX")
+    );
+    // The length defaults to the replacement length.
+    assert_eq!(
+        call(
+            &registry,
+            "overlay",
+            &[text("abcdef"), text("XYZ"), Datum::Int4(3)]
+        ),
+        text("abXYZf")
+    );
 }
 
 #[test]
-fn overlay_negative_length_reports_substring_sqlstate() {
+fn overlay_negative_length_moves_suffix_start() {
     let registry = Registry::bootstrap();
+    // PostgreSQL does not reject a negative FOR length: it shifts the suffix
+    // start backwards, so the original tail is retained.
+    let cases: &[(&str, &str, i32, i32, &str)] = &[
+        ("hello", "x", 2, -1, "hxhello"),
+        ("hello", "x", 2, -10, "hxhello"),
+        ("hello", "x", 1, -1, "xhello"),
+        ("abcdef", "X", 2, -5, "aXabcdef"),
+        // Character positions, not bytes, drive the suffix start.
+        ("あいうえお", "X", 2, -1, "あXあいうえお"),
+    ];
+    for (source, replacement, start, length, expected) in cases {
+        assert_eq!(
+            call(
+                &registry,
+                "overlay",
+                &[
+                    text(source),
+                    text(replacement),
+                    Datum::Int4(*start),
+                    Datum::Int4(*length)
+                ]
+            ),
+            text(expected),
+            "overlay({source}, {replacement}, {start}, {length})"
+        );
+    }
+}
+
+#[test]
+fn overlay_non_positive_start_reports_substring_sqlstate() {
+    let registry = Registry::bootstrap();
+    for start in [0, -1, -2, i32::MIN] {
+        let err = call_err(
+            &registry,
+            "overlay",
+            &[
+                text("hello"),
+                text("x"),
+                Datum::Int4(start),
+                Datum::Int4(3),
+            ],
+        );
+        assert_eq!(err.sqlstate(), "22011", "start {start}");
+        assert_eq!(
+            err.to_string(),
+            "negative substring length not allowed",
+            "start {start}"
+        );
+    }
+    // The three-argument form applies the same check.
     let err = call_err(
         &registry,
         "overlay",
-        &[text("hello"), text("x"), Datum::Int4(2), Datum::Int4(-1)],
+        &[text("hello"), text("x"), Datum::Int4(-2)],
     );
     assert_eq!(err.sqlstate(), "22011");
     assert_eq!(err.to_string(), "negative substring length not allowed");
+}
+
+#[test]
+fn overlay_start_length_overflow_reports_numeric_out_of_range() {
+    let registry = Registry::bootstrap();
+    for (start, length) in [
+        (2_000_000_000, 2_000_000_000),
+        (i32::MAX, 1),
+        (1, i32::MAX),
+        (i32::MAX, i32::MAX),
+    ] {
+        let err = call_err(
+            &registry,
+            "overlay",
+            &[
+                text("abcdef"),
+                text("X"),
+                Datum::Int4(start),
+                Datum::Int4(length),
+            ],
+        );
+        assert_eq!(err.sqlstate(), "22003", "{start} + {length}");
+        assert_eq!(err.to_string(), "integer out of range");
+    }
 }
 
 #[test]
@@ -1115,18 +1216,83 @@ fn bit_substring_negative_length_reports_substring_sqlstate() {
 }
 
 #[test]
-fn bit_overlay_negative_length_reports_substring_sqlstate() {
+fn bit_overlay_replaces_spans_and_accepts_negative_length() {
     let registry = Registry::bootstrap();
-    let err = call_err(
+    let bit = |value: &str| Datum::Bit(value.parse().unwrap());
+    assert_eq!(
+        call(
+            &registry,
+            "overlay",
+            &[
+                bit("10101010"),
+                bit("111"),
+                Datum::Int4(2),
+                Datum::Int4(3)
+            ]
+        ),
+        bit("11111010")
+    );
+    // Negative length shifts the suffix to the start, retaining the source.
+    assert_eq!(
+        call(
+            &registry,
+            "overlay",
+            &[
+                bit("10101010"),
+                bit("111"),
+                Datum::Int4(2),
+                Datum::Int4(-1)
+            ]
+        ),
+        bit("111110101010")
+    );
+    // Start past the end appends the replacement.
+    assert_eq!(
+        call(
+            &registry,
+            "overlay",
+            &[
+                bit("10101010"),
+                bit("111"),
+                Datum::Int4(9),
+                Datum::Int4(2)
+            ]
+        ),
+        bit("10101010111")
+    );
+}
+
+#[test]
+fn bit_overlay_non_positive_start_reports_substring_sqlstate() {
+    let registry = Registry::bootstrap();
+    for start in [0, -2, i32::MIN] {
+        let err = call_err(
+            &registry,
+            "overlay",
+            &[
+                Datum::Bit("101".parse().unwrap()),
+                Datum::Bit("0".parse().unwrap()),
+                Datum::Int4(start),
+                Datum::Int4(3),
+            ],
+        );
+        assert_eq!(err.sqlstate(), "22011", "start {start}");
+        assert_eq!(
+            err.to_string(),
+            "negative substring length not allowed",
+            "start {start}"
+        );
+    }
+    let overflow = call_err(
         &registry,
         "overlay",
         &[
             Datum::Bit("101".parse().unwrap()),
             Datum::Bit("0".parse().unwrap()),
-            Datum::Int4(2),
-            Datum::Int4(-1),
+            Datum::Int4(i32::MAX),
+            Datum::Int4(1),
         ],
     );
-    assert_eq!(err.sqlstate(), "22011");
-    assert_eq!(err.to_string(), "negative substring length not allowed");
+    assert_eq!(overflow.sqlstate(), "22003");
+    assert_eq!(overflow.to_string(), "integer out of range");
 }

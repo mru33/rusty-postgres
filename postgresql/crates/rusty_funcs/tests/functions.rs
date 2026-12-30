@@ -820,23 +820,30 @@ fn text_overlay() {
         ),
         text("Thomas")
     );
-    // PostgreSQL formula: substring(s from 1 for start-1) || new || substring(s from start+count)
-    // start < 1 reduces the effective removed span rather than clamping the span.
+    // PostgreSQL's text_overlay rejects a non-positive start with the same
+    // SQLSTATE as a negative substring length.
+    for start in [0, -2] {
+        let err = call_err(
+            &registry,
+            "overlay",
+            &[
+                text("hello"),
+                text("XX"),
+                Datum::Int4(start),
+                Datum::Int4(3),
+            ],
+        );
+        assert_eq!(err.sqlstate(), "22011");
+        assert_eq!(err.to_string(), "negative substring length not allowed");
+    }
+    // A negative count is legal and shifts the suffix start backwards.
     assert_eq!(
         call(
             &registry,
             "overlay",
-            &[text("hello"), text("XX"), Datum::Int4(0), Datum::Int4(3)]
+            &[text("hello"), text("XX"), Datum::Int4(2), Datum::Int4(-1)]
         ),
-        text("XXllo")
-    );
-    assert_eq!(
-        call(
-            &registry,
-            "overlay",
-            &[text("hello"), text("XX"), Datum::Int4(-2), Datum::Int4(5)]
-        ),
-        text("XXllo")
+        text("hXXhello")
     );
     // Omitted count defaults to replacement length in characters.
     assert_eq!(
