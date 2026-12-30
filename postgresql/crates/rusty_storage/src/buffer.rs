@@ -401,7 +401,6 @@ struct ShardInner {
     index: HashMap<BufferTag, usize, TagBuildHasher>,
     clock_hand: usize,
     writeback: VecDeque<WritebackEntry>,
-    stats: AtomicBufferStats,
 }
 
 impl ShardInner {
@@ -423,12 +422,11 @@ impl ShardInner {
             index: HashMap::with_hasher(TagBuildHasher::default()),
             clock_hand: 0,
             writeback: VecDeque::new(),
-            stats: AtomicBufferStats::default(),
         }
     }
 
     /// Chooses a victim slot, queueing its page for write-back if dirty.
-    fn evict_one(&mut self) -> Result<usize, StorageError> {
+    fn evict_one(&mut self, stats: &AtomicBufferStats) -> Result<usize, StorageError> {
         let capacity = self.slots.len();
         if capacity == 0 {
             return Err(StorageError::OutOfBuffers);
@@ -462,7 +460,7 @@ impl ShardInner {
                 if let Some((page, lsn)) = dirty_page {
                     self.writeback.push_back(WritebackEntry { tag, page, lsn });
                 }
-                self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+                stats.evictions.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(index);
         }
@@ -478,6 +476,7 @@ impl ShardInner {
 #[derive(Debug)]
 struct Shard {
     inner: RwLock<ShardInner>,
+    stats: AtomicBufferStats,
 }
 
 fn shard_read(inner: &RwLock<ShardInner>) -> RwLockReadGuard<'_, ShardInner> {
@@ -493,6 +492,7 @@ fn allocate_shard(slots: usize, numa: NumaConfig) -> (Shard, NumaOutcome) {
         return (
             Shard {
                 inner: RwLock::new(ShardInner::new(slots)),
+                stats: AtomicBufferStats::default(),
             },
             NumaOutcome::Local,
         );
@@ -526,6 +526,7 @@ fn allocate_shard(slots: usize, numa: NumaConfig) -> (Shard, NumaOutcome) {
 
     let shard = Shard {
         inner: RwLock::new(ShardInner::new(slots)),
+        stats: AtomicBufferStats::default(),
     };
 
     if let Some(policy) = original_policy {
@@ -865,7 +866,7 @@ impl BufferPool {
     pub fn stats(&self) -> BufferStats {
         let mut total = BufferStats::default();
         for shard in &self.shards {
-            total.add(shard_read(&shard.inner).stats.snapshot());
+            total.add(shard.stats.snapshot());
         }
         total
     }
@@ -940,14 +941,14 @@ impl BufferPool {
                     None => slot.page.clone(),
                 };
                 mark_usage_max(&slot.usage_count);
-                inner.stats.hits.fetch_add(1, Ordering::Relaxed);
                 drop(inner);
+                self.shards[shard].stats.hits.fetch_add(1, Ordering::Relaxed);
                 if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
                     self.note_prefetch(tag);
                 }
                 return Ok(page);
             }
-            inner.stats.misses.fetch_add(1, Ordering::Relaxed);
+            self.shards[shard].stats.misses.fetch_add(1, Ordering::Relaxed);
         }
 
         let page = loader(tag)?;
@@ -982,14 +983,14 @@ impl BufferPool {
                     }
                 };
                 mark_usage_max(&inner.slots[index].usage_count);
-                inner.stats.hits.fetch_add(1, Ordering::Relaxed);
                 drop(inner);
+                self.shards[shard].stats.hits.fetch_add(1, Ordering::Relaxed);
                 if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
                     self.note_prefetch(tag);
                 }
                 return Ok(page);
             }
-            match inner.evict_one() {
+            match inner.evict_one(&self.shards[shard].stats) {
                 Ok(index) => {
                     {
                         let slot = &mut inner.slots[index];
@@ -1043,15 +1044,15 @@ impl BufferPool {
                 let slot = &inner.slots[index];
                 mark_usage_max(&slot.usage_count);
                 slot.pin_count.fetch_add(1, Ordering::SeqCst);
-                inner.stats.hits.fetch_add(1, Ordering::Relaxed);
                 let id = BufferId::new(shard, index);
                 drop(inner);
+                self.shards[shard].stats.hits.fetch_add(1, Ordering::Relaxed);
                 if record_prefetch {
                     self.note_prefetch(tag);
                 }
                 return Ok(id);
             }
-            inner.stats.misses.fetch_add(1, Ordering::Relaxed);
+            self.shards[shard].stats.misses.fetch_add(1, Ordering::Relaxed);
         }
 
         let page = loader(tag)?;
@@ -1073,9 +1074,9 @@ impl BufferPool {
                 let slot = &inner.slots[index];
                 mark_usage_max(&slot.usage_count);
                 slot.pin_count.fetch_add(1, Ordering::SeqCst);
-                inner.stats.hits.fetch_add(1, Ordering::Relaxed);
                 let id = BufferId::new(shard, index);
                 drop(inner);
+                self.shards[shard].stats.hits.fetch_add(1, Ordering::Relaxed);
                 if record_prefetch {
                     self.note_prefetch(tag);
                 }
@@ -1090,15 +1091,15 @@ impl BufferPool {
                 let slot = &inner.slots[index];
                 mark_usage_max(&slot.usage_count);
                 slot.pin_count.fetch_add(1, Ordering::SeqCst);
-                inner.stats.hits.fetch_add(1, Ordering::Relaxed);
                 let id = BufferId::new(shard, index);
                 drop(inner);
+                self.shards[shard].stats.hits.fetch_add(1, Ordering::Relaxed);
                 if record_prefetch {
                     self.note_prefetch(tag);
                 }
                 return Ok(id);
             }
-            match inner.evict_one() {
+            match inner.evict_one(&self.shards[shard].stats) {
                 Ok(index) => {
                     {
                         let slot = &mut inner.slots[index];
@@ -1239,10 +1240,7 @@ impl BufferPool {
         };
         let shard = self.shard_for(tag);
         let page_lsn = page.lsn();
-        self.lock_shard(shard)
-            .stats
-            .writes
-            .fetch_add(1, Ordering::Relaxed);
+        self.shards[shard].stats.writes.fetch_add(1, Ordering::Relaxed);
         let deadline = Instant::now() + BUFFER_WAIT_TIMEOUT;
         loop {
             let mut inner = self.lock_shard(shard);
@@ -1257,7 +1255,7 @@ impl BufferPool {
                 slot.version = slot.version.wrapping_add(1);
                 return Ok(BufferId::new(shard, index));
             }
-            match inner.evict_one() {
+            match inner.evict_one(&self.shards[shard].stats) {
                 Ok(index) => {
                     {
                         let slot = &mut inner.slots[index];
