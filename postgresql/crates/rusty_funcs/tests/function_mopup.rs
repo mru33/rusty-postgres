@@ -336,7 +336,7 @@ fn money_multiplication_and_division_variants() {
             "cash_mul_int8",
             &[Datum::Money(Money::from_cents(i64::MAX)), Datum::Int8(2)]
         ),
-        FuncError::Overflow
+        FuncError::OutOfRange("money out of range".into())
     );
     assert_eq!(
         call_err(
@@ -344,7 +344,7 @@ fn money_multiplication_and_division_variants() {
             "cash_div_int8",
             &[Datum::Money(Money::from_cents(i64::MIN)), Datum::Int8(-1)]
         ),
-        FuncError::Overflow
+        FuncError::OutOfRange("money out of range".into())
     );
 }
 

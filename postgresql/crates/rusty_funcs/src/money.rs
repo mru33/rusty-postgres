@@ -401,7 +401,7 @@ fn divide_money_int(value: Money, divisor: i64) -> Result<Datum, FuncError> {
         .cents()
         .checked_div(divisor)
         .map(|cents| Datum::Money(Money::from_cents(cents)))
-        .ok_or(FuncError::Overflow)
+        .ok_or_else(|| FuncError::OutOfRange("money out of range".into()))
 }
 
 /// `cash_div_cash(money, money)`: ratio of two money values as `float8`.
@@ -514,11 +514,11 @@ fn money_div_float4(args: &[Datum]) -> Result<Datum, FuncError> {
     }
     let quotient = value.cents() as f64 / divisor;
     if !quotient.is_finite() {
-        return Err(FuncError::Overflow);
+        return Err(FuncError::OutOfRange("money out of range".into()));
     }
     let rounded = quotient.round_ties_even();
     if rounded < i64::MIN as f64 || rounded > i64::MAX as f64 {
-        return Err(FuncError::Overflow);
+        return Err(FuncError::OutOfRange("money out of range".into()));
     }
     Ok(Datum::Money(Money::from_cents(rounded as i64)))
 }
@@ -566,11 +566,11 @@ fn money_div_float(args: &[Datum]) -> Result<Datum, FuncError> {
 fn scale_money(value: Money, factor: f64) -> Result<Datum, FuncError> {
     let scaled = value.cents() as f64 * factor;
     if !scaled.is_finite() {
-        return Err(FuncError::Overflow);
+        return Err(FuncError::OutOfRange("money out of range".into()));
     }
     let rounded = scaled.round_ties_even();
     if rounded < i64::MIN as f64 || rounded > i64::MAX as f64 {
-        return Err(FuncError::Overflow);
+        return Err(FuncError::OutOfRange("money out of range".into()));
     }
     Ok(Datum::Money(Money::from_cents(rounded as i64)))
 }
