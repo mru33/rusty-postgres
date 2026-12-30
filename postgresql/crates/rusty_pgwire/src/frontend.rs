@@ -146,13 +146,14 @@ pub fn read_frontend_message_with<R: Read>(
     max: usize,
     password_mode: PasswordMode,
 ) -> Result<FrontendMessage, PgWireError> {
-    let mut tag = [0u8; 1];
-    reader.read_exact(&mut tag)?;
-    let tag = tag[0];
-
-    let mut length_bytes = [0u8; 4];
-    reader.read_exact(&mut length_bytes)?;
-    let claimed = i32::from_be_bytes(length_bytes);
+    // Read the tag and length as one 5-byte header. Issuing a single
+    // `read_exact` for the whole header keeps the common case to one header
+    // read instead of separate 1-byte and 4-byte reads (and therefore one
+    // fewer socket recv syscall per message).
+    let mut header = [0u8; 5];
+    reader.read_exact(&mut header)?;
+    let tag = header[0];
+    let claimed = i32::from_be_bytes([header[1], header[2], header[3], header[4]]);
     if claimed < 4 {
         return Err(PgWireError::Protocol(
             "frontend message length is smaller than 4",
@@ -164,52 +165,76 @@ pub fn read_frontend_message_with<R: Read>(
     }
 
     let payload = read_payload(reader, claimed - 4)?;
-    decode_frontend(tag, &payload, password_mode)
+    decode_frontend(tag, payload, password_mode)
+}
+
+/// Decodes a simple-query payload (`<query>\0`), reusing the payload's
+/// allocation for the query string.
+fn decode_query(payload: Vec<u8>) -> Result<FrontendMessage, PgWireError> {
+    let payload_len = payload.len();
+    let nul = payload
+        .iter()
+        .position(|&byte| byte == 0)
+        .ok_or(PgWireError::Protocol(
+            "unterminated string in message payload",
+        ))?;
+    // `CString` semantics: only the bytes before the first NUL are text.
+    // Truncating before `String::from_utf8` both validates exactly the query
+    // bytes and lets the resulting `String` reuse the payload buffer.
+    let mut bytes = payload;
+    bytes.truncate(nul);
+    let query = String::from_utf8(bytes).map_err(|_| PgWireError::InvalidUtf8)?;
+    // The terminating NUL must be the final payload byte (`finish`).
+    if nul + 1 != payload_len {
+        return Err(PgWireError::Protocol(
+            "trailing bytes in message payload",
+        ));
+    }
+    Ok(FrontendMessage::Query(query))
 }
 
 fn decode_frontend(
     tag: u8,
-    payload: &[u8],
+    payload: Vec<u8>,
     password_mode: PasswordMode,
 ) -> Result<FrontendMessage, PgWireError> {
-    let mut reader = PayloadReader::new(payload);
     let message = match tag {
-        b'Q' => {
-            let query = reader.cstring()?.to_owned();
-            reader.finish()?;
-            FrontendMessage::Query(query)
-        }
+        b'Q' => decode_query(payload)?,
         b'X' => {
-            reader.expect_empty()?;
+            PayloadReader::new(&payload).expect_empty()?;
             FrontendMessage::Terminate
         }
-        b'P' => FrontendMessage::Parse(ParseMessage::parse(payload)?),
-        b'B' => FrontendMessage::Bind(BindMessage::parse(payload)?),
-        b'F' => FrontendMessage::FunctionCall(FunctionCall::parse(payload)?),
-        b'D' => FrontendMessage::Describe(DescribeMessage::parse(payload)?),
-        b'E' => FrontendMessage::Execute(ExecuteMessage::parse(payload)?),
+        b'P' => FrontendMessage::Parse(ParseMessage::parse(&payload)?),
+        b'B' => FrontendMessage::Bind(BindMessage::parse(&payload)?),
+        b'F' => FrontendMessage::FunctionCall(FunctionCall::parse(&payload)?),
+        b'D' => FrontendMessage::Describe(DescribeMessage::parse(&payload)?),
+        b'E' => FrontendMessage::Execute(ExecuteMessage::parse(&payload)?),
         b'S' => {
-            reader.expect_empty()?;
+            PayloadReader::new(&payload).expect_empty()?;
             FrontendMessage::Sync
         }
         b'H' => {
-            reader.expect_empty()?;
+            PayloadReader::new(&payload).expect_empty()?;
             FrontendMessage::Flush
         }
-        b'C' => FrontendMessage::Close(CloseMessage::parse(payload)?),
-        b'd' => FrontendMessage::CopyData(reader.rest().to_vec()),
+        b'C' => FrontendMessage::Close(CloseMessage::parse(&payload)?),
+        // These messages carry the raw payload unchanged; move the buffer
+        // instead of copying it into a second Vec.
+        b'd' => FrontendMessage::CopyData(payload),
         b'c' => {
-            reader.expect_empty()?;
+            PayloadReader::new(&payload).expect_empty()?;
             FrontendMessage::CopyDone
         }
         b'f' => {
+            let mut reader = PayloadReader::new(&payload);
             let reason = reader.cstring()?.to_owned();
             reader.finish()?;
             FrontendMessage::CopyFail(reason)
         }
         b'p' => match password_mode {
-            PasswordMode::Password => FrontendMessage::PasswordMessage(reader.rest().to_vec()),
+            PasswordMode::Password => FrontendMessage::PasswordMessage(payload),
             PasswordMode::SaslInitial => {
+                let mut reader = PayloadReader::new(&payload);
                 let mechanism = reader.cstring()?.to_owned();
                 let len = reader.i32()?;
                 let data = if len == -1 {
@@ -224,12 +249,9 @@ fn decode_frontend(
                 reader.finish()?;
                 FrontendMessage::SaslInitialResponse { mechanism, data }
             }
-            PasswordMode::SaslResponse => FrontendMessage::SaslResponse(reader.rest().to_vec()),
+            PasswordMode::SaslResponse => FrontendMessage::SaslResponse(payload),
         },
-        _ => FrontendMessage::Unknown {
-            tag,
-            payload: reader.rest().to_vec(),
-        },
+        _ => FrontendMessage::Unknown { tag, payload },
     };
     Ok(message)
 }
