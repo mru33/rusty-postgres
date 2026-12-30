@@ -1236,9 +1236,9 @@ fn fast_point_datums_equal(actual: &Datum, expected: &Datum) -> bool {
 /// Returns a normalized cache key and captured literals for a simple point SELECT
 /// whose shape differs only by literals in WHERE comparisons (e.g. `id = 1`).
 ///
-/// This is intentionally narrow and conservative: only single-table, no-CTE,
-/// no-join, no-order/group/limit/distinct-on/window selects with a WHERE clause
-/// composed of ANDed comparisons between a column and a literal are accepted.
+/// Accepts only single-table, no-CTE, no-join, no-order/group/limit/
+/// distinct-on/window selects whose WHERE clause is an AND tree of comparisons
+/// between a column and a literal. Every other shape returns `None`.
 fn simple_point_select_shape(statement: &Statement) -> Option<(String, Vec<CapturedLiteral>)> {
     let Statement::Select(select) = statement else {
         return None;

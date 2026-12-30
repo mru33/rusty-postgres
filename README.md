@@ -13,7 +13,7 @@ A PostgreSQL-compatible database server written from scratch in Rust (`std` only
 | Modeled SQL statement types | 95 (AST model used by this repo) | 95 handled (includes internal parse-error placeholder) | **100.0%** |
 | Wire protocol | libpq v3 | Simple + extended protocol; `psql` works for covered flows | Partial/working for covered cases |
 | Behavioral compatibility (curated harness) | Reference behavior | 23/23 pass, 0 fail, 0 skip (`scripts/behavioral_parity.py`) | Small curated smoke set |
-| Performance (release build, local microbench) | Reference baseline | 10-38x slower than PostgreSQL 16-alpine on measured CRUD/query microbench (see numbers below) | **Not performance-parity** |
+| Performance (release build, local microbench) | Reference baseline | PK point selects ~1.5x PostgreSQL after a direct index→heap fast path; scan/join/write paths still ~9-20x slower (see numbers below) | **Not performance-parity** |
 | Server e2e tests | PG regression suite (not count-comparable) | 782 Rust e2e tests + 72 utility tests | Project test coverage indicator |
 
 **Important:** name-surface parity is not semantic parity. Many internal/support/opclass/handler functions are registered with correct signatures and safe behavior; user-visible behavior is only proven where covered by tests.
@@ -84,11 +84,12 @@ Performance parity is a goal, not current reality. Measured side-by-side with th
 
 ### Side-by-side with PostgreSQL (Docker baseline)
 
-`no_rust/` is gitignored and holds local Docker baseline state only.
+The Docker baseline is an ephemeral container (no volume, removed after the run); no baseline state is stored in the repository.
 
 ```sh
-# Start stock PostgreSQL reference (gitignored local state under no_rust/)
-POSTGRES_IMAGE=postgres:latest docker compose -f no_rust/docker-compose.yml up -d
+# Start an ephemeral stock PostgreSQL reference (image already present locally)
+docker run -d --name rp-pg16 -e POSTGRES_HOST_AUTH_METHOD=trust \
+  -p 127.0.0.1:55432:5432 postgres:16-alpine
 
 # Compare (release build) vs PostgreSQL on the same workload
 RUSTY_POSTGRES_BIN="$HOME/rusty_postgres/verify-target/release/postgres" \
@@ -96,25 +97,26 @@ RUSTY_INITDB_BIN="$HOME/rusty_postgres/verify-target/release/initdb" \
 python3 scripts/perf_compare.py --mode both --rows 200 --point-selects 50 \
   --no-docker-start --pg-host 127.0.0.1 --pg-port 55432 --pg-user postgres --pg-db postgres
 
-# Cleanup
-docker compose -f no_rust/docker-compose.yml down -v
+# Cleanup: removes the container and its writable layer; adds no image or volume
+docker rm -f rp-pg16
 ```
 
-Measured reference run (2026-12-30, local Docker image `postgres:16-alpine` already present; 200 rows / 50 point selects, **release** rusty build):
+Latest reference run (2026-12-30, same host/harness, ephemeral Docker `postgres:16-alpine`, 200 rows / 50 point selects, **release** rusty build at `a9c547a`):
 
 | Workload | PostgreSQL (docker, 16-alpine) | rusty-postgres (release) | Gap |
 |---|---:|---:|---:|
-| Startup to ready | 9 ms* | 306 ms | readiness wait* |
-| Insert batch (200 rows) | 2.94 ms (67,983 rows/s) | 36.42 ms (5,491 rows/s) | rusty 12.4x slower |
-| Point selects by PK (50) | 0.47 ms avg (2,150 q/s) | 17.70 ms avg (56.5 q/s) | rusty 38.1x slower |
-| Seq scan aggregate (200 rows) | 0.49 ms avg (2,023 q/s) | 9.14 ms avg (109.4 q/s) | rusty 18.5x slower |
-| Join aggregate (200 rows) | 0.84 ms avg (1,197 q/s) | 10.30 ms avg (97.1 q/s) | rusty 12.3x slower |
-| Update (PK range) | 1.65 ms avg (607 q/s) | 16.98 ms avg (58.9 q/s) | rusty 10.3x slower |
-| Delete (200 rows) | 1.49 ms (134,489 rows/s) | 34.70 ms (5,763 rows/s) | rusty 23.3x slower |
+| Insert batch (200 rows) | 2.44 ms (81,888 rows/s) | 40.37 ms (4,955 rows/s) | rusty 16.5x slower |
+| Point selects by PK (50) | 0.44 ms avg (2,253 q/s) | 0.67 ms avg (1,484 q/s) | **rusty 1.52x slower** |
+| Seq scan aggregate (200 rows) | 0.42 ms avg (2,367 q/s) | 8.19 ms avg (122 q/s) | rusty 19.4x slower |
+| Join aggregate (200 rows) | 0.50 ms avg (2,001 q/s) | 8.54 ms avg (117 q/s) | rusty 17.1x slower |
+| Update (PK range) | 1.60 ms avg (625 q/s) | 14.86 ms avg (67 q/s) | rusty 9.3x slower |
+| Delete (200 rows) | 1.62 ms (123,271 rows/s) | 32.45 ms (6,164 rows/s) | rusty 20.0x slower |
 
-\*PostgreSQL startup row is readiness-wait time against an already-running container (not a cold start).
+The point-select result comes from a direct index→heap fast path for simple `WHERE indexed_col = literal/param` selects (single table, plain column projection or `*`, heap access method); every other shape falls back to the normal planner/executor. The same workload measured 17.70 ms avg (56.5 q/s, 38.1x slower) before that path, so the fast path is ~26x on this workload and is stable across repeated runs (0.67-0.95 ms avg).
 
-Debug build (same harness) is slower: point selects 145.75 ms avg (6.9 q/s, ~366x vs PG), seq scan 67.19 ms avg (~204x), join 67.20 ms avg (~156x). Performance work is ongoing.
+Non-point workloads are sensitive to host load; an earlier quiet same-day run measured insert 12.4x, join 12.3x, update 10.3x and delete 23.3x. Treat the non-point ratios as an order-of-magnitude range, not a fixed score.
+
+Debug builds remain substantially slower than release (tens of ms per simple query on this harness); use the release profile for performance measurements.
 
 ## What is implemented
 
@@ -126,7 +128,7 @@ Debug build (same harness) is slower: point selects 145.75 ms avg (6.9 q/s, ~366
 ## What is not done
 
 - Full semantic parity with PostgreSQL 18 (all overloads, edge cases, planner/catalog/protocol behavior).
-- Performance parity (release build is 10-38x slower than PostgreSQL on measured CRUD/query paths; debug is much slower).
+- Performance parity: PK point selects are ~1.5x PostgreSQL in release after a direct index→heap fast path, but seq scan/aggregate/join and write paths remain ~9-20x slower on the measured microbench; debug builds are much slower.
 - Full PostgreSQL regression suite pass rate as a comparable metric.
 
 ## Build and test

@@ -319,7 +319,7 @@ impl Aggregator {
                     values: Vec::new(),
                     aggregates,
                 });
-                // keep index consistent for completeness
+                // Keep the empty-key entry pointing at the single scalar group.
                 self.index.insert(Vec::new(), 0);
             }
             let group = 0usize;
