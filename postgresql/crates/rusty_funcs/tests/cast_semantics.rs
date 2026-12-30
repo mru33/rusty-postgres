@@ -153,6 +153,68 @@ fn signed_nan_text_casts_to_numeric() {
 }
 
 #[test]
+fn float_special_values_cast_to_numeric() {
+    // PostgreSQL preserves NaN and infinities when casting float to numeric.
+    match cast(&Datum::Float8(f64::NAN), OID_NUMERIC).unwrap() {
+        Datum::Numeric(value) => assert!(value.is_nan()),
+        other => panic!("expected numeric, got {other:?}"),
+    }
+    match cast(&Datum::Float4(f32::NAN), OID_NUMERIC).unwrap() {
+        Datum::Numeric(value) => assert!(value.is_nan()),
+        other => panic!("expected numeric, got {other:?}"),
+    }
+    match cast(&Datum::Float8(f64::INFINITY), OID_NUMERIC).unwrap() {
+        Datum::Numeric(value) => assert_eq!(value.to_string(), "Infinity"),
+        other => panic!("expected numeric, got {other:?}"),
+    }
+    match cast(&Datum::Float8(f64::NEG_INFINITY), OID_NUMERIC).unwrap() {
+        Datum::Numeric(value) => assert_eq!(value.to_string(), "-Infinity"),
+        other => panic!("expected numeric, got {other:?}"),
+    }
+    match cast(&Datum::Float4(f32::INFINITY), OID_NUMERIC).unwrap() {
+        Datum::Numeric(value) => assert_eq!(value.to_string(), "Infinity"),
+        other => panic!("expected numeric, got {other:?}"),
+    }
+    match cast(&Datum::Float4(f32::NEG_INFINITY), OID_NUMERIC).unwrap() {
+        Datum::Numeric(value) => assert_eq!(value.to_string(), "-Infinity"),
+        other => panic!("expected numeric, got {other:?}"),
+    }
+}
+
+#[test]
+fn numeric_special_values_cast_to_float() {
+    // PostgreSQL preserves NaN and infinities when casting numeric to float.
+    let nan = cast(&text("NaN"), OID_NUMERIC).unwrap();
+    let inf = cast(&text("Infinity"), OID_NUMERIC).unwrap();
+    let neg_inf = cast(&text("-Infinity"), OID_NUMERIC).unwrap();
+
+    match cast(&nan, OID_FLOAT8).unwrap() {
+        Datum::Float8(value) => assert!(value.is_nan()),
+        other => panic!("expected float8, got {other:?}"),
+    }
+    match cast(&inf, OID_FLOAT8).unwrap() {
+        Datum::Float8(value) => assert!(value.is_infinite() && value.is_sign_positive()),
+        other => panic!("expected float8, got {other:?}"),
+    }
+    match cast(&neg_inf, OID_FLOAT8).unwrap() {
+        Datum::Float8(value) => assert!(value.is_infinite() && value.is_sign_negative()),
+        other => panic!("expected float8, got {other:?}"),
+    }
+    match cast(&nan, OID_FLOAT4).unwrap() {
+        Datum::Float4(value) => assert!(value.is_nan()),
+        other => panic!("expected float4, got {other:?}"),
+    }
+    match cast(&inf, OID_FLOAT4).unwrap() {
+        Datum::Float4(value) => assert!(value.is_infinite() && value.is_sign_positive()),
+        other => panic!("expected float4, got {other:?}"),
+    }
+    match cast(&neg_inf, OID_FLOAT4).unwrap() {
+        Datum::Float4(value) => assert!(value.is_infinite() && value.is_sign_negative()),
+        other => panic!("expected float4, got {other:?}"),
+    }
+}
+
+#[test]
 fn invalid_json_cast_uses_22p02() {
     // PostgreSQL reports invalid JSON input as invalid_text_representation (22P02).
     let err = cast(&text("not json"), OID_JSON).unwrap_err();
