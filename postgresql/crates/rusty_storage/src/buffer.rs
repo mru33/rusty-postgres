@@ -23,12 +23,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use crate::async_io::AsyncIo;
 use crate::error::StorageError;
 use crate::failpoint::{Failpoint, FailpointKind};
-use crate::latch::{Latch, LatchReadGuard, LatchWriteGuard};
+use crate::latch::Latch;
 use crate::page::{Page, PageCodec};
 use crate::smgr::{CacheAdvice, RelationFile};
 use crate::wal::WalWriterHandle;
@@ -476,14 +477,22 @@ impl ShardInner {
 #[repr(align(64))]
 #[derive(Debug)]
 struct Shard {
-    inner: Latch<ShardInner>,
+    inner: RwLock<ShardInner>,
+}
+
+fn shard_read(inner: &RwLock<ShardInner>) -> RwLockReadGuard<'_, ShardInner> {
+    inner.read().unwrap_or_else(|err| err.into_inner())
+}
+
+fn shard_write(inner: &RwLock<ShardInner>) -> RwLockWriteGuard<'_, ShardInner> {
+    inner.write().unwrap_or_else(|err| err.into_inner())
 }
 
 fn allocate_shard(slots: usize, numa: NumaConfig) -> (Shard, NumaOutcome) {
     if !numa.enabled {
         return (
             Shard {
-                inner: Latch::new(ShardInner::new(slots)),
+                inner: RwLock::new(ShardInner::new(slots)),
             },
             NumaOutcome::Local,
         );
@@ -516,7 +525,7 @@ fn allocate_shard(slots: usize, numa: NumaConfig) -> (Shard, NumaOutcome) {
     }
 
     let shard = Shard {
-        inner: Latch::new(ShardInner::new(slots)),
+        inner: RwLock::new(ShardInner::new(slots)),
     };
 
     if let Some(policy) = original_policy {
@@ -801,15 +810,15 @@ impl BufferPool {
         (hash as usize) & self.shard_mask
     }
 
-    fn lock_shard(&self, shard: usize) -> LatchWriteGuard<'_, ShardInner> {
-        self.shards[shard].inner.write()
+    fn lock_shard(&self, shard: usize) -> RwLockWriteGuard<'_, ShardInner> {
+        shard_write(&self.shards[shard].inner)
     }
 
-    fn buffer(&self, id: BufferId) -> Result<LatchWriteGuard<'_, ShardInner>, StorageError> {
+    fn buffer(&self, id: BufferId) -> Result<RwLockWriteGuard<'_, ShardInner>, StorageError> {
         let shard = self.shards.get(id.shard).ok_or_else(|| {
             StorageError::Corrupt(format!("buffer shard {} is out of range", id.shard))
         })?;
-        let inner = shard.inner.write();
+        let inner = shard_write(&shard.inner);
         if id.slot >= inner.slots.len() {
             return Err(StorageError::Corrupt(format!(
                 "buffer slot {} is out of range in shard {}",
@@ -819,11 +828,11 @@ impl BufferPool {
         Ok(inner)
     }
 
-    fn buffer_read(&self, id: BufferId) -> Result<LatchReadGuard<'_, ShardInner>, StorageError> {
+    fn buffer_read(&self, id: BufferId) -> Result<RwLockReadGuard<'_, ShardInner>, StorageError> {
         let shard = self.shards.get(id.shard).ok_or_else(|| {
             StorageError::Corrupt(format!("buffer shard {} is out of range", id.shard))
         })?;
-        let inner = shard.inner.read();
+        let inner = shard_read(&shard.inner);
         if id.slot >= inner.slots.len() {
             return Err(StorageError::Corrupt(format!(
                 "buffer slot {} is out of range in shard {}",
@@ -838,7 +847,7 @@ impl BufferPool {
     pub fn resident_count(&self) -> usize {
         self.shards
             .iter()
-            .map(|shard| shard.inner.read().index.len())
+            .map(|shard| shard_read(&shard.inner).index.len())
             .sum()
     }
 
@@ -847,7 +856,7 @@ impl BufferPool {
     pub fn writeback_len(&self) -> usize {
         self.shards
             .iter()
-            .map(|shard| shard.inner.read().writeback.len())
+            .map(|shard| shard_read(&shard.inner).writeback.len())
             .sum()
     }
 
@@ -856,7 +865,7 @@ impl BufferPool {
     pub fn stats(&self) -> BufferStats {
         let mut total = BufferStats::default();
         for shard in &self.shards {
-            total.add(shard.inner.read().stats.snapshot());
+            total.add(shard_read(&shard.inner).stats.snapshot());
         }
         total
     }
@@ -865,7 +874,9 @@ impl BufferPool {
     #[must_use]
     pub fn contains(&self, tag: BufferTag) -> bool {
         let shard = self.shard_for(tag);
-        self.shards[shard].inner.read().index.contains_key(&tag)
+        shard_read(&self.shards[shard].inner)
+            .index
+            .contains_key(&tag)
     }
 
     /// Reads `tag` through the cache, calling `loader` on a miss.
@@ -908,7 +919,7 @@ impl BufferPool {
         let checksums = self.checksums();
         {
             // Fast hit path: shared latch allows concurrent readers.
-            let inner = self.shards[shard].inner.read();
+            let inner = shard_read(&self.shards[shard].inner);
             if let Some(&index) = inner.index.get(&tag) {
                 let slot = &inner.slots[index];
                 if checksums == Checksums::On && !slot.page.verify_checksum() {
@@ -1022,7 +1033,7 @@ impl BufferPool {
         let checksums = self.checksums();
         {
             // Fast hit path: shared latch allows concurrent readers.
-            let inner = self.shards[shard].inner.read();
+            let inner = shard_read(&self.shards[shard].inner);
             if let Some(&index) = inner.index.get(&tag) {
                 if checksums == Checksums::On && !inner.slots[index].page.verify_checksum() {
                     return Err(StorageError::Corrupt(format!(
@@ -1228,7 +1239,10 @@ impl BufferPool {
         };
         let shard = self.shard_for(tag);
         let page_lsn = page.lsn();
-        self.lock_shard(shard).stats.writes.fetch_add(1, Ordering::Relaxed);
+        self.lock_shard(shard)
+            .stats
+            .writes
+            .fetch_add(1, Ordering::Relaxed);
         let deadline = Instant::now() + BUFFER_WAIT_TIMEOUT;
         loop {
             let mut inner = self.lock_shard(shard);
@@ -1651,7 +1665,7 @@ impl BufferPool {
             flushed += 1;
         }
 
-        let slots = self.shards[shard].inner.read().slots.len();
+        let slots = shard_read(&self.shards[shard].inner).slots.len();
         for index in 0..slots {
             let job = {
                 let mut inner = self.lock_shard(shard);
@@ -1706,7 +1720,7 @@ struct PinnedBuffer<'a> {
 
 impl Drop for PinnedBuffer<'_> {
     fn drop(&mut self) {
-        let inner = self.pool.shards[self.shard].inner.write();
+        let inner = shard_write(&self.pool.shards[self.shard].inner);
         release_pin(&inner.slots[self.slot].pin_count);
     }
 }
