@@ -319,10 +319,13 @@ fn get_bit(args: &[Datum]) -> Result<Datum, FuncError> {
     let index = int_arg(args, 1)?;
     match bits.get_bit(index) {
         Ok(value) => Ok(Datum::Int4(i32::from(value))),
-        Err(_) => Err(FuncError::InvalidArgument(format!(
-            "bit index {index} out of valid range (0..{})",
-            bits.length().saturating_sub(1)
-        ))),
+        Err(_) => Err(FuncError::Runtime {
+            sqlstate: "2202E",
+            message: format!(
+                "bit index {index} out of valid range (0..{})",
+                bits.length() as i64 - 1
+            ),
+        }),
     }
 }
 
@@ -332,10 +335,13 @@ fn set_bit(args: &[Datum]) -> Result<Datum, FuncError> {
     let index = int_arg(args, 1)?;
     let value = int_arg(args, 2)? != 0;
     if bits.set_bit(index, value).is_err() {
-        return Err(FuncError::InvalidArgument(format!(
-            "bit index {index} out of valid range (0..{})",
-            bits.length().saturating_sub(1)
-        )));
+        return Err(FuncError::Runtime {
+            sqlstate: "2202E",
+            message: format!(
+                "bit index {index} out of valid range (0..{})",
+                bits.length() as i64 - 1
+            ),
+        });
     }
     Ok(same_variant(&args[0], bits))
 }
@@ -597,4 +603,28 @@ fn int8(args: &[Datum]) -> Result<Datum, FuncError> {
         .to_i64()
         .map(Datum::Int8)
         .ok_or(FuncError::Overflow)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusty_types::bitstring::BitString;
+    use rusty_types::datum::Datum;
+
+    use super::{get_bit, set_bit};
+
+    #[test]
+    fn get_bit_out_of_range_uses_array_subscript_sqlstate() {
+        let bits = Datum::VarBit(BitString::parse("1010").expect("valid"));
+        let err = get_bit(&[bits, Datum::Int4(5)]).expect_err("out of range");
+        assert_eq!(err.sqlstate(), "2202E");
+        assert_eq!(err.to_string(), "bit index 5 out of valid range (0..3)");
+    }
+
+    #[test]
+    fn set_bit_out_of_range_uses_array_subscript_sqlstate() {
+        let bits = Datum::VarBit(BitString::parse("1010").expect("valid"));
+        let err = set_bit(&[bits, Datum::Int4(-1), Datum::Int4(1)]).expect_err("out of range");
+        assert_eq!(err.sqlstate(), "2202E");
+        assert_eq!(err.to_string(), "bit index -1 out of valid range (0..3)");
+    }
 }
