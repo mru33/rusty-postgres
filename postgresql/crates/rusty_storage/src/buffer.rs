@@ -912,17 +912,29 @@ impl BufferPool {
     /// on and the page checksum does not match, or
     /// [`StorageError::OutOfBuffers`] when every buffer in the tag's shard is
     /// pinned.
+    #[inline]
     pub fn read_page<F>(&self, tag: BufferTag, loader: F) -> Result<Page, StorageError>
     where
         F: FnOnce(BufferTag) -> Result<Page, StorageError>,
     {
         let shard = self.shard_for(tag);
+        let shard_ref = &self.shards[shard];
         let checksums = self.checksums();
         {
             // Fast hit path: shared latch allows concurrent readers.
-            let inner = shard_read(&self.shards[shard].inner);
+            let inner = shard_read(&shard_ref.inner);
             if let Some(&index) = inner.index.get(&tag) {
                 let slot = &inner.slots[index];
+                if checksums == Checksums::Off && slot.compressed.is_none() {
+                    let page = slot.page.clone();
+                    mark_usage_max(&slot.usage_count);
+                    drop(inner);
+                    shard_ref.stats.hits.fetch_add(1, Ordering::Relaxed);
+                    if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
+                        self.note_prefetch(tag);
+                    }
+                    return Ok(page);
+                }
                 if checksums == Checksums::On && !slot.page.verify_checksum() {
                     return Err(StorageError::Corrupt(format!(
                         "buffer {index} failed its page checksum"
@@ -942,13 +954,13 @@ impl BufferPool {
                 };
                 mark_usage_max(&slot.usage_count);
                 drop(inner);
-                self.shards[shard].stats.hits.fetch_add(1, Ordering::Relaxed);
+                shard_ref.stats.hits.fetch_add(1, Ordering::Relaxed);
                 if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
                     self.note_prefetch(tag);
                 }
                 return Ok(page);
             }
-            self.shards[shard].stats.misses.fetch_add(1, Ordering::Relaxed);
+            shard_ref.stats.misses.fetch_add(1, Ordering::Relaxed);
         }
 
         let page = loader(tag)?;
