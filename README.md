@@ -13,7 +13,7 @@ A PostgreSQL-compatible database server written from scratch in Rust (`std` only
 | Modeled SQL statement types | 95 (AST model used by this repo) | 95 handled (includes internal parse-error placeholder) | **100.0%** |
 | Wire protocol | libpq v3 | Simple + extended protocol; `psql` works for covered flows | Partial/working for covered cases |
 | Behavioral compatibility (curated harness) | Reference behavior | 23/23 pass, 0 fail, 0 skip (`scripts/behavioral_parity.py`) | Small curated smoke set |
-| Performance (debug build, local microbench) | Reference baseline | Much slower than PostgreSQL in current debug build (see numbers below) | **Not performance-parity** |
+| Performance (release build, local microbench) | Reference baseline | 10-38x slower than PostgreSQL 16-alpine on measured CRUD/query microbench (see numbers below) | **Not performance-parity** |
 | Server e2e tests | PG regression suite (not count-comparable) | 782 Rust e2e tests + 72 utility tests | Project test coverage indicator |
 
 **Important:** name-surface parity is not semantic parity. Many internal/support/opclass/handler functions are registered with correct signatures and safe behavior; user-visible behavior is only proven where covered by tests.
@@ -78,9 +78,9 @@ Scope: curated subset only (not the full PG regress suite, not a live differenti
 
 ## Performance comparison
 
-Performance parity is a goal, not current reality. Numbers below are from a local debug build (not release/profiled).
+Performance parity is a goal, not current reality. Measured side-by-side with the same harness (`scripts/perf_compare.py`) on the same host.
 
-**Measurement setup (2026-12-29):** Linux 6.18 (WSL2) x86_64, AMD Ryzen 7 PRO 8840HS (16 logical CPUs), rustc 1.100.1, debug binaries (`CARGO_TARGET_DIR=$HOME/rusty_postgres/verify-target`, `CARGO_INCREMENTAL=0`), single client, fresh `initdb` data dir per run, heap tables.
+**Measurement setup (2026-12-30):** Linux 6.18 (WSL2) x86_64, AMD Ryzen 7 PRO 8840HS (16 logical CPUs), rustc 1.100.1, `CARGO_TARGET_DIR=$HOME/rusty_postgres/verify-target`, `CARGO_INCREMENTAL=0`, single client, fresh `initdb` data dir per run, heap tables.
 
 ### Side-by-side with PostgreSQL (Docker baseline)
 
@@ -90,9 +90,9 @@ Performance parity is a goal, not current reality. Numbers below are from a loca
 # Start stock PostgreSQL reference (gitignored local state under no_rust/)
 POSTGRES_IMAGE=postgres:latest docker compose -f no_rust/docker-compose.yml up -d
 
-# Compare rusty-postgres vs PostgreSQL on the same workload
-RUSTY_POSTGRES_BIN="$HOME/rusty_postgres/verify-target/debug/postgres" \
-RUSTY_INITDB_BIN="$HOME/rusty_postgres/verify-target/debug/initdb" \
+# Compare (release build) vs PostgreSQL on the same workload
+RUSTY_POSTGRES_BIN="$HOME/rusty_postgres/verify-target/release/postgres" \
+RUSTY_INITDB_BIN="$HOME/rusty_postgres/verify-target/release/initdb" \
 python3 scripts/perf_compare.py --mode both --rows 200 --point-selects 50 \
   --no-docker-start --pg-host 127.0.0.1 --pg-port 55432 --pg-user postgres --pg-db postgres
 
@@ -100,19 +100,21 @@ python3 scripts/perf_compare.py --mode both --rows 200 --point-selects 50 \
 docker compose -f no_rust/docker-compose.yml down -v
 ```
 
-Measured reference run (2026-12-29, same harness, local Docker image `postgres:16-alpine` already present; 200 rows / 50 point selects, debug rusty build):
+Measured reference run (2026-12-30, local Docker image `postgres:16-alpine` already present; 200 rows / 50 point selects, **release** rusty build):
 
-| Workload | PostgreSQL (docker, 16-alpine) | rusty-postgres (debug) | Gap |
+| Workload | PostgreSQL (docker, 16-alpine) | rusty-postgres (release) | Gap |
 |---|---:|---:|---:|
-| Startup to ready | 9 ms* | 325 ms | readiness wait* |
-| Insert batch (200 rows) | 2.16 ms (92,719 rows/s) | 132.24 ms (1,512 rows/s) | rusty 61.3x slower |
-| Point selects by PK (50) | 0.40 ms avg (2,508 q/s) | 145.75 ms avg (6.9 q/s) | rusty 365.6x slower |
-| Seq scan aggregate (200 rows) | 0.33 ms avg (3,042 q/s) | 67.19 ms avg (14.9 q/s) | rusty 204.4x slower |
-| Join aggregate (200 rows) | 0.43 ms avg (2,322 q/s) | 67.20 ms avg (14.9 q/s) | rusty 156.1x slower |
-| Update (PK range) | 1.49 ms avg (669 q/s) | 88.11 ms avg (11.3 q/s) | rusty 58.9x slower |
-| Delete (200 rows) | 1.34 ms (149,143 rows/s) | 123.53 ms (1,619 rows/s) | rusty 92.1x slower |
+| Startup to ready | 9 ms* | 306 ms | readiness wait* |
+| Insert batch (200 rows) | 2.94 ms (67,983 rows/s) | 36.42 ms (5,491 rows/s) | rusty 12.4x slower |
+| Point selects by PK (50) | 0.47 ms avg (2,150 q/s) | 17.70 ms avg (56.5 q/s) | rusty 38.1x slower |
+| Seq scan aggregate (200 rows) | 0.49 ms avg (2,023 q/s) | 9.14 ms avg (109.4 q/s) | rusty 18.5x slower |
+| Join aggregate (200 rows) | 0.84 ms avg (1,197 q/s) | 10.30 ms avg (97.1 q/s) | rusty 12.3x slower |
+| Update (PK range) | 1.65 ms avg (607 q/s) | 16.98 ms avg (58.9 q/s) | rusty 10.3x slower |
+| Delete (200 rows) | 1.49 ms (134,489 rows/s) | 34.70 ms (5,763 rows/s) | rusty 23.3x slower |
 
-\*PostgreSQL startup row is readiness-wait time against an already-running container (not a cold start). Use `postgres:latest`/`postgres:18` for an apples-to-apples reference run.
+\*PostgreSQL startup row is readiness-wait time against an already-running container (not a cold start).
+
+Debug build (same harness) is slower: point selects 145.75 ms avg (6.9 q/s, ~366x vs PG), seq scan 67.19 ms avg (~204x), join 67.20 ms avg (~156x). Performance work is ongoing.
 
 ## What is implemented
 
@@ -124,7 +126,7 @@ Measured reference run (2026-12-29, same harness, local Docker image `postgres:1
 ## What is not done
 
 - Full semantic parity with PostgreSQL 18 (all overloads, edge cases, planner/catalog/protocol behavior).
-- Performance parity (current debug numbers are far behind PostgreSQL on measured CRUD/query paths).
+- Performance parity (release build is 10-38x slower than PostgreSQL on measured CRUD/query paths; debug is much slower).
 - Full PostgreSQL regression suite pass rate as a comparable metric.
 
 ## Build and test
