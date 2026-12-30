@@ -521,6 +521,25 @@ fn correlation_and_covariance() {
 }
 
 #[test]
+fn correlation_and_regr_return_null_when_variable_is_constant() {
+    let constant_y: [&[Datum]; 3] = [
+        &[Datum::Float8(1.0), Datum::Float8(2.0)],
+        &[Datum::Float8(1.0), Datum::Float8(4.0)],
+        &[Datum::Float8(1.0), Datum::Float8(6.0)],
+    ];
+    let constant_x: [&[Datum]; 3] = [
+        &[Datum::Float8(1.0), Datum::Float8(2.0)],
+        &[Datum::Float8(2.0), Datum::Float8(2.0)],
+        &[Datum::Float8(3.0), Datum::Float8(2.0)],
+    ];
+
+    assert_eq!(aggregate(AggregateKind::Corr, &constant_y), Datum::Null);
+    assert_eq!(aggregate(AggregateKind::Corr, &constant_x), Datum::Null);
+    assert_eq!(aggregate(AggregateKind::RegrR2, &constant_y), Datum::Null);
+    assert_eq!(aggregate(AggregateKind::RegrR2, &constant_x), Datum::Null);
+}
+
+#[test]
 fn percentile_aggregates() {
     let values = [
         Datum::Int4(1),
