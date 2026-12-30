@@ -2987,7 +2987,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_function_call(&mut self, name: ObjectName, start: usize) -> Result<Expr, ParseError> {
+    fn parse_function_call(
+        &mut self,
+        mut name: ObjectName,
+        start: usize,
+    ) -> Result<Expr, ParseError> {
         if name.parts.len() == 1 {
             match name.parts[0].value.as_str() {
                 "json_exists" => {
@@ -3030,6 +3034,13 @@ impl<'a> Parser<'a> {
             }
             if base == "make_interval" {
                 let args = self.parse_make_interval_args(start)?;
+                return self.finish_function_call(
+                    name, args, false, false, false, Vec::new(), start,
+                );
+            }
+            if base == "trim" && !self.call_has_named_argument() {
+                let (trim_name, args) = self.parse_trim_args()?;
+                name.parts[0].value = trim_name;
                 return self.finish_function_call(
                     name, args, false, false, false, Vec::new(), start,
                 );
@@ -3493,8 +3504,55 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses the SQL-standard `TRIM` syntax and returns the concrete trim
+    /// function (`btrim`/`ltrim`/`rtrim`) together with its arguments.
+    ///
+    /// Like PostgreSQL's grammar, `TRIM(characters FROM string)` is reordered
+    /// to `(string, characters)`, while the comma form keeps source order.
+    /// The caller has already consumed the opening parenthesis.
+    fn parse_trim_args(&mut self) -> Result<(String, Vec<FunctionArg>), ParseError> {
+        let function = if self.eat_word("leading") {
+            "ltrim"
+        } else if self.eat_word("trailing") {
+            "rtrim"
+        } else {
+            let _ = self.eat_word("both");
+            "btrim"
+        };
+
+        let mut args = Vec::new();
+        if self.eat_keyword(Keyword::From) {
+            loop {
+                args.push(FunctionArg::Expr(self.parse_expr()?));
+                if !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+            }
+        } else if !self.check_punct(Punct::RightParen) {
+            let first = self.parse_expr()?;
+            if self.eat_keyword(Keyword::From) {
+                // The expression before FROM is the trim-character set;
+                // PostgreSQL appends it after the string arguments.
+                loop {
+                    args.push(FunctionArg::Expr(self.parse_expr()?));
+                    if !self.eat_punct(Punct::Comma) {
+                        break;
+                    }
+                }
+                args.push(FunctionArg::Expr(first));
+            } else {
+                args.push(FunctionArg::Expr(first));
+                while self.eat_punct(Punct::Comma) {
+                    args.push(FunctionArg::Expr(self.parse_expr()?));
+                }
+            }
+        }
+        self.expect_punct(Punct::RightParen)?;
+        Ok((function.to_owned(), args))
+    }
+
     /// Parses the PostgreSQL-specific argument syntax of `EXTRACT`,
-    /// `SUBSTRING`, `POSITION`, `TRIM` and `OVERLAY`. The caller has already
+    /// `SUBSTRING`, `POSITION` and `OVERLAY`. The caller has already
     /// consumed the opening parenthesis.
     fn parse_special_function_args(
         &mut self,
@@ -3563,26 +3621,6 @@ impl<'a> Parser<'a> {
                     self.expect_punct(Punct::RightParen)?;
                     Ok(Some(args))
                 }
-            }
-            "trim" => {
-                if self.check_word("both")
-                    || self.check_word("leading")
-                    || self.check_word("trailing")
-                {
-                    self.bump();
-                }
-                let mut args = Vec::new();
-                if !self.check_keyword(Keyword::From) && !self.check_punct(Punct::RightParen) {
-                    args.push(arg(self.parse_expr()?));
-                }
-                if self.eat_keyword(Keyword::From) {
-                    args.push(arg(self.parse_expr()?));
-                }
-                while self.eat_punct(Punct::Comma) {
-                    args.push(arg(self.parse_expr()?));
-                }
-                self.expect_punct(Punct::RightParen)?;
-                Ok(Some(args))
             }
             "overlay" => {
                 let base = self.parse_expr()?;

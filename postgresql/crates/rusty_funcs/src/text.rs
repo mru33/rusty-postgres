@@ -1276,32 +1276,40 @@ fn overlay_with_length(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// Replaces a span of `target` with `replacement`.
+///
+/// Mirrors PostgreSQL's `text_overlay`: a non-positive start is a substring
+/// error, `start + length` must fit an `int4`, and the suffix is
+/// `substring(target from start + length)` with the length unspecified.
+/// A negative length is therefore legal and only moves the suffix start.
 fn overlay_impl(args: &[Datum], length: Option<i32>) -> Result<Datum, FuncError> {
     let target = text_arg(args, 0)?;
     let replacement = text_arg(args, 1)?;
-    let start = i64::from(int_arg(args, 2)?);
-    if let Some(length) = length {
-        if length < 0 {
-            return Err(FuncError::Runtime {
-                sqlstate: "22011",
-                message: "negative substring length not allowed".into(),
-            });
-        }
+    let start = int_arg(args, 2)?;
+    if start <= 0 {
+        return Err(FuncError::Runtime {
+            sqlstate: "22011",
+            message: "negative substring length not allowed".into(),
+        });
     }
-    let characters: Vec<char> = target.chars().collect();
     let replacement_len = i64::try_from(replacement.chars().count()).unwrap_or(i64::MAX);
     let count = length.map(i64::from).unwrap_or(replacement_len);
+    let suffix_start = i64::from(start)
+        .checked_add(count)
+        .filter(|value| *value >= i64::from(i32::MIN) && *value <= i64::from(i32::MAX))
+        .ok_or_else(|| FuncError::Runtime {
+            sqlstate: "22003",
+            message: "integer out of range".into(),
+        })?;
 
-    // Follow PostgreSQL semantics:
-    // substring(target from 1 for start - 1) || replacement || substring(target from start + count)
-    let prefix_len = if start > 1 {
-        usize::try_from(start - 1).unwrap_or(usize::MAX)
-    } else {
-        0
-    }
-    .min(characters.len());
+    let characters: Vec<char> = target.chars().collect();
 
-    let suffix_start = start.saturating_add(count);
+    // substring(target from 1 for start - 1)
+    let prefix_len = usize::try_from(start - 1)
+        .unwrap_or(usize::MAX)
+        .min(characters.len());
+
+    // substring(target from suffix_start), length unspecified: a start at or
+    // before 1 reads from the beginning of the string.
     let suffix_skip = if suffix_start > 1 {
         usize::try_from(suffix_start - 1).unwrap_or(usize::MAX)
     } else {

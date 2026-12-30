@@ -554,3 +554,79 @@ fn parenthesized_subquery_expression_is_not_a_select() {
     let statements = parse_sql("SELECT ((SELECT 1) + ((SELECT 2) IS NULL));").expect("parse");
     assert_eq!(statements.len(), 1);
 }
+
+fn trim_call(sql: &str) -> (String, Vec<String>) {
+    let select = simple(sql);
+    let call = function_call(&select.targets[0]);
+    let name = call.name.parts[0].value.clone();
+    let args = call
+        .args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Expr(Expr {
+                kind: ExprKind::Literal(Literal::String(value)),
+                ..
+            }) => value.clone(),
+            other => panic!("expected string literal argument, got {other:?}"),
+        })
+        .collect();
+    (name, args)
+}
+
+#[test]
+fn trim_default_form_targets_btrim_with_string_only() {
+    let (name, args) = trim_call("SELECT TRIM('  x  ')");
+    assert_eq!(name, "btrim");
+    assert_eq!(args, vec!["  x  ".to_owned()]);
+}
+
+#[test]
+fn trim_from_form_reorders_string_before_characters() {
+    // PostgreSQL's grammar appends the trim characters after the string:
+    // TRIM('x' FROM 'xxaxx') is btrim('xxaxx', 'x').
+    let (name, args) = trim_call("SELECT TRIM('x' FROM 'xxaxx')");
+    assert_eq!(name, "btrim");
+    assert_eq!(args, vec!["xxaxx".to_owned(), "x".to_owned()]);
+}
+
+#[test]
+fn trim_direction_selects_ltrim_and_rtrim() {
+    let (name, args) = trim_call("SELECT TRIM(LEADING 'x' FROM 'xxaxx')");
+    assert_eq!(name, "ltrim");
+    assert_eq!(args, vec!["xxaxx".to_owned(), "x".to_owned()]);
+
+    let (name, args) = trim_call("SELECT TRIM(TRAILING 'x' FROM 'xxaxx')");
+    assert_eq!(name, "rtrim");
+    assert_eq!(args, vec!["xxaxx".to_owned(), "x".to_owned()]);
+
+    let (name, args) = trim_call("SELECT TRIM(BOTH 'x' FROM 'xxaxx')");
+    assert_eq!(name, "btrim");
+    assert_eq!(args, vec!["xxaxx".to_owned(), "x".to_owned()]);
+}
+
+#[test]
+fn trim_direction_without_characters_keeps_string_only() {
+    let (name, args) = trim_call("SELECT TRIM(LEADING FROM '  x  ')");
+    assert_eq!(name, "ltrim");
+    assert_eq!(args, vec!["  x  ".to_owned()]);
+
+    let (name, args) = trim_call("SELECT TRIM(TRAILING FROM '  x  ')");
+    assert_eq!(name, "rtrim");
+    assert_eq!(args, vec!["  x  ".to_owned()]);
+
+    for sql in [
+        "SELECT TRIM(FROM '  x  ')",
+        "SELECT TRIM(BOTH FROM '  x  ')",
+    ] {
+        let (name, args) = trim_call(sql);
+        assert_eq!(name, "btrim", "{sql}");
+        assert_eq!(args, vec!["  x  ".to_owned()], "{sql}");
+    }
+}
+
+#[test]
+fn trim_comma_form_keeps_source_order() {
+    let (name, args) = trim_call("SELECT TRIM('xxaxx', 'x')");
+    assert_eq!(name, "btrim");
+    assert_eq!(args, vec!["xxaxx".to_owned(), "x".to_owned()]);
+}
