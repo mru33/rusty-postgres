@@ -331,6 +331,34 @@ struct BufferSlot {
     version: u64,
 }
 
+#[derive(Default)]
+struct TagHasher(u64);
+
+impl std::hash::Hasher for TagHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x9e37_79b1_85eb_ca87);
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x9e37_79b1_85eb_ca87);
+    }
+}
+
+type TagBuildHasher = std::hash::BuildHasherDefault<TagHasher>;
+
 #[derive(Debug)]
 struct WritebackEntry {
     tag: BufferTag,
@@ -341,7 +369,7 @@ struct WritebackEntry {
 #[derive(Debug)]
 struct ShardInner {
     slots: Vec<BufferSlot>,
-    index: HashMap<BufferTag, usize>,
+    index: HashMap<BufferTag, usize, TagBuildHasher>,
     clock_hand: usize,
     writeback: VecDeque<WritebackEntry>,
     stats: BufferStats,
@@ -363,7 +391,7 @@ impl ShardInner {
             .collect();
         Self {
             slots,
-            index: HashMap::new(),
+            index: HashMap::with_hasher(TagBuildHasher::default()),
             clock_hand: 0,
             writeback: VecDeque::new(),
             stats: BufferStats::default(),
@@ -838,30 +866,25 @@ impl BufferPool {
         {
             let mut inner = self.lock_shard(shard);
             if let Some(&index) = inner.index.get(&tag) {
-                {
-                    let slot = &inner.slots[index];
-                    if checksums == Checksums::On && !slot.page.verify_checksum() {
-                        return Err(StorageError::Corrupt(format!(
-                            "buffer {index} failed its page checksum"
-                        )));
-                    }
+                let slot = &mut inner.slots[index];
+                if checksums == Checksums::On && !slot.page.verify_checksum() {
+                    return Err(StorageError::Corrupt(format!(
+                        "buffer {index} failed its page checksum"
+                    )));
                 }
-                let page = {
-                    let slot = &inner.slots[index];
-                    match &slot.compressed {
-                        Some(bytes) => {
-                            let codec = *self.codec.read();
-                            let codec = codec.ok_or_else(|| {
-                                StorageError::Corrupt(format!(
-                                    "buffer {index} holds compressed bytes without a codec"
-                                ))
-                            })?;
-                            Page::from_bytes(&codec.decompress(bytes)?)?
-                        }
-                        None => slot.page.clone(),
+                let page = match &slot.compressed {
+                    Some(bytes) => {
+                        let codec = *self.codec.read();
+                        let codec = codec.ok_or_else(|| {
+                            StorageError::Corrupt(format!(
+                                "buffer {index} holds compressed bytes without a codec"
+                            ))
+                        })?;
+                        Page::from_bytes(&codec.decompress(bytes)?)?
                     }
+                    None => slot.page.clone(),
                 };
-                inner.slots[index].usage_count = USAGE_MAX;
+                slot.usage_count = USAGE_MAX;
                 inner.stats.hits += 1;
                 drop(inner);
                 if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
