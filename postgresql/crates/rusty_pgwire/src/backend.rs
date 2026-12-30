@@ -367,31 +367,47 @@ pub fn notification_response(process_id: i32, channel: &str, payload: &str) -> V
     frame(b'A', &body)
 }
 
+/// Extra capacity reserved beyond the exact `RowDescription` frame.
+///
+/// A `RowDescription` is always followed (in the same output buffer) by result
+/// rows, `CommandComplete` and `ReadyForQuery`. Reserving a small amount of
+/// headroom up front means a typical first row does not immediately force the
+/// output `Vec` to reallocate and copy the just-written description. Wide
+/// rows still grow through the normal amortized path.
+const ROW_DESCRIPTION_HEADROOM: usize = 128;
+
 /// Appends a `RowDescription` (`'T'`) message to `out`.
 ///
 /// At most [`i16::MAX`] fields are encoded.
 pub fn row_description_into(out: &mut Vec<u8>, fields: &[FieldDescription]) {
     let count = fields.len().min(i16::MAX as usize);
-    let body_len: usize = 2 + fields[..count]
-        .iter()
-        .map(|field| {
-            let name_len = field.name.as_bytes().iter().position(|&b| b == 0).unwrap_or(field.name.len());
-            name_len + 1 + 4 + 2 + 4 + 2 + 4 + 2
-        })
-        .sum::<usize>();
-    out.reserve(1 + 4 + body_len);
+    // Upper bound on the frame size: tag(1) + length(4) + count(2), then per
+    // field the NUL-terminated name (<= name.len() + 1) plus 18 fixed bytes.
+    // Using `name.len()` here avoids a first NUL scan; `push_cstr` performs
+    // the single authoritative scan while writing.
+    let reserve = 1 + 4 + 2
+        + fields[..count]
+            .iter()
+            .map(|field| field.name.len() + 1 + 18)
+            .sum::<usize>()
+        + ROW_DESCRIPTION_HEADROOM;
+    out.reserve(reserve);
     let start = out.len();
     out.push(b'T');
     out.extend_from_slice(&0i32.to_be_bytes()); // length placeholder
     out.extend_from_slice(&(count as i16).to_be_bytes());
     for field in &fields[..count] {
         push_cstr(out, &field.name);
-        out.extend_from_slice(&field.table_oid.to_be_bytes());
-        out.extend_from_slice(&field.column_attribute.to_be_bytes());
-        out.extend_from_slice(&field.type_oid.to_be_bytes());
-        out.extend_from_slice(&field.type_size.to_be_bytes());
-        out.extend_from_slice(&field.type_modifier.to_be_bytes());
-        out.extend_from_slice(&field.format_code.to_be_bytes());
+        // Pack the six fixed-width fields into one 18-byte tail so the loop
+        // performs a single bounds-checked append instead of six.
+        let mut fixed = [0u8; 18];
+        fixed[0..4].copy_from_slice(&field.table_oid.to_be_bytes());
+        fixed[4..6].copy_from_slice(&field.column_attribute.to_be_bytes());
+        fixed[6..10].copy_from_slice(&field.type_oid.to_be_bytes());
+        fixed[10..12].copy_from_slice(&field.type_size.to_be_bytes());
+        fixed[12..16].copy_from_slice(&field.type_modifier.to_be_bytes());
+        fixed[16..18].copy_from_slice(&field.format_code.to_be_bytes());
+        out.extend_from_slice(&fixed);
     }
     let msg_len = i32::try_from(out.len() - start - 1).unwrap_or(i32::MAX);
     out[start + 1..start + 5].copy_from_slice(&msg_len.to_be_bytes());
@@ -447,8 +463,9 @@ pub fn data_row(columns: &[Option<&[u8]>]) -> Vec<u8> {
 
 /// Appends a `CommandComplete` (`'C'`) message to `out`.
 pub fn command_complete_into(out: &mut Vec<u8>, tag: &str) {
-    let tag_len = tag.as_bytes().iter().position(|&b| b == 0).unwrap_or(tag.len());
-    out.reserve(1 + 4 + tag_len + 1);
+    // Upper bound (the tag may be truncated at an interior NUL); this avoids
+    // a separate NUL scan just to size the reservation.
+    out.reserve(1 + 4 + tag.len() + 1);
     let start = out.len();
     out.push(b'C');
     out.extend_from_slice(&0i32.to_be_bytes()); // length placeholder

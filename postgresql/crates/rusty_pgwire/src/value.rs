@@ -26,7 +26,7 @@ use rusty_types::oid::{
 use rusty_types::{Date, Datum, Interval, Numeric, Time, TimeTz, Timestamp, TimestampTz, Uuid};
 
 use crate::PgWireError;
-use crate::backend::data_row;
+use crate::backend::data_row_into;
 use crate::format::{ColumnFormats, FormatCode};
 use crate::util::PayloadReader;
 
@@ -755,9 +755,99 @@ fn decode_numeric(bytes: &[u8]) -> Result<Numeric, PgWireError> {
     Numeric::parse(&text).map_err(|_| PgWireError::Protocol("numeric value is out of range"))
 }
 
+/// Encodes a row whose columns are datums directly into `out`, applying
+/// `formats` per column.
+///
+/// A `None` column and [`Datum::Null`] both encode as SQL `NULL`.
+///
+/// `scratch` is reused across calls to avoid reallocating the text rendering
+/// buffer for every row; callers encoding many rows should clear it between
+/// rows (the encoder clears it itself before each value).
+///
+/// For all-text rows the frame is written straight into `out` with no
+/// per-column heap allocations. Rows containing binary columns take a
+/// two-phase path that pre-encodes every value, so an encoding error never
+/// leaves a partially written `DataRow` frame in `out`.
+///
+/// # Errors
+///
+/// Propagates errors from [`encode_parameter`] / binary encoding. On error in
+/// the binary/mixed path, `out` is left unchanged; the all-text path is
+/// infallible because text rendering into a `String` cannot fail.
+pub fn data_row_from_datums_into(
+    out: &mut Vec<u8>,
+    values: &[Option<&Datum>],
+    formats: &ColumnFormats,
+    scratch: &mut String,
+) -> Result<(), PgWireError> {
+    let count = values.len().min(i16::MAX as usize);
+
+    // Resolve the format of every encoded column. The simple-query and most
+    // OLTP paths are all text; handle that with a single direct pass.
+    let all_text = (0..count).all(|index| formats.get(index) == FormatCode::Text);
+    if all_text {
+        encode_text_data_row_into(out, &values[..count], scratch);
+        return Ok(());
+    }
+
+    // Binary/mixed formats: pre-encode so we do not emit a partial DataRow on
+    // error, then frame through the shared byte-slice encoder.
+    let mut encoded: Vec<Option<Vec<u8>>> = Vec::with_capacity(count);
+    for (index, value) in values.iter().take(count).enumerate() {
+        encoded.push(match value {
+            None => None,
+            Some(value) => encode_parameter(value, formats.get(index))?,
+        });
+    }
+    let columns: Vec<Option<&[u8]>> = encoded.iter().map(|value| value.as_deref()).collect();
+    data_row_into(out, &columns);
+    Ok(())
+}
+
+/// Writes one all-text `DataRow` frame directly into `out`, rendering values
+/// into the reusable `scratch` buffer.
+fn encode_text_data_row_into(
+    out: &mut Vec<u8>,
+    values: &[Option<&Datum>],
+    scratch: &mut String,
+) {
+    // Cheap sizing hints so a standalone (empty) output buffer and a fresh
+    // scratch string do not grow one reallocation per column. When the caller
+    // already provides warmed buffers these are no-ops.
+    out.reserve(7 + values.len() * 16);
+    scratch.reserve(32);
+    let start = out.len();
+    out.push(b'D');
+    out.extend_from_slice(&0i32.to_be_bytes()); // length placeholder
+    out.extend_from_slice(&(values.len() as i16).to_be_bytes());
+    for value in values {
+        let Some(datum) = value else {
+            out.extend_from_slice(&(-1i32).to_be_bytes());
+            continue;
+        };
+        if datum.is_null() {
+            out.extend_from_slice(&(-1i32).to_be_bytes());
+            continue;
+        }
+        scratch.clear();
+        // Rendering a `Datum` into a `String` is infallible.
+        let _ = std::fmt::Write::write_fmt(scratch, format_args!("{datum}"));
+        let bytes = scratch.as_bytes();
+        let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&bytes[..len as usize]);
+    }
+    let msg_len = i32::try_from(out.len() - start - 1).unwrap_or(i32::MAX);
+    out[start + 1..start + 5].copy_from_slice(&msg_len.to_be_bytes());
+}
+
 /// Encodes a row whose columns are datums, applying `formats` per column.
 ///
 /// A `None` column and [`Datum::Null`] both encode as SQL `NULL`.
+///
+/// This is a convenience wrapper around [`data_row_from_datums_into`] that
+/// allocates its own output and scratch buffers. Callers encoding many rows
+/// should use the `_into` variant and reuse the buffers.
 ///
 /// # Errors
 ///
@@ -766,15 +856,10 @@ pub fn data_row_from_datums(
     values: &[Option<&Datum>],
     formats: &ColumnFormats,
 ) -> Result<Vec<u8>, PgWireError> {
-    let mut encoded: Vec<Option<Vec<u8>>> = Vec::with_capacity(values.len());
-    for (index, value) in values.iter().enumerate() {
-        encoded.push(match value {
-            None => None,
-            Some(value) => encode_parameter(value, formats.get(index))?,
-        });
-    }
-    let columns: Vec<Option<&[u8]>> = encoded.iter().map(|value| value.as_deref()).collect();
-    Ok(data_row(&columns))
+    let mut out = Vec::new();
+    let mut scratch = String::new();
+    data_row_from_datums_into(&mut out, values, formats, &mut scratch)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -990,5 +1075,68 @@ mod tests {
                 b'D', 0, 0, 0, 19, 0, 2, 0, 0, 0, 1, b'1', 0, 0, 0, 4, 0, 0, 0, 2
             ]
         );
+    }
+
+    #[test]
+    fn data_row_into_text_matches_builder_with_nulls() {
+        let values: [Option<&Datum>; 4] = [
+            Some(&Datum::Int4(42)),
+            Some(&Datum::Text("hello".to_owned())),
+            None,
+            Some(&Datum::Null),
+        ];
+        let formats = ColumnFormats::all_text();
+        let expected = data_row_from_datums(&values, &formats).unwrap();
+
+        let mut out = Vec::new();
+        let mut scratch = String::new();
+        data_row_from_datums_into(&mut out, &values, &formats, &mut scratch).unwrap();
+        assert_eq!(out, expected);
+
+        // Reusing the output and scratch buffers across rows must concatenate
+        // independent, byte-identical frames.
+        let mut reused = Vec::new();
+        let mut reused_scratch = String::new();
+        for _ in 0..3 {
+            data_row_from_datums_into(
+                &mut reused,
+                &values,
+                &formats,
+                &mut reused_scratch,
+            )
+            .unwrap();
+        }
+        let mut repeated = Vec::new();
+        for _ in 0..3 {
+            repeated.extend_from_slice(&expected);
+        }
+        assert_eq!(reused, repeated);
+    }
+
+    #[test]
+    fn data_row_into_mixed_formats_matches_builder() {
+        let values = [Some(&Datum::Int4(1)), Some(&Datum::Int4(2))];
+        let formats = ColumnFormats::new(vec![FormatCode::Text, FormatCode::Binary]);
+        let expected = data_row_from_datums(&values, &formats).unwrap();
+
+        let mut out = Vec::new();
+        let mut scratch = String::new();
+        data_row_from_datums_into(&mut out, &values, &formats, &mut scratch).unwrap();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn data_row_into_appends_to_existing_buffer() {
+        let values = [Some(&Datum::Int4(7))];
+        let formats = ColumnFormats::all_text();
+        let expected = data_row_from_datums(&values, &formats).unwrap();
+
+        // Prefix bytes must be preserved and the frame length backpatched
+        // relative to the append position.
+        let mut out = b"prefix".to_vec();
+        let mut scratch = String::new();
+        data_row_from_datums_into(&mut out, &values, &formats, &mut scratch).unwrap();
+        assert_eq!(&out[..6], b"prefix");
+        assert_eq!(&out[6..], expected.as_slice());
     }
 }

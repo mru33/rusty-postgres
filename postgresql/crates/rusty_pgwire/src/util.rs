@@ -104,10 +104,6 @@ impl<'a> PayloadReader<'a> {
         std::str::from_utf8(bytes).map_err(|_| PgWireError::InvalidUtf8)
     }
 
-    pub(crate) fn rest(&mut self) -> &'a [u8] {
-        std::mem::take(&mut self.data)
-    }
-
     pub(crate) fn finish(&self) -> Result<(), PgWireError> {
         if self.data.is_empty() {
             Ok(())
