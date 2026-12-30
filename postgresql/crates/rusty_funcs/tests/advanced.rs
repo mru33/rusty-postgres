@@ -1102,7 +1102,7 @@ fn chr_and_ascii() {
     assert_eq!(negative_err.sqlstate(), "22021");
     assert_eq!(
         negative_err.to_string(),
-        "requested character not valid for encoding: -1"
+        "requested character too large for encoding: -1"
     );
 
     let too_large_err = call_err(&registry, "chr", &[Datum::Int4(1_114_112)]);

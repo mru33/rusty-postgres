@@ -946,23 +946,18 @@ fn chr(args: &[Datum]) -> Result<Datum, FuncError> {
             message: "null character not permitted".into(),
         });
     }
-    if code < 0 {
+    if code < 0 || (code as u32) > 0x0010_FFFF {
         return Err(FuncError::Runtime {
             sqlstate: "22021",
-            message: format!("requested character not valid for encoding: {code}"),
+            message: format!("requested character too large for encoding: {code}"),
         });
     }
     let code = code as u32;
     let character = char::from_u32(code).ok_or_else(|| {
-        let message = if code > 0x0010_FFFF {
-            format!("requested character too large for encoding: {code}")
-        } else {
-            // Surrogate code points are not valid Unicode scalar values.
-            format!("requested character not valid for encoding: {code}")
-        };
         FuncError::Runtime {
             sqlstate: "22021",
-            message,
+            // Surrogate code points are not valid Unicode scalar values.
+            message: format!("requested character not valid for encoding: {code}"),
         }
     })?;
     Ok(Datum::Text(character.to_string()))
@@ -1585,5 +1580,42 @@ fn to_oct_int8(args: &[Datum]) -> Result<Datum, FuncError> {
     match args.first() {
         Some(Datum::Int8(value)) => Ok(Datum::Text(format!("{:o}", *value as u64))),
         other => Err(wrong_type("bigint", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusty_types::datum::Datum;
+
+    use super::chr;
+
+    #[test]
+    fn chr_negative_reports_too_large_for_encoding() {
+        let err = chr(&[Datum::Int4(-1)]).expect_err("negative chr");
+        assert_eq!(err.sqlstate(), "22021");
+        assert_eq!(
+            err.to_string(),
+            "requested character too large for encoding: -1"
+        );
+    }
+
+    #[test]
+    fn chr_surrogate_reports_not_valid_for_encoding() {
+        let err = chr(&[Datum::Int4(55_296)]).expect_err("surrogate chr");
+        assert_eq!(err.sqlstate(), "22021");
+        assert_eq!(
+            err.to_string(),
+            "requested character not valid for encoding: 55296"
+        );
+    }
+
+    #[test]
+    fn chr_too_large_reports_too_large_for_encoding() {
+        let err = chr(&[Datum::Int4(1_114_112)]).expect_err("too large chr");
+        assert_eq!(err.sqlstate(), "22021");
+        assert_eq!(
+            err.to_string(),
+            "requested character too large for encoding: 1114112"
+        );
     }
 }
