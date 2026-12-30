@@ -629,10 +629,13 @@ fn int_array_arg(args: &[Datum], index: usize) -> Result<Vec<usize>, FuncError> 
         ));
     }
     if items.len() > 6 {
-        return Err(FuncError::InvalidArgument(format!(
-            "number of array dimensions ({}) exceeds the maximum allowed (6)",
-            items.len()
-        )));
+        return Err(FuncError::Runtime {
+            sqlstate: "54000",
+            message: format!(
+                "number of array dimensions ({}) exceeds the maximum allowed (6)",
+                items.len()
+            ),
+        });
     }
     let mut dimensions = Vec::with_capacity(items.len());
     for item in items {
@@ -653,7 +656,7 @@ fn int_array_arg(args: &[Datum], index: usize) -> Result<Vec<usize>, FuncError> 
         };
         if value < 0 {
             return Err(FuncError::InvalidArgument(
-                "dimension values must not be negative".into(),
+                "dimension array or low bound array cannot contain negative values".into(),
             ));
         }
         dimensions.push(usize::try_from(value).map_err(|_| FuncError::Overflow)?);
@@ -667,9 +670,12 @@ fn build_filled(value: &Datum, dimensions: &[usize]) -> Result<Datum, FuncError>
     for dimension in dimensions {
         total = total.checked_mul(*dimension).ok_or(FuncError::Overflow)?;
         if total > MAX_ARRAY_ELEMENTS {
-            return Err(FuncError::InvalidArgument(format!(
-                "array size exceeds the maximum allowed ({MAX_ARRAY_ELEMENTS})"
-            )));
+            return Err(FuncError::Runtime {
+                sqlstate: "54000",
+                message: format!(
+                    "array size exceeds the maximum allowed ({MAX_ARRAY_ELEMENTS})"
+                ),
+            });
         }
     }
     fn build(value: &Datum, dimensions: &[usize]) -> Datum {

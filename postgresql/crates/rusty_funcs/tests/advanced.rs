@@ -745,16 +745,13 @@ fn array_fill_rejects_invalid_dimensions() {
     assert_eq!(err.sqlstate(), "22023");
     assert_eq!(
         err.to_string(),
-        "dimension values must not be negative"
+        "dimension array or low bound array cannot contain negative values"
     );
 
     let err = call_err(
         &registry,
         "array_fill",
-        &[
-            Datum::Int4(7),
-            Datum::Array(vec![Datum::Null]),
-        ],
+        &[Datum::Int4(7), Datum::Array(vec![Datum::Null])],
     );
     assert_eq!(err.sqlstate(), "22023");
     assert_eq!(err.to_string(), "dimension values cannot be null");
@@ -764,6 +761,28 @@ fn array_fill_rejects_invalid_dimensions() {
     assert_eq!(
         err.to_string(),
         "dimension array or low bound array cannot be null"
+    );
+
+    let err = call_err(
+        &registry,
+        "array_fill",
+        &[Datum::Int4(7), int_array(&[1, 1, 1, 1, 1, 1, 1])],
+    );
+    assert_eq!(err.sqlstate(), "54000");
+    assert_eq!(
+        err.to_string(),
+        "number of array dimensions (7) exceeds the maximum allowed (6)"
+    );
+
+    let err = call_err(
+        &registry,
+        "array_fill",
+        &[Datum::Int4(7), int_array(&[134_217_728])],
+    );
+    assert_eq!(err.sqlstate(), "54000");
+    assert_eq!(
+        err.to_string(),
+        "array size exceeds the maximum allowed (134217727)"
     );
 }
 
@@ -1065,6 +1084,13 @@ fn chr_and_ascii() {
     assert_eq!(
         too_large_err.to_string(),
         "requested character too large for encoding: 1114112"
+    );
+
+    let surrogate_err = call_err(&registry, "chr", &[Datum::Int4(55_296)]);
+    assert_eq!(surrogate_err.sqlstate(), "22021");
+    assert_eq!(
+        surrogate_err.to_string(),
+        "requested character not valid for encoding: 55296"
     );
 }
 

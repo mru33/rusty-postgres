@@ -526,7 +526,7 @@ fn cash_multiplication_by_float_rounds_like_rint() {
         "flt8_mul_cash",
         &[Datum::Float8(f64::INFINITY), money("$1.00")],
     );
-    assert_eq!(error, FuncError::Overflow);
+    assert_eq!(error, FuncError::OutOfRange("money out of range".into()));
     assert_eq!(error.sqlstate(), "22003");
 }
 
