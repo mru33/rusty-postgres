@@ -365,12 +365,12 @@ fn regexp_function_overloads() {
         );
     }
 
-    // N must not be negative.
+    // n must not be negative.
     let error = client
         .simple_query("SELECT regexp_replace('abc', 'a', 'b', 1, -1)")
-        .expect_err("negative N is rejected");
+        .expect_err("negative n is rejected");
     assert!(
-        error.to_string().contains("invalid value for parameter \"N\""),
+        error.to_string().contains("invalid value for parameter \"n\""),
         "error was: {error}"
     );
 

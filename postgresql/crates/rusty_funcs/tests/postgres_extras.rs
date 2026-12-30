@@ -653,18 +653,47 @@ fn date_bin_aligns_to_stride() {
         ),
         Datum::Timestamp("2000-01-01 01:00:00".parse().unwrap())
     );
-    assert!(matches!(
-        call_err(
-            &registry,
-            "date_bin",
-            &[
-                Datum::Interval(Interval::parse("1 mon").unwrap()),
-                Datum::Timestamp("2000-01-01 01:07:00".parse().unwrap()),
-                Datum::Timestamp("2000-01-01 00:00:00".parse().unwrap()),
-            ]
-        ),
-        FuncError::InvalidArgument(_)
-    ));
+    let month_stride = call_err(
+        &registry,
+        "date_bin",
+        &[
+            Datum::Interval(Interval::parse("1 mon").unwrap()),
+            Datum::Timestamp("2000-01-01 01:07:00".parse().unwrap()),
+            Datum::Timestamp("2000-01-01 00:00:00".parse().unwrap()),
+        ],
+    );
+    assert_eq!(month_stride.sqlstate(), "0A000");
+    assert_eq!(
+        month_stride.to_string(),
+        "timestamps cannot be binned into intervals containing months or years"
+    );
+
+    let zero_stride = call_err(
+        &registry,
+        "date_bin",
+        &[
+            Datum::Interval(Interval::parse("0 seconds").unwrap()),
+            Datum::Timestamp("2000-01-01 01:07:00".parse().unwrap()),
+            Datum::Timestamp("2000-01-01 00:00:00".parse().unwrap()),
+        ],
+    );
+    assert_eq!(zero_stride.sqlstate(), "22008");
+    assert_eq!(zero_stride.to_string(), "stride must be greater than zero");
+
+    let negative_stride = call_err(
+        &registry,
+        "date_bin",
+        &[
+            Datum::Interval(Interval::parse("-5 seconds").unwrap()),
+            Datum::Timestamp("2000-01-01 01:07:00".parse().unwrap()),
+            Datum::Timestamp("2000-01-01 00:00:00".parse().unwrap()),
+        ],
+    );
+    assert_eq!(negative_stride.sqlstate(), "22008");
+    assert_eq!(
+        negative_stride.to_string(),
+        "stride must be greater than zero"
+    );
 }
 
 #[test]

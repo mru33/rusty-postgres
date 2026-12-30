@@ -970,12 +970,25 @@ fn validate_start(start: i32) -> Result<(), FuncError> {
     Ok(())
 }
 
-/// Rejects a negative match number `N`.
+/// Builds the error PostgreSQL reports for an out-of-range match number.
+fn invalid_nth(n: i32) -> FuncError {
+    FuncError::InvalidArgument(format!("invalid value for parameter \"n\": {n}"))
+}
+
+/// Rejects a negative match number `n` for `regexp_replace`.
+///
+/// Zero is accepted by `regexp_replace`, where it selects every match.
 fn validate_nth(n: i32) -> Result<(), FuncError> {
     if n < 0 {
-        return Err(FuncError::InvalidArgument(format!(
-            "invalid value for parameter \"N\": {n}"
-        )));
+        return Err(invalid_nth(n));
+    }
+    Ok(())
+}
+
+/// Rejects a non-positive match number `n` for `regexp_substr`/`regexp_instr`.
+fn validate_nth_positive(n: i32) -> Result<(), FuncError> {
+    if n < 1 {
+        return Err(invalid_nth(n));
     }
     Ok(())
 }
@@ -1257,7 +1270,7 @@ fn instr_with(
     subexpr: i32,
 ) -> Result<Datum, FuncError> {
     validate_start(start)?;
-    validate_nth(nth)?;
+    validate_nth_positive(nth)?;
     if endoption != 0 && endoption != 1 {
         return Err(FuncError::InvalidArgument(format!(
             "invalid value for parameter \"endoption\": {endoption}"
@@ -1267,9 +1280,6 @@ fn instr_with(
         return Err(FuncError::InvalidArgument(format!(
             "invalid value for parameter \"subexpr\": {subexpr}"
         )));
-    }
-    if nth == 0 {
-        return Ok(Datum::Int4(0));
     }
     let offset = start_offset(text, start);
     let regex = compile(pattern, flags.ignore_case)?;
@@ -1446,14 +1456,11 @@ fn substr_with(
     subexpr: i32,
 ) -> Result<Datum, FuncError> {
     validate_start(start)?;
-    validate_nth(nth)?;
+    validate_nth_positive(nth)?;
     if subexpr < 0 {
         return Err(FuncError::InvalidArgument(format!(
             "invalid value for parameter \"subexpr\": {subexpr}"
         )));
-    }
-    if nth == 0 {
-        return Ok(Datum::Null);
     }
     let offset = start_offset(text, start);
     let regex = compile(pattern, flags.ignore_case)?;

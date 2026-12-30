@@ -207,3 +207,118 @@ fn array_position_null_start_reports_null_value_not_allowed() {
     assert_eq!(err.sqlstate(), "22004");
     assert_eq!(err.to_string(), "initial position must not be null");
 }
+
+#[test]
+fn regexp_match_number_errors_match_postgresql() {
+    let registry = Registry::bootstrap();
+
+    let substr_zero = call_err(
+        &registry,
+        "regexp_substr",
+        &[
+            Datum::Text("abc123".to_owned()),
+            Datum::Text("[0-9]".to_owned()),
+            Datum::Int4(1),
+            Datum::Int4(0),
+        ],
+    );
+    assert_eq!(substr_zero.sqlstate(), "22023");
+    assert_eq!(
+        substr_zero.to_string(),
+        "invalid value for parameter \"n\": 0"
+    );
+
+    let substr_negative = call_err(
+        &registry,
+        "regexp_substr",
+        &[
+            Datum::Text("abc123".to_owned()),
+            Datum::Text("[0-9]".to_owned()),
+            Datum::Int4(1),
+            Datum::Int4(-3),
+        ],
+    );
+    assert_eq!(substr_negative.sqlstate(), "22023");
+    assert_eq!(
+        substr_negative.to_string(),
+        "invalid value for parameter \"n\": -3"
+    );
+
+    let instr_zero = call_err(
+        &registry,
+        "regexp_instr",
+        &[
+            Datum::Text("abc123".to_owned()),
+            Datum::Text("[0-9]".to_owned()),
+            Datum::Int4(1),
+            Datum::Int4(0),
+        ],
+    );
+    assert_eq!(instr_zero.sqlstate(), "22023");
+    assert_eq!(
+        instr_zero.to_string(),
+        "invalid value for parameter \"n\": 0"
+    );
+
+    let instr_negative = call_err(
+        &registry,
+        "regexp_instr",
+        &[
+            Datum::Text("abc123".to_owned()),
+            Datum::Text("[0-9]".to_owned()),
+            Datum::Int4(1),
+            Datum::Int4(-2),
+        ],
+    );
+    assert_eq!(instr_negative.sqlstate(), "22023");
+    assert_eq!(
+        instr_negative.to_string(),
+        "invalid value for parameter \"n\": -2"
+    );
+
+    let replace_negative = call_err(
+        &registry,
+        "regexp_replace",
+        &[
+            Datum::Text("aaa".to_owned()),
+            Datum::Text("a".to_owned()),
+            Datum::Text("X".to_owned()),
+            Datum::Int4(1),
+            Datum::Int4(-1),
+        ],
+    );
+    assert_eq!(replace_negative.sqlstate(), "22023");
+    assert_eq!(
+        replace_negative.to_string(),
+        "invalid value for parameter \"n\": -1"
+    );
+
+    // regexp_replace treats N = 0 as "replace every match".
+    let replaced = registry
+        .call(
+            "regexp_replace",
+            &[
+                Datum::Text("aaa".to_owned()),
+                Datum::Text("a".to_owned()),
+                Datum::Text("X".to_owned()),
+                Datum::Int4(1),
+                Datum::Int4(0),
+            ],
+        )
+        .unwrap();
+    assert_eq!(replaced, Datum::Text("XXX".to_owned()));
+
+    // Positive match numbers keep their 1-based semantics.
+    let second = registry
+        .call(
+            "regexp_substr",
+            &[
+                Datum::Text("a1b2".to_owned()),
+                Datum::Text("[0-9]".to_owned()),
+                Datum::Int4(1),
+                Datum::Int4(2),
+            ],
+        )
+        .unwrap();
+    assert_eq!(second, Datum::Text("2".to_owned()));
+}
