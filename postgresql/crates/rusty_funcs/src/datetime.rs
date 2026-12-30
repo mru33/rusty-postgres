@@ -2029,13 +2029,40 @@ fn date_trunc_interval(args: &[Datum]) -> Result<Datum, FuncError> {
         "second" => interval.micros = interval.micros / MICROS_PER_SECOND * MICROS_PER_SECOND,
         "minute" => interval.micros = interval.micros / MICROS_PER_MINUTE * MICROS_PER_MINUTE,
         "hour" => interval.micros = interval.micros / MICROS_PER_HOUR * MICROS_PER_HOUR,
-        "day" | "week" => interval.micros = 0,
-        "month" => {}
-        "quarter" => interval.months = interval.months / 3 * 3,
-        "year" => interval.months = interval.months / 12 * 12,
-        "decade" => interval.months = interval.months / 120 * 120,
-        "century" => interval.months = interval.months / 1200 * 1200,
-        "millennium" => interval.months = interval.months / 12_000 * 12_000,
+        "day" => interval.micros = 0,
+        "week" => {
+            interval.days = interval.days / 7 * 7;
+            interval.micros = 0;
+        }
+        "month" => {
+            interval.days = 0;
+            interval.micros = 0;
+        }
+        "quarter" => {
+            interval.months = interval.months / 3 * 3;
+            interval.days = 0;
+            interval.micros = 0;
+        }
+        "year" => {
+            interval.months = interval.months / 12 * 12;
+            interval.days = 0;
+            interval.micros = 0;
+        }
+        "decade" => {
+            interval.months = interval.months / 120 * 120;
+            interval.days = 0;
+            interval.micros = 0;
+        }
+        "century" => {
+            interval.months = interval.months / 1200 * 1200;
+            interval.days = 0;
+            interval.micros = 0;
+        }
+        "millennium" => {
+            interval.months = interval.months / 12_000 * 12_000;
+            interval.days = 0;
+            interval.micros = 0;
+        }
         _ => {
             return Err(FuncError::InvalidArgument(format!(
                 "unit \"{field}\" not recognized for type interval"

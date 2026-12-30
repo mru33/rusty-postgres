@@ -597,3 +597,75 @@ fn pg_encoding_name_conversions() {
         OID_INT4
     );
 }
+
+#[test]
+fn date_trunc_interval_truncates_days_and_time() {
+    let registry = Registry::bootstrap();
+    // 2 years 3 months 10 days 05:06:07
+    let interval = Datum::Interval(rusty_types::datetime::Interval::new(
+        27, // 2 years 3 months
+        10,
+        ((5 * 3600 + 6 * 60 + 7) as i64) * 1_000_000,
+    ));
+
+    let month = call(&registry, "date_trunc", &[text("month"), interval.clone()]);
+    assert_eq!(
+        month,
+        Datum::Interval(rusty_types::datetime::Interval::new(27, 0, 0))
+    );
+
+    let quarter = call(&registry, "date_trunc", &[text("quarter"), interval.clone()]);
+    assert_eq!(
+        quarter,
+        Datum::Interval(rusty_types::datetime::Interval::new(27, 0, 0))
+    );
+
+    let year = call(&registry, "date_trunc", &[text("year"), interval.clone()]);
+    assert_eq!(
+        year,
+        Datum::Interval(rusty_types::datetime::Interval::new(24, 0, 0))
+    );
+
+    let day = call(&registry, "date_trunc", &[text("day"), interval.clone()]);
+    assert_eq!(
+        day,
+        Datum::Interval(rusty_types::datetime::Interval::new(27, 10, 0))
+    );
+
+    let hour = call(&registry, "date_trunc", &[text("hour"), interval]);
+    assert_eq!(
+        hour,
+        Datum::Interval(rusty_types::datetime::Interval::new(
+            27,
+            10,
+            5 * 3600 * 1_000_000
+        ))
+    );
+
+    // Week truncates days to a 7-day boundary (toward zero) and zeros sub-day time.
+    let week = call(
+        &registry,
+        "date_trunc",
+        &[
+            text("week"),
+            Datum::Interval(rusty_types::datetime::Interval::new(0, 15, 123)),
+        ],
+    );
+    assert_eq!(
+        week,
+        Datum::Interval(rusty_types::datetime::Interval::new(0, 14, 0))
+    );
+
+    let week_neg = call(
+        &registry,
+        "date_trunc",
+        &[
+            text("week"),
+            Datum::Interval(rusty_types::datetime::Interval::new(0, -15, -123)),
+        ],
+    );
+    assert_eq!(
+        week_neg,
+        Datum::Interval(rusty_types::datetime::Interval::new(0, -14, 0))
+    );
+}
