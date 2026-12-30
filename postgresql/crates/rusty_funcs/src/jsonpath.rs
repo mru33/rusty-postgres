@@ -187,7 +187,9 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
 fn jsonb_arg(args: &[Datum], index: usize) -> Result<Jsonb, FuncError> {
     match args.get(index) {
         Some(Datum::Jsonb(text) | Datum::Json(text)) => Jsonb::parse(text).map_err(|_| {
-            FuncError::InvalidArgument(format!("invalid input syntax for type json: \"{text}\""))
+            FuncError::InvalidTextRepresentation(format!(
+                "invalid input syntax for type json: \"{text}\""
+            ))
         }),
         other => Err(FuncError::InvalidArgument(match other {
             Some(value) => format!("expected jsonb, got {}", value.type_name()),
@@ -199,9 +201,11 @@ fn jsonb_arg(args: &[Datum], index: usize) -> Result<Jsonb, FuncError> {
 /// Extracts a jsonpath argument from text.
 fn jsonpath_arg(args: &[Datum], index: usize) -> Result<JsonPath, FuncError> {
     match args.get(index) {
-        Some(Datum::Text(text)) => {
-            JsonPath::parse(text).map_err(|error| FuncError::InvalidArgument(error.to_string()))
-        }
+        Some(Datum::Text(text)) => JsonPath::parse(text).map_err(|_| {
+            FuncError::InvalidTextRepresentation(format!(
+                "invalid input syntax for type jsonpath: \"{text}\""
+            ))
+        }),
         other => Err(FuncError::InvalidArgument(match other {
             Some(value) => format!("expected jsonpath, got {}", value.type_name()),
             None => "missing jsonpath argument".to_owned(),

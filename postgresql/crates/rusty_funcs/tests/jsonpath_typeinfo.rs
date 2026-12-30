@@ -125,10 +125,9 @@ fn jsonpath_query_returns_results() {
 #[test]
 fn jsonpath_invalid_and_strict_paths_are_reported() {
     let registry = Registry::bootstrap();
-    assert!(matches!(
-        call_err(&registry, "@?", &[jsonb("{}"), text("[")]),
-        FuncError::InvalidArgument(_)
-    ));
+    let err = call_err(&registry, "@?", &[jsonb("{}"), text("[")]);
+    assert!(matches!(err, FuncError::InvalidTextRepresentation(_)));
+    assert_eq!(err.sqlstate(), "22P02");
     assert!(matches!(
         call_err(
             &registry,
@@ -547,4 +546,49 @@ fn null_propagation_for_new_functions() {
         Datum::Null
     );
     assert_eq!(call(&registry, "setseed", &[Datum::Null]), Datum::Null);
+}
+
+#[test]
+fn jsonpath_parse_errors_use_invalid_text_representation_sqlstate() {
+    let registry = Registry::bootstrap();
+    let err = call_err(&registry, "jsonb_path_exists", &[jsonb("1"), text("$.[")]);
+    assert!(matches!(err, FuncError::InvalidTextRepresentation(_)));
+    assert_eq!(err.sqlstate(), "22P02");
+
+    let err = call_err(&registry, "@?", &[jsonb("{bad"), text("$")]);
+    assert!(matches!(err, FuncError::InvalidTextRepresentation(_)));
+    assert_eq!(err.sqlstate(), "22P02");
+}
+
+#[test]
+fn json_query_invalid_context_uses_invalid_text_representation_sqlstate() {
+    use rusty_funcs::{eval_json_function, JsonFuncKind};
+    let err = eval_json_function(
+        JsonFuncKind::Value,
+        &Datum::Text("not json".into()),
+        &Datum::Text("$".into()),
+        25,
+    )
+    .unwrap_err();
+    assert!(matches!(err, FuncError::InvalidTextRepresentation(_)));
+    assert_eq!(err.sqlstate(), "22P02");
+
+    let err = eval_json_function(
+        JsonFuncKind::Exists,
+        &Datum::Jsonb("1".into()),
+        &Datum::Text("$.[".into()),
+        16,
+    )
+    .unwrap_err();
+    assert!(matches!(err, FuncError::InvalidTextRepresentation(_)));
+    assert_eq!(err.sqlstate(), "22P02");
+}
+
+#[test]
+fn jsonpath_cast_parse_error_uses_invalid_text_representation_sqlstate() {
+    use rusty_funcs::cast;
+    use rusty_types::oid::OID_JSONPATH;
+    let err = cast(&Datum::Text("foo".into()), OID_JSONPATH).unwrap_err();
+    assert!(matches!(err, FuncError::InvalidTextRepresentation(_)));
+    assert_eq!(err.sqlstate(), "22P02");
 }

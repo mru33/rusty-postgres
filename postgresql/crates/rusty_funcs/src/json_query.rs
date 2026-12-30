@@ -203,7 +203,7 @@ fn context_jsonb(context: &Datum) -> Result<Jsonb, FuncError> {
     match context {
         Datum::Json(text) | Datum::Jsonb(text) | Datum::Text(text) => {
             Jsonb::parse(text).map_err(|_| {
-                FuncError::InvalidArgument(format!(
+                FuncError::InvalidTextRepresentation(format!(
                     "invalid input syntax for type json: \"{text}\""
                 ))
             })
@@ -219,9 +219,11 @@ fn context_jsonb(context: &Datum) -> Result<Jsonb, FuncError> {
 fn path_value(path: &Datum) -> Result<JsonPath, FuncError> {
     match path {
         Datum::JsonPath(path) => Ok(path.clone()),
-        Datum::Text(text) => {
-            JsonPath::parse(text).map_err(|error| FuncError::InvalidArgument(error.to_string()))
-        }
+        Datum::Text(text) => JsonPath::parse(text).map_err(|_| {
+            FuncError::InvalidTextRepresentation(format!(
+                "invalid input syntax for type jsonpath: \"{text}\""
+            ))
+        }),
         other => Err(FuncError::InvalidArgument(format!(
             "expected jsonpath, got {}",
             other.type_name()
