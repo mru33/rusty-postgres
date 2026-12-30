@@ -555,19 +555,20 @@ impl State {
         self.grants.get(&tag).map_or(&[], Vec::as_slice)
     }
 
-    fn conflicting_holders(&self, owner: LockOwner, tag: LockTag, mode: LockMode) -> Vec<Grant> {
+    fn has_conflicting_holder(&self, owner: LockOwner, tag: LockTag, mode: LockMode) -> bool {
         self.holders(tag)
             .iter()
-            .copied()
-            .filter(|grant| grant.owner != owner && mode.conflicts(grant.mode, tag))
-            .collect()
+            .any(|grant| grant.owner != owner && mode.conflicts(grant.mode, tag))
     }
 
     /// Whether a request may be granted now: no conflicting holder and no
     /// conflicting waiter that arrived earlier.
     fn can_grant(&self, owner: LockOwner, tag: LockTag, mode: LockMode, seq: u64) -> bool {
-        if !self.conflicting_holders(owner, tag, mode).is_empty() {
+        if self.has_conflicting_holder(owner, tag, mode) {
             return false;
+        }
+        if self.waiting.is_empty() {
+            return true;
         }
         self.waiters.get(&tag).is_none_or(|queue| {
             queue.iter().all(|waiter| {
@@ -843,16 +844,24 @@ impl LockManager {
         timeout: Option<Duration>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), TxnError> {
-        let started = Instant::now();
+        let started = timeout.is_some().then(Instant::now);
         let mut state = self.lock_state();
         loop {
-            let seq = state
-                .seq_of(request.owner, request.tag)
-                .unwrap_or(state.next_seq);
+            let waiting_seq = if state.waiting.is_empty() {
+                None
+            } else {
+                state.seq_of(request.owner, request.tag)
+            };
+            let seq = waiting_seq.unwrap_or(state.next_seq);
             if state.can_grant(request.owner, request.tag, request.mode, seq) {
                 state.grant(request);
-                state.remove_waiter(request.owner, request.tag);
-                self.changed.notify_all();
+                if waiting_seq.is_some() {
+                    state.remove_waiter(request.owner, request.tag);
+                    // A removed waiter can unblock later waiters in the same queue.
+                    if !state.waiting.is_empty() {
+                        self.changed.notify_all();
+                    }
+                }
                 return Ok(());
             }
             if policy == WaitPolicy::NoWait {
@@ -863,10 +872,13 @@ impl LockManager {
             if policy == WaitPolicy::SkipLocked {
                 return Err(TxnError::Skipped);
             }
-            if state.seq_of(request.owner, request.tag).is_none() {
+            if waiting_seq.is_none() {
                 state.enqueue(request);
                 if let Some(cycle) = state.deadlock_cycle(request.owner) {
                     state.remove_waiter(request.owner, request.tag);
+                    if !state.waiting.is_empty() {
+                        self.changed.notify_all();
+                    }
                     *self
                         .deadlocks
                         .lock()
@@ -880,15 +892,19 @@ impl LockManager {
                 && cancel.load(std::sync::atomic::Ordering::SeqCst)
             {
                 state.remove_waiter(request.owner, request.tag);
-                self.changed.notify_all();
+                if !state.waiting.is_empty() {
+                    self.changed.notify_all();
+                }
                 return Err(TxnError::Cancelled);
             }
             let remaining = match timeout {
                 Some(limit) => {
-                    let elapsed = started.elapsed();
+                    let elapsed = started.unwrap_or_else(Instant::now).elapsed();
                     if elapsed >= limit {
                         state.remove_waiter(request.owner, request.tag);
-                        self.changed.notify_all();
+                        if !state.waiting.is_empty() {
+                            self.changed.notify_all();
+                        }
                         *self
                             .timeouts
                             .lock()
@@ -951,14 +967,18 @@ impl LockManager {
     pub fn release(&self, tag: LockTag, owner: LockOwner) {
         let mut state = self.lock_state();
         state.release_tag(tag, owner);
-        self.changed.notify_all();
+        if !state.waiting.is_empty() {
+            self.changed.notify_all();
+        }
     }
 
     /// Releases every lock held or awaited by `owner`.
     pub fn release_owner(&self, owner: LockOwner) {
         let mut state = self.lock_state();
         state.release_owner(owner);
-        self.changed.notify_all();
+        if !state.waiting.is_empty() {
+            self.changed.notify_all();
+        }
     }
 
     /// Releases every lock of a backend, session- and transaction-scoped.
@@ -974,14 +994,18 @@ impl LockManager {
         for owner in owners {
             state.release_owner(owner);
         }
-        self.changed.notify_all();
+        if !state.waiting.is_empty() {
+            self.changed.notify_all();
+        }
     }
 
     /// Releases locks acquired at a savepoint level deeper than `level`.
     pub fn release_above(&self, owner: LockOwner, level: u32) {
         let mut state = self.lock_state();
         state.release_above(owner, level);
-        self.changed.notify_all();
+        if !state.waiting.is_empty() {
+            self.changed.notify_all();
+        }
     }
 
     /// Whether `owner` currently holds a granted lock on `tag`.
