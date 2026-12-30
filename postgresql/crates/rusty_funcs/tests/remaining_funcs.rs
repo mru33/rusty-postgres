@@ -146,8 +146,8 @@ fn like_operators_match_their_functions() {
 fn like_operators_report_trailing_escape() {
     let registry = Registry::bootstrap();
     let error = call_err(&registry, "~~", &[text("abc"), text("a\\")]);
-    assert!(matches!(error, FuncError::InvalidArgument(_)));
-    assert_eq!(error.sqlstate(), "22023");
+    assert!(matches!(error, FuncError::InvalidEscapeSequence(_)));
+    assert_eq!(error.sqlstate(), "22025");
 }
 
 #[test]
@@ -283,8 +283,8 @@ fn similar_escape_converts_to_anchored_posix_regex() {
         Datum::Null
     );
     let error = call_err(&registry, "similar_escape", &[text("abc"), text("!!")]);
-    assert!(matches!(error, FuncError::InvalidArgument(_)));
-    assert_eq!(error.sqlstate(), "22023");
+    assert!(matches!(error, FuncError::InvalidEscapeSequence(_)));
+    assert_eq!(error.sqlstate(), "22025");
 }
 
 // ---------------------------------------------------------------------------

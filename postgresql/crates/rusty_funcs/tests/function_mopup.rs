@@ -151,7 +151,7 @@ fn bpchar_name_and_bytea_like_functions() {
     );
     assert_eq!(
         call_err(&registry, "bpcharlike", &[text("abc"), text("a\\")]),
-        FuncError::InvalidArgument("LIKE pattern must not end with escape character".into())
+        FuncError::InvalidEscapeSequence("LIKE pattern must not end with escape character".into())
     );
 }
 
