@@ -958,6 +958,303 @@ impl Expr {
         }
     }
 
+    /// Appends the range-table indexes of level-0 column references, without
+    /// cloning the variables themselves. Duplicates and ordering are left to
+    /// the caller.
+    pub fn collect_rte_refs(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::Var(var) => {
+                if var.varlevelsup == 0 {
+                    out.push(var.varno);
+                }
+            }
+            Self::Op { left, right, .. } => {
+                left.collect_rte_refs(out);
+                right.collect_rte_refs(out);
+            }
+            Self::Unary { expr, .. }
+            | Self::Not(expr)
+            | Self::IsNull { expr, .. }
+            | Self::IsBool { expr, .. }
+            | Self::Cast { expr, .. }
+            | Self::FieldAccess { expr, .. } => expr.collect_rte_refs(out),
+            Self::IsDistinctFrom { left, right, .. } => {
+                left.collect_rte_refs(out);
+                right.collect_rte_refs(out);
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => {
+                expr.collect_rte_refs(out);
+                low.collect_rte_refs(out);
+                high.collect_rte_refs(out);
+            }
+            Self::InList { expr, list, .. } => {
+                expr.collect_rte_refs(out);
+                for item in list {
+                    item.collect_rte_refs(out);
+                }
+            }
+            Self::Subscript {
+                expr, lower, upper, ..
+            } => {
+                expr.collect_rte_refs(out);
+                if let Some(lower) = lower {
+                    lower.collect_rte_refs(out);
+                }
+                if let Some(upper) = upper {
+                    upper.collect_rte_refs(out);
+                }
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
+                expr.collect_rte_refs(out);
+                pattern.collect_rte_refs(out);
+                if let Some(escape) = escape {
+                    escape.collect_rte_refs(out);
+                }
+            }
+            Self::Bool { args, .. }
+            | Self::Row(args)
+            | Self::Composite { fields: args, .. }
+            | Self::Greatest { args, .. }
+            | Self::Least { args, .. }
+            | Self::Coalesce { args, .. }
+            | Self::Func { args, .. } => {
+                for arg in args {
+                    arg.collect_rte_refs(out);
+                }
+            }
+            Self::Aggregate(aggregate) => {
+                for arg in &aggregate.args {
+                    arg.collect_rte_refs(out);
+                }
+                if let Some(filter) = &aggregate.filter {
+                    filter.collect_rte_refs(out);
+                }
+                for key in &aggregate.order_by {
+                    key.expr.collect_rte_refs(out);
+                }
+            }
+            Self::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(operand) = operand {
+                    operand.collect_rte_refs(out);
+                }
+                for (when, then) in whens {
+                    when.collect_rte_refs(out);
+                    then.collect_rte_refs(out);
+                }
+                if let Some(else_result) = else_result {
+                    else_result.collect_rte_refs(out);
+                }
+            }
+            Self::NullIf { left, right, .. } => {
+                left.collect_rte_refs(out);
+                right.collect_rte_refs(out);
+            }
+            Self::Array { elements, .. } => {
+                for element in elements {
+                    element.collect_rte_refs(out);
+                }
+            }
+            Self::InSubquery { expr, .. } => expr.collect_rte_refs(out),
+            Self::AnyAllSubquery { left, .. } => left.collect_rte_refs(out),
+            Self::AnyAllArray { left, array, .. } => {
+                left.collect_rte_refs(out);
+                array.collect_rte_refs(out);
+            }
+            Self::ScalarSubquery(_) | Self::ArraySubquery(_) | Self::Exists(_) => {}
+            Self::WindowFunc(window) => {
+                for expr in window.expressions() {
+                    expr.collect_rte_refs(out);
+                }
+            }
+            Self::Grouping { args, .. } => {
+                for arg in args {
+                    arg.collect_rte_refs(out);
+                }
+            }
+            Self::JsonFunction {
+                context,
+                path,
+                on_empty,
+                on_error,
+                ..
+            } => {
+                context.collect_rte_refs(out);
+                path.collect_rte_refs(out);
+                for behavior in [on_empty, on_error].into_iter().flatten() {
+                    if let Some(expr) = &behavior.expr {
+                        expr.collect_rte_refs(out);
+                    }
+                }
+            }
+            Self::JsonRecord { call, .. } => {
+                if let Some(base) = &call.base {
+                    base.collect_rte_refs(out);
+                }
+                call.json.collect_rte_refs(out);
+            }
+            Self::Const(_) | Self::Param(_) | Self::Default => {}
+        }
+    }
+
+    /// Appends the `(range-table index, attribute number)` of every column
+    /// reference, without cloning the variables or their names. Unlike
+    /// [`Expr::collect_rte_refs`], references at every query level are
+    /// included, matching [`Expr::collect_vars`].
+    pub fn collect_column_keys(&self, out: &mut Vec<(usize, i16)>) {
+        match self {
+            Self::Var(var) => out.push((var.varno, var.varattno)),
+            Self::Op { left, right, .. } => {
+                left.collect_column_keys(out);
+                right.collect_column_keys(out);
+            }
+            Self::Unary { expr, .. }
+            | Self::Not(expr)
+            | Self::IsNull { expr, .. }
+            | Self::IsBool { expr, .. }
+            | Self::Cast { expr, .. }
+            | Self::FieldAccess { expr, .. } => expr.collect_column_keys(out),
+            Self::IsDistinctFrom { left, right, .. } => {
+                left.collect_column_keys(out);
+                right.collect_column_keys(out);
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => {
+                expr.collect_column_keys(out);
+                low.collect_column_keys(out);
+                high.collect_column_keys(out);
+            }
+            Self::InList { expr, list, .. } => {
+                expr.collect_column_keys(out);
+                for item in list {
+                    item.collect_column_keys(out);
+                }
+            }
+            Self::Subscript {
+                expr, lower, upper, ..
+            } => {
+                expr.collect_column_keys(out);
+                if let Some(lower) = lower {
+                    lower.collect_column_keys(out);
+                }
+                if let Some(upper) = upper {
+                    upper.collect_column_keys(out);
+                }
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
+                expr.collect_column_keys(out);
+                pattern.collect_column_keys(out);
+                if let Some(escape) = escape {
+                    escape.collect_column_keys(out);
+                }
+            }
+            Self::Bool { args, .. }
+            | Self::Row(args)
+            | Self::Composite { fields: args, .. }
+            | Self::Greatest { args, .. }
+            | Self::Least { args, .. }
+            | Self::Coalesce { args, .. }
+            | Self::Func { args, .. } => {
+                for arg in args {
+                    arg.collect_column_keys(out);
+                }
+            }
+            Self::Aggregate(aggregate) => {
+                for arg in &aggregate.args {
+                    arg.collect_column_keys(out);
+                }
+                if let Some(filter) = &aggregate.filter {
+                    filter.collect_column_keys(out);
+                }
+                for key in &aggregate.order_by {
+                    key.expr.collect_column_keys(out);
+                }
+            }
+            Self::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(operand) = operand {
+                    operand.collect_column_keys(out);
+                }
+                for (when, then) in whens {
+                    when.collect_column_keys(out);
+                    then.collect_column_keys(out);
+                }
+                if let Some(else_result) = else_result {
+                    else_result.collect_column_keys(out);
+                }
+            }
+            Self::NullIf { left, right, .. } => {
+                left.collect_column_keys(out);
+                right.collect_column_keys(out);
+            }
+            Self::Array { elements, .. } => {
+                for element in elements {
+                    element.collect_column_keys(out);
+                }
+            }
+            Self::InSubquery { expr, .. } => expr.collect_column_keys(out),
+            Self::AnyAllSubquery { left, .. } => left.collect_column_keys(out),
+            Self::AnyAllArray { left, array, .. } => {
+                left.collect_column_keys(out);
+                array.collect_column_keys(out);
+            }
+            Self::ScalarSubquery(_) | Self::ArraySubquery(_) | Self::Exists(_) => {}
+            Self::WindowFunc(window) => {
+                for expr in window.expressions() {
+                    expr.collect_column_keys(out);
+                }
+            }
+            Self::Grouping { args, .. } => {
+                for arg in args {
+                    arg.collect_column_keys(out);
+                }
+            }
+            Self::JsonFunction {
+                context,
+                path,
+                on_empty,
+                on_error,
+                ..
+            } => {
+                context.collect_column_keys(out);
+                path.collect_column_keys(out);
+                for behavior in [on_empty, on_error].into_iter().flatten() {
+                    if let Some(expr) = &behavior.expr {
+                        expr.collect_column_keys(out);
+                    }
+                }
+            }
+            Self::JsonRecord { call, .. } => {
+                if let Some(base) = &call.base {
+                    base.collect_column_keys(out);
+                }
+                call.json.collect_column_keys(out);
+            }
+            Self::Const(_) | Self::Param(_) | Self::Default => {}
+        }
+    }
+
     /// Appends column references that are not inside an aggregate.
     pub fn collect_non_aggregate_vars(&self, out: &mut Vec<Var>) {
         match self {

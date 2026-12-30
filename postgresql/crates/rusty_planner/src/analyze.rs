@@ -17,6 +17,7 @@
 //! Errors are [`PlannerError`]s carrying PostgreSQL SQLSTATE codes and, where
 //! the AST has a span, a 1-based source position.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -107,7 +108,7 @@ pub fn analyze_index_expression(
         )));
     };
     let ctx = Ctx::new(catalog, std::slice::from_ref(rte), &[]);
-    let ctx = ctx.in_clause(Clause::IndexExpression).without_windows();
+    let ctx = ctx.in_clause_no_windows(Clause::IndexExpression);
     analyze_expr(expr, &ctx, false)
 }
 
@@ -280,12 +281,13 @@ fn position(span: Span) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 /// Renders an identifier for catalog lookup: quoted identifiers keep their
-/// case, unquoted ones are already folded by the parser.
-fn lookup_name(ident: &SqlIdent) -> String {
+/// case, unquoted ones are already folded by the parser and are borrowed
+/// without copying.
+fn lookup_name(ident: &SqlIdent) -> Cow<'_, str> {
     if ident.quoted {
-        format!("\"{}\"", ident.value.replace('"', "\"\""))
+        Cow::Owned(format!("\"{}\"", ident.value.replace('"', "\"\"")))
     } else {
-        ident.value.clone()
+        Cow::Borrowed(ident.value.as_str())
     }
 }
 
@@ -1310,7 +1312,7 @@ fn analyze_from_item(
             JoinConstraint::None => {}
             JoinConstraint::On(expr) => {
                 let ctx = Ctx::new(catalog, rtable, outer);
-                let on_ctx = ctx.in_clause(Clause::JoinOn).without_windows();
+                let on_ctx = ctx.in_clause_no_windows(Clause::JoinOn);
                 let analyzed = analyze_expr(expr, &on_ctx, false)?;
                 quals.push(analyze_boolean(analyzed, expr.span, "JOIN/ON")?);
             }
@@ -3034,6 +3036,21 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// A copy of this context bound to another clause with window functions
+    /// disabled, producing the same context as
+    /// `in_clause(clause).without_windows()` in a single clone.
+    fn in_clause_no_windows(&self, clause: Clause) -> Ctx<'a> {
+        Ctx {
+            catalog: self.catalog,
+            levels: self.levels.clone(),
+            windows: self.windows.clone(),
+            ctes: self.ctes.clone(),
+            allow_windows: false,
+            clause,
+            returning: self.returning,
+        }
+    }
+
     /// The innermost range table.
     fn rtable(&self) -> &[RangeTblEntry] {
         self.levels.first().copied().unwrap_or(&[])
@@ -3273,31 +3290,40 @@ fn resolve_at_level(
     match parts.len() {
         1 => {
             let name = &parts[0].value;
-            let mut matches = Vec::new();
+            let mut found: Option<Var> = None;
+            let mut ambiguous = false;
             for rte in rtable {
                 for column in &rte.columns {
                     if (!column.hidden_from_star || name == "tableoid") && column.name == *name {
-                        matches.push(Var {
-                            varno: rte.rte_index,
-                            relation: rte.alias.clone(),
-                            varattno: column.attnum,
-                            name: column.name.clone(),
-                            var_type: column.type_oid,
-                            varlevelsup: 0,
-                        });
+                        if found.is_none() {
+                            found = Some(Var {
+                                varno: rte.rte_index,
+                                relation: rte.alias.clone(),
+                                varattno: column.attnum,
+                                name: column.name.clone(),
+                                var_type: column.type_oid,
+                                varlevelsup: 0,
+                            });
+                        } else {
+                            ambiguous = true;
+                        }
                     }
                 }
                 if name == "tableoid" && rte.column("tableoid").is_none() {
-                    matches.push(system_tableoid_var(rte));
+                    if found.is_none() {
+                        found = Some(system_tableoid_var(rte));
+                    } else {
+                        ambiguous = true;
+                    }
                 }
             }
-            match matches.len() {
-                0 => Ok(None),
-                1 => Ok(matches.pop()),
-                _ => Err(PlannerError::AmbiguousColumn {
+            if ambiguous {
+                Err(PlannerError::AmbiguousColumn {
                     name: name.clone(),
                     position,
-                }),
+                })
+            } else {
+                Ok(found)
             }
         }
         2 => {
@@ -3390,14 +3416,24 @@ fn analyze_expr(
     match &expr.kind {
         ExprKind::ColumnRef(column_ref) => {
             if column_ref.parts.len() == 1 && !column_ref.parts[0].quoted {
-                let name = column_ref.parts[0].value.to_ascii_lowercase();
-                let function = match name.as_str() {
-                    "current_user" | "user" | "current_role" => Some("current_user"),
-                    "session_user" => Some("session_user"),
-                    "system_user" => Some("system_user"),
-                    "current_schema" => Some("current_schema"),
-                    "current_catalog" | "current_database" => Some("current_database"),
-                    _ => None,
+                let raw_name = column_ref.parts[0].value.as_str();
+                let function = if raw_name.eq_ignore_ascii_case("current_user")
+                    || raw_name.eq_ignore_ascii_case("user")
+                    || raw_name.eq_ignore_ascii_case("current_role")
+                {
+                    Some("current_user")
+                } else if raw_name.eq_ignore_ascii_case("session_user") {
+                    Some("session_user")
+                } else if raw_name.eq_ignore_ascii_case("system_user") {
+                    Some("system_user")
+                } else if raw_name.eq_ignore_ascii_case("current_schema") {
+                    Some("current_schema")
+                } else if raw_name.eq_ignore_ascii_case("current_catalog")
+                    || raw_name.eq_ignore_ascii_case("current_database")
+                {
+                    Some("current_database")
+                } else {
+                    None
                 };
                 if let Some(name) = function {
                     return Ok(Expr::Func {
@@ -5026,7 +5062,7 @@ fn analyze_function(
                 position,
             });
         }
-        let arg_ctx = ctx.in_clause(Clause::AggregateArg).without_windows();
+        let arg_ctx = ctx.in_clause_no_windows(Clause::AggregateArg);
         let mut args = Vec::new();
         if !call.star {
             for arg in &call.args {
@@ -5102,7 +5138,7 @@ fn analyze_function(
         }
         let filter = match &call.filter {
             Some(filter) => {
-                let filter_ctx = ctx.in_clause(Clause::Filter).without_windows();
+                let filter_ctx = ctx.in_clause_no_windows(Clause::Filter);
                 let analyzed = analyze_expr(filter, &filter_ctx, false)?;
                 Some(Box::new(analyze_boolean(analyzed, filter.span, "FILTER")?))
             }
@@ -5266,7 +5302,7 @@ fn analyze_ordered_set_aggregate(
             position,
         });
     }
-    let arg_ctx = ctx.in_clause(Clause::AggregateArg).without_windows();
+    let arg_ctx = ctx.in_clause_no_windows(Clause::AggregateArg);
     let within_group = analyze_order_by(&call.within_group, &arg_ctx, &[], false)?;
     for clause in &within_group {
         if clause.expr.contains_aggregate() {
@@ -5310,7 +5346,7 @@ fn analyze_ordered_set_aggregate(
     }
     let filter = match &call.filter {
         Some(filter) => {
-            let filter_ctx = ctx.in_clause(Clause::Filter).without_windows();
+            let filter_ctx = ctx.in_clause_no_windows(Clause::Filter);
             let analyzed = analyze_expr(filter, &filter_ctx, false)?;
             Some(Box::new(analyze_boolean(analyzed, filter.span, "FILTER")?))
         }
@@ -6234,19 +6270,23 @@ fn analyze_simple_query(
 
     let where_clause = match &simple.selection {
         Some(selection) => {
-            let where_ctx = ctx.in_clause(Clause::Where).without_windows();
+            let where_ctx = ctx.in_clause_no_windows(Clause::Where);
             let analyzed = analyze_expr(selection, &where_ctx, false)?;
             Some(analyze_boolean(analyzed, selection.span, "WHERE")?)
         }
         None => None,
     };
 
-    let group_ctx = ctx.in_clause(Clause::GroupBy).without_windows();
-    let (group_by, grouping_sets) = analyze_group_by(&simple.group_by, &group_ctx, &target_list)?;
+    let (group_by, grouping_sets) = if simple.group_by.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let group_ctx = ctx.in_clause_no_windows(Clause::GroupBy);
+        analyze_group_by(&simple.group_by, &group_ctx, &target_list)?
+    };
 
     let having = match &simple.having {
         Some(having) => {
-            let having_ctx = ctx.in_clause(Clause::Having).without_windows();
+            let having_ctx = ctx.in_clause_no_windows(Clause::Having);
             let analyzed = analyze_expr(having, &having_ctx, true)?;
             Some(analyze_boolean(analyzed, having.span, "HAVING")?)
         }
@@ -6303,11 +6343,13 @@ fn apply_select_tail(
     outer: &[&[RangeTblEntry]],
     ctes: &[crate::query::CteQuery],
 ) -> Result<(), PlannerError> {
-    let mut ctx = Ctx::new(catalog, &query.rtable, outer);
-    ctx.ctes = ctes.to_vec();
     let sort_clause = if query.set_op.is_some() {
         analyze_setop_order_by(catalog, outer, &stmt.order_by, &query.target_list)?
+    } else if stmt.order_by.is_empty() {
+        Vec::new()
     } else {
+        let mut ctx = Ctx::new(catalog, &query.rtable, outer);
+        ctx.ctes = ctes.to_vec();
         let order_ctx = ctx.in_clause(Clause::OrderBy);
         analyze_order_by(&stmt.order_by, &order_ctx, &query.target_list, true)?
     };
@@ -6910,7 +6952,7 @@ fn analyze_target_list(
     jointree: Option<&JoinTree>,
     allow_aggregates: bool,
 ) -> Result<Vec<TargetEntry>, PlannerError> {
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(items.len());
     for item in items {
         match &item.kind {
             SelectItemKind::Wildcard { qualifier } => {
@@ -8024,12 +8066,15 @@ fn analyze_drop(catalog: &Catalog, stmt: &sql::DropStmt) -> Result<DropObjectQue
                 // schema qualification minimally. Missing-object resolution is
                 // deferred to execution/catalog type lookup.
                 let (namespace_name, local_name) = match name.parts.len() {
-                    1 => (None, lookup_name(&name.parts[0])),
+                    1 => (None, lookup_name(&name.parts[0]).into_owned()),
                     2 => {
                         let ns = catalog
                             .namespace(&lookup_name(&name.parts[0]))
                             .map_err(|error| catalog_error(error, position(name.parts[0].span)))?;
-                        (Some(ns.name.clone()), lookup_name(&name.parts[1]))
+                        (
+                            Some(ns.name.clone()),
+                            lookup_name(&name.parts[1]).into_owned(),
+                        )
                     }
                     _ => {
                         return Err(PlannerError::Syntax {
@@ -8247,7 +8292,7 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
     let source_tree = analyze_from_relation(catalog, &stmt.source, &mut rtable, &[], &local_ctes)?;
     let mut ctx = Ctx::new(catalog, &rtable, &[]);
     ctx.ctes = local_ctes.clone();
-    let on_ctx = ctx.in_clause(Clause::JoinOn).without_windows();
+    let on_ctx = ctx.in_clause_no_windows(Clause::JoinOn);
     let on = analyze_expr(&stmt.on, &on_ctx, false)?;
     let on = analyze_boolean(on, stmt.on.span, "MERGE/ON")?;
     let jointree = JoinTree::Join(Box::new(JoinNode {
@@ -8292,7 +8337,7 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
         }
         let condition = match &when.condition {
             Some(condition) => {
-                let when_ctx = ctx.in_clause(Clause::MergeWhen).without_windows();
+                let when_ctx = ctx.in_clause_no_windows(Clause::MergeWhen);
                 let analyzed = analyze_expr(condition, &when_ctx, false)?;
                 Some(analyze_boolean(analyzed, condition.span, "MERGE/WHEN")?)
             }
@@ -8307,7 +8352,7 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
         }
         let action = match &when.action {
             sql::MergeAction::Update { assignments } => {
-                let update_ctx = ctx.in_clause(Clause::Update).without_windows();
+                let update_ctx = ctx.in_clause_no_windows(Clause::Update);
                 let mut resolved = Vec::with_capacity(assignments.len());
                 for assignment in assignments {
                     let column = resolve_target_column(&target_column, &assignment.target)?;
@@ -8340,7 +8385,7 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
             sql::MergeAction::Insert {
                 columns, values, ..
             } => {
-                let values_ctx = ctx.in_clause(Clause::Values).without_windows();
+                let values_ctx = ctx.in_clause_no_windows(Clause::Values);
                 let target_columns: Vec<ResolvedColumn> = if columns.is_empty() {
                     target_column.columns.clone()
                 } else {
@@ -8388,7 +8433,7 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
         });
     }
 
-    let returning_ctx = ctx.in_clause(Clause::Returning).without_windows();
+    let returning_ctx = ctx.in_clause_no_windows(Clause::Returning);
     let returning = analyze_target_list(&stmt.returning, &returning_ctx, None, false)?;
 
     let mut query = MergeQuery {
@@ -8782,7 +8827,7 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
 
     let mut ctx = Ctx::new(catalog, &rtable, &[]);
     ctx.ctes = local_ctes.clone();
-    let update_ctx = ctx.in_clause(Clause::Update).without_windows();
+    let update_ctx = ctx.in_clause_no_windows(Clause::Update);
     let mut assignments = Vec::with_capacity(stmt.assignments.len());
     for assignment in &stmt.assignments {
         let column = resolve_target_column(&target_column, &assignment.target)?;
@@ -8808,14 +8853,14 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
 
     let where_clause = match &stmt.selection {
         Some(selection) => {
-            let where_ctx = ctx.in_clause(Clause::Where).without_windows();
+            let where_ctx = ctx.in_clause_no_windows(Clause::Where);
             let analyzed = analyze_expr(selection, &where_ctx, false)?;
             Some(analyze_boolean(analyzed, selection.span, "WHERE")?)
         }
         None => None,
     };
 
-    let mut returning_ctx = ctx.in_clause(Clause::Returning).without_windows();
+    let mut returning_ctx = ctx.in_clause_no_windows(Clause::Returning);
     returning_ctx.returning = Some(ReturningContext { default_new: true });
     let returning = analyze_target_list(&stmt.returning, &returning_ctx, None, false)?;
 
@@ -8870,14 +8915,14 @@ fn analyze_delete(catalog: &Catalog, stmt: &sql::DeleteStmt) -> Result<DeleteQue
     ctx.ctes = local_ctes.clone();
     let where_clause = match &stmt.selection {
         Some(selection) => {
-            let where_ctx = ctx.in_clause(Clause::Where).without_windows();
+            let where_ctx = ctx.in_clause_no_windows(Clause::Where);
             let analyzed = analyze_expr(selection, &where_ctx, false)?;
             Some(analyze_boolean(analyzed, selection.span, "WHERE")?)
         }
         None => None,
     };
 
-    let mut returning_ctx = ctx.in_clause(Clause::Returning).without_windows();
+    let mut returning_ctx = ctx.in_clause_no_windows(Clause::Returning);
     returning_ctx.returning = Some(ReturningContext { default_new: false });
     let returning = analyze_target_list(&stmt.returning, &returning_ctx, None, false)?;
 
