@@ -669,6 +669,9 @@ fn replace(args: &[Datum]) -> Result<Datum, FuncError> {
     let text = text_arg(args, 0)?;
     let from = text_arg(args, 1)?;
     let to = text_arg(args, 2)?;
+    if from.is_empty() {
+        return Ok(Datum::Text(text.to_owned()));
+    }
     Ok(Datum::Text(text.replace(from, to)))
 }
 

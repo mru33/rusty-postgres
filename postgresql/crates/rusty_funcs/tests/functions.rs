@@ -10,7 +10,8 @@ use rusty_types::datetime::{Date, Interval, Timestamp};
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_BOOL, OID_DATE, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_BOOL, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_NUMERIC, OID_TEXT,
+    OID_TIME, OID_TIMESTAMP,
 };
 
 /// Builds a text datum.
@@ -692,6 +693,19 @@ fn text_replace_and_concat() {
 }
 
 #[test]
+fn text_replace_empty_pattern_returns_original() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(&registry, "replace", &[text("abc"), text(""), text("x")]),
+        text("abc")
+    );
+    assert_eq!(
+        call(&registry, "replace", &[text(""), text(""), text("x")]),
+        text("")
+    );
+}
+
+#[test]
 fn text_position_and_strpos() {
     let registry = Registry::bootstrap();
     assert_eq!(
@@ -872,6 +886,34 @@ fn cast_boolean_and_text() {
     assert_eq!(
         cast(&text("nope"), OID_BOOL).unwrap_err().to_string(),
         "invalid input syntax for type boolean: \"nope\""
+    );
+}
+
+#[test]
+fn cast_boolean_to_numeric_and_float() {
+    assert_eq!(
+        cast(&Datum::Bool(true), OID_NUMERIC).unwrap(),
+        Datum::Numeric("1".parse().unwrap())
+    );
+    assert_eq!(
+        cast(&Datum::Bool(false), OID_NUMERIC).unwrap(),
+        Datum::Numeric("0".parse().unwrap())
+    );
+    assert_eq!(
+        cast(&Datum::Bool(true), OID_FLOAT8).unwrap(),
+        Datum::Float8(1.0)
+    );
+    assert_eq!(
+        cast(&Datum::Bool(false), OID_FLOAT8).unwrap(),
+        Datum::Float8(0.0)
+    );
+    assert_eq!(
+        cast(&Datum::Bool(true), OID_FLOAT4).unwrap(),
+        Datum::Float4(1.0)
+    );
+    assert_eq!(
+        cast(&Datum::Bool(false), OID_FLOAT4).unwrap(),
+        Datum::Float4(0.0)
     );
 }
 
