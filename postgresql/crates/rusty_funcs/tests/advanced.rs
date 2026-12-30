@@ -982,10 +982,24 @@ fn chr_and_ascii() {
     assert_eq!(call(&registry, "ascii", &[text("A")]), Datum::Int4(65));
     assert_eq!(call(&registry, "ascii", &[text("é")]), Datum::Int4(233));
     assert_eq!(call(&registry, "ascii", &[text("")]), Datum::Int4(0));
-    assert!(matches!(
-        call_err(&registry, "chr", &[Datum::Int4(0)]),
-        FuncError::InvalidArgument(_)
-    ));
+
+    let null_err = call_err(&registry, "chr", &[Datum::Int4(0)]);
+    assert_eq!(null_err.sqlstate(), "22021");
+    assert_eq!(null_err.to_string(), "null character not permitted");
+
+    let negative_err = call_err(&registry, "chr", &[Datum::Int4(-1)]);
+    assert_eq!(negative_err.sqlstate(), "22021");
+    assert_eq!(
+        negative_err.to_string(),
+        "requested character not valid for encoding: -1"
+    );
+
+    let too_large_err = call_err(&registry, "chr", &[Datum::Int4(1_114_112)]);
+    assert_eq!(too_large_err.sqlstate(), "22021");
+    assert_eq!(
+        too_large_err.to_string(),
+        "requested character too large for encoding: 1114112"
+    );
 }
 
 #[test]

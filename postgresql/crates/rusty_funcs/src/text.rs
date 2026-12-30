@@ -933,19 +933,21 @@ fn bttext_pattern_cmp(args: &[Datum]) -> Result<Datum, FuncError> {
 fn chr(args: &[Datum]) -> Result<Datum, FuncError> {
     let code = int_arg(args, 0)?;
     if code == 0 {
-        return Err(FuncError::InvalidArgument(
-            "null character not permitted".into(),
-        ));
+        return Err(FuncError::Runtime {
+            sqlstate: "22021",
+            message: "null character not permitted".into(),
+        });
     }
-    let code = u32::try_from(code).map_err(|_| {
-        FuncError::InvalidArgument(format!(
-            "requested character too large for encoding: {code}"
-        ))
-    })?;
-    let character = char::from_u32(code).ok_or_else(|| {
-        FuncError::InvalidArgument(format!(
-            "requested character too large for encoding: {code}"
-        ))
+    if code < 0 {
+        return Err(FuncError::Runtime {
+            sqlstate: "22021",
+            message: format!("requested character not valid for encoding: {code}"),
+        });
+    }
+    let code = code as u32;
+    let character = char::from_u32(code).ok_or_else(|| FuncError::Runtime {
+        sqlstate: "22021",
+        message: format!("requested character too large for encoding: {code}"),
     })?;
     Ok(Datum::Text(character.to_string()))
 }
@@ -1266,9 +1268,10 @@ fn overlay_impl(args: &[Datum], length: Option<i32>) -> Result<Datum, FuncError>
     let start = int_arg(args, 2)?;
     if let Some(length) = length {
         if length < 0 {
-            return Err(FuncError::InvalidArgument(
-                "negative substring length not allowed".into(),
-            ));
+            return Err(FuncError::Runtime {
+                sqlstate: "22011",
+                message: "negative substring length not allowed".into(),
+            });
         }
     }
     let characters: Vec<char> = target.chars().collect();

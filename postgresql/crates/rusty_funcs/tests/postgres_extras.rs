@@ -125,6 +125,18 @@ fn overlay_replaces_a_span() {
 }
 
 #[test]
+fn overlay_negative_length_reports_substring_sqlstate() {
+    let registry = Registry::bootstrap();
+    let err = call_err(
+        &registry,
+        "overlay",
+        &[text("hello"), text("x"), Datum::Int4(2), Datum::Int4(-1)],
+    );
+    assert_eq!(err.sqlstate(), "22011");
+    assert_eq!(err.to_string(), "negative substring length not allowed");
+}
+
+#[test]
 fn translate_maps_and_deletes_characters() {
     let registry = Registry::bootstrap();
     assert_eq!(
