@@ -6203,7 +6203,12 @@ impl EngineInner {
             }
             _ => {}
         }
-        let original_statement = statement.clone();
+        let has_user_functions = !self.ddl.functions.is_empty();
+        let original_statement = if has_user_functions {
+            Some(statement.clone())
+        } else {
+            None
+        };
         if let Err(error) = self.check_table_privileges(&statement, &context.user) {
             if !context.explicit {
                 context.clear();
@@ -6211,21 +6216,23 @@ impl EngineInner {
             self.current_xid = TransactionId::INVALID;
             return (context, Err(error));
         }
-        if let Err(error) = crate::user_functions::expand_statement(
-            &self.ddl.functions,
-            &self.catalog,
-            &context.user,
-            &mut statement,
-            None,
-        ) {
-            if !context.explicit {
-                context.clear();
+        if has_user_functions {
+            if let Err(error) = crate::user_functions::expand_statement(
+                &self.ddl.functions,
+                &self.catalog,
+                &context.user,
+                &mut statement,
+                None,
+            ) {
+                if !context.explicit {
+                    context.clear();
+                }
+                self.current_xid = TransactionId::INVALID;
+                return (context, Err(error));
             }
-            self.current_xid = TransactionId::INVALID;
-            return (context, Err(error));
-        }
-        if cacheable && !plan_cacheable(&statement) {
-            cacheable = false;
+            if cacheable && !plan_cacheable(&statement) {
+                cacheable = false;
+            }
         }
         if !cacheable {
             self.invalidate_plan_cache();
@@ -6342,7 +6349,8 @@ impl EngineInner {
             Vec::new()
         };
 
-        if statement_calls_named_function(&original_statement, "pg_get_publication_tables") {
+        let run_statement = original_statement.as_ref().unwrap_or(&statement);
+        if statement_calls_named_function(run_statement, "pg_get_publication_tables") {
             let publication_snapshot = self.publication_snapshot(&snapshot, current_xid);
             let names = crate::system_views::publication_names(&publication_snapshot);
             let tables =
@@ -6363,7 +6371,7 @@ impl EngineInner {
             )));
         }
         let mut result = self.run(
-            &original_statement,
+            run_statement,
             &params,
             &snapshot,
             current_xid,
@@ -25316,8 +25324,15 @@ impl EngineInner {
         access_method: &str,
         user: &str,
     ) -> Result<QueryResult, DbError> {
-        let statement = self.rewrite_sequence_statement(statement, session_id)?;
-        let plan = self.plan(&statement, session_id)?;
+        let rewritten;
+        let statement: &Statement = match statement {
+            Statement::Select(select) if !select_uses_sequence_function(select) => statement,
+            _ => {
+                rewritten = self.rewrite_sequence_statement(statement, session_id)?;
+                &rewritten
+            }
+        };
+        let plan = self.plan(statement, session_id)?;
         let row_lock = match &statement {
             Statement::Select(select) => select_row_lock_spec(select),
             _ => None,
