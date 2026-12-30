@@ -13,8 +13,8 @@ A PostgreSQL-compatible database server written from scratch in Rust (`std` only
 | Modeled SQL statement types | 95 (AST model used by this repo) | 95 handled (includes internal parse-error placeholder) | **100.0%** |
 | Wire protocol | libpq v3 | Simple + extended protocol; `psql` works for covered flows | Partial/working for covered cases |
 | Behavioral compatibility (curated harness) | Reference behavior | 23/23 pass, 0 fail, 0 skip (`scripts/behavioral_parity.py`) | Small curated smoke set |
-| Performance (release build, local microbench) | Reference baseline | PK point selects ~1.4x, scalar aggregate ~2.9x, join aggregate ~2.2x PostgreSQL; writes ~5-14x slower on the 200-row microbench (see numbers below) | **Not performance-parity** |
-| Server e2e tests | PG regression suite (not count-comparable) | 787 Rust e2e tests (including 72 utility/DDL tests) | Project test coverage indicator |
+| Performance (release build, local microbench) | Reference baseline | PK point selects ~1.2x, scalar aggregate ~1.5-2x, join aggregate ~2x PostgreSQL; update ~4-5x, insert ~8-10x, delete ~15x slower on the 200-row microbench (see numbers below) | **Not performance-parity** |
+| Server e2e tests | PG regression suite (not count-comparable) | 793 Rust e2e tests (including 72 utility/DDL tests) | Project test coverage indicator |
 
 **Important:** name-surface parity is not semantic parity. Many internal/support/opclass/handler functions are registered with correct signatures and safe behavior; user-visible behavior is only proven where covered by tests.
 
@@ -101,27 +101,29 @@ python3 scripts/perf_compare.py --mode both --rows 200 --point-selects 50 \
 docker rm -f rp-pg16
 ```
 
-Latest reference run (2026-12-30, same host/harness, ephemeral Docker `postgres:16-alpine`, 200 rows / 50 point selects, **release** rusty build at `9b04d8a`):
+Latest reference run (2026-12-30, same host/harness, ephemeral Docker `postgres:16-alpine`, 200 rows / 50 point selects, **release** rusty build at `4d50829`):
 
 | Workload | PostgreSQL (docker, 16-alpine) | rusty-postgres (release) | Gap |
 |---|---:|---:|---:|
-| Insert batch (200 rows) | 3.66 ms (54,711 rows/s) | 24.04 ms (8,318 rows/s) | rusty 6.6x slower |
-| Point selects by PK (50) | 0.43 ms avg (2,312 q/s) | 0.59 ms avg (1,686 q/s) | **rusty 1.37x slower** |
-| Seq scan aggregate (200 rows) | 0.35 ms avg (2,837 q/s) | 1.01 ms avg (989 q/s) | **rusty 2.87x slower** |
-| Join aggregate (200 rows) | 0.61 ms avg (1,631 q/s) | 1.35 ms avg (742 q/s) | **rusty 2.20x slower** |
-| Update (PK range) | 1.45 ms avg (690 q/s) | 7.37 ms avg (136 q/s) | rusty 5.1x slower |
-| Delete (200 rows) | 3.13 ms (63,974 rows/s) | 23.14 ms (8,643 rows/s) | rusty 7.4x slower |
+| Insert batch (200 rows) | 2.61 ms (76,506 rows/s) | 19.79 ms (10,108 rows/s) | rusty 7.6x slower |
+| Point selects by PK (50) | 0.38 ms avg (2,606 q/s) | 0.45 ms avg (2,198 q/s) | **rusty 1.19x slower** |
+| Seq scan aggregate (200 rows) | 0.36 ms avg (2,758 q/s) | 0.71 ms avg (1,407 q/s) | **rusty 1.96x slower** |
+| Join aggregate (200 rows) | 0.45 ms avg (2,239 q/s) | 0.89 ms avg (1,125 q/s) | **rusty 1.99x slower** |
+| Update (PK range) | 1.33 ms avg (749 q/s) | 6.12 ms avg (163 q/s) | rusty 4.6x slower |
+| Delete (200 rows) | 1.43 ms (139,806 rows/s) | 20.78 ms (9,622 rows/s) | rusty 14.5x slower |
 
-A second same-host run gave ratios insert 7.7x, point 1.8x, aggregate 2.7x, join 2.0x, update 5.5x, delete 13.7x (the PostgreSQL delete timing is the noisiest cell). Quiet rusty-only `perf_bench.py` runs measured point selects 0.54-0.57 ms, scalar aggregate 0.85-0.93 ms, join 1.0-1.23 ms and insert 20-21 ms.
+Two same-host runs bracketed the ratios: point 1.18-1.19x, aggregate 1.48-1.96x, join 1.99-2.05x, update 3.8-4.6x, insert 7.6-10.1x, delete 14.5-15.5x. The PostgreSQL insert/delete timings are the noisiest cells on this shared host. Quiet rusty-only `perf_bench.py` runs measured point selects 0.40 ms (~2,500 q/s), scalar aggregate 0.69-0.72 ms, join 0.79-0.81 ms and insert 18-21 ms.
 
-The large read/aggregate improvement came from four changes:
+The read/aggregate improvement came from:
 
 - A direct index→heap fast path for simple `WHERE indexed_col = literal/param` point selects (single heap table, plain columns or `*`); other shapes use the normal planner/executor. Point selects were 17.70 ms avg (38.1x slower) before this path.
 - Reusing one immutable built-in function `Registry` per engine thread instead of re-bootstrapping ~1,500 functions (with an O(F²) duplicate scan) for every statement — the dominant executor fixed cost for aggregate/join/DML queries.
 - A direct heap aggregate scanner plus a scalar-aggregate executor path for `count(*)` / `count(col)` / numeric `sum(col)` over an unfiltered sequential scan, decoding only the needed columns.
+- Caching per-session GUC/setting-detail and prepared-statement/cursor snapshots behind revision counters and skipping the user-function engine round-trip for function-free `SELECT`s (roughly halved `SELECT 1` latency).
+- HOT-aware index maintenance: updates that do not change indexed columns skip index remove/add, with redirect-chain-anchored removal and an O(1) encoded-key uniqueness probe; relation-lock de-duplication.
 - pgwire message/row encoding allocation reductions and WAL/CRC32C/record-encoding/file-size overhead reductions on the write path.
 
-Remaining gaps are concentrated in write-path durability batching (per-row WAL flush/full-page-image count) and the general planner/executor fixed cost for shapes without a fast path. Debug builds remain substantially slower than release; use the release profile for performance measurements.
+Remaining gaps are concentrated in delete/insert throughput (per-row index removal and WAL flush/full-page-image count) and the general planner/executor fixed cost for shapes without a fast path. Debug builds remain substantially slower than release; use the release profile for performance measurements.
 
 ## What is implemented
 
@@ -133,7 +135,7 @@ Remaining gaps are concentrated in write-path durability batching (per-row WAL f
 ## What is not done
 
 - Full semantic parity with PostgreSQL 18 (all overloads, edge cases, planner/catalog/protocol behavior).
-- Performance parity: read/aggregate paths are within ~1.4-3x PostgreSQL in release after direct point/aggregate paths and registry reuse, but write paths remain ~5-14x slower on the measured microbench (per-row WAL flush/full-page-image cost) and debug builds are much slower.
+- Performance parity: point selects (~1.2x), scalar aggregate (~1.5-2x) and join aggregate (~2x) are close to PostgreSQL in release after direct fast paths, registry reuse and session caching; update (~4-5x), insert (~8-10x) and especially delete (~15x) still trail on the measured microbench, largely from per-row index/WAL work; debug builds are much slower.
 - Full PostgreSQL regression suite pass rate as a comparable metric.
 
 ## Build and test
