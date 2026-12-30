@@ -768,16 +768,14 @@ fn factorial_int8(args: &[Datum]) -> Result<Datum, FuncError> {
 /// Computes `n!` as an arbitrary-precision numeric.
 fn factorial(value: i64) -> Result<Datum, FuncError> {
     if value < 0 {
-        return Err(FuncError::InvalidArgument(
-            "factorial of a negative number is undefined".into(),
+        return Err(FuncError::OutOfRange(
+            "factorial of a negative number is not defined".into(),
         ));
     }
     let mut result = Numeric::from_i64(1);
     for factor in 2..=value {
         let factor = Numeric::from_i64(factor);
-        result = result
-            .checked_mul(&factor)
-            .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+        result = result.checked_mul(&factor).map_err(numeric_error)?;
     }
     Ok(Datum::Numeric(result))
 }
@@ -964,12 +962,28 @@ fn width_bucket_int4(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `degrees(float8)`.
 fn degrees(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Float8(float8_arg(args, 0)? * 180.0 / PI))
+    let value = float8_arg(args, 0)?;
+    let result = value * 180.0 / PI;
+    if result.is_infinite() && !value.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    if result == 0.0 && value != 0.0 {
+        return Err(float_range("value out of range: underflow"));
+    }
+    Ok(Datum::Float8(result))
 }
 
 /// `radians(float8)`.
 fn radians(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Float8(float8_arg(args, 0)? * PI / 180.0))
+    let value = float8_arg(args, 0)?;
+    let result = value * PI / 180.0;
+    if result.is_infinite() && !value.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    if result == 0.0 && value != 0.0 {
+        return Err(float_range("value out of range: underflow"));
+    }
+    Ok(Datum::Float8(result))
 }
 
 /// `abs(int2)` and `@ int2`.
@@ -2547,7 +2561,7 @@ fn numeric_power_value(base: &Numeric, exponent: &Numeric) -> Result<Numeric, Fu
 mod tests {
     use rusty_types::datum::Datum;
 
-    use super::{atanh_float8, cosh_float8, sinh_float8};
+    use super::{atanh_float8, cosh_float8, degrees, factorial, radians, sinh_float8};
 
     #[test]
     fn atanh_one_is_out_of_range() {
@@ -2575,5 +2589,33 @@ mod tests {
         let err = cosh_float8(&[Datum::Float8(1000.0)]).expect_err("cosh overflow");
         assert_eq!(err.sqlstate(), "22003");
         assert_eq!(err.to_string(), "value out of range: overflow");
+    }
+
+    #[test]
+    fn factorial_negative_reports_out_of_range() {
+        let err = factorial(-1).expect_err("factorial(-1)");
+        assert_eq!(err.sqlstate(), "22003");
+        assert_eq!(err.to_string(), "factorial of a negative number is not defined");
+    }
+
+    #[test]
+    fn degrees_overflow_reports_out_of_range() {
+        let err = degrees(&[Datum::Float8(1e308)]).expect_err("degrees overflow");
+        assert_eq!(err.sqlstate(), "22003");
+        assert_eq!(err.to_string(), "value out of range: overflow");
+    }
+
+    #[test]
+    fn radians_overflow_reports_out_of_range() {
+        let err = radians(&[Datum::Float8(1e308)]).expect_err("radians overflow");
+        assert_eq!(err.sqlstate(), "22003");
+        assert_eq!(err.to_string(), "value out of range: overflow");
+    }
+
+    #[test]
+    fn radians_underflow_reports_out_of_range() {
+        let err = radians(&[Datum::Float8(5e-324)]).expect_err("radians underflow");
+        assert_eq!(err.sqlstate(), "22003");
+        assert_eq!(err.to_string(), "value out of range: underflow");
     }
 }

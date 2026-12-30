@@ -808,10 +808,12 @@ fn factorial_computes_arbitrary_precision() {
         call(&registry, "factorial", &[Datum::Int4(0)]),
         numeric("1")
     );
-    assert!(matches!(
-        call_err(&registry, "factorial", &[Datum::Int4(-1)]),
-        FuncError::InvalidArgument(_)
-    ));
+    let err = call_err(&registry, "factorial", &[Datum::Int4(-1)]);
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        "factorial of a negative number is not defined"
+    );
 }
 
 #[test]
