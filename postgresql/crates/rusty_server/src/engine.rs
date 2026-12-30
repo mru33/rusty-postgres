@@ -868,6 +868,8 @@ pub(crate) struct EngineInner {
     session_search_path: Vec<String>,
     /// Reused catalog snapshot for unchanged (search_path, user, temp ns) within one catalog generation.
     cached_catalog_snapshot: RefCell<Option<(String, String, Option<String>, Arc<Catalog>)>>,
+    /// Reused DDL snapshot for unchanged DDL state.
+    cached_ddl_snapshot: RefCell<Option<Arc<DdlState>>>,
     /// Per-session sequence values for `currval` and `lastval`.
     sequence_sessions: BTreeMap<i32, SequenceSessionState>,
     next_xid_path: PathBuf,
@@ -1740,6 +1742,7 @@ impl Engine {
             current_xid: TransactionId::INVALID,
             session_search_path: initial_search_path,
             cached_catalog_snapshot: RefCell::new(None),
+            cached_ddl_snapshot: RefCell::new(None),
             sequence_sessions: BTreeMap::new(),
             next_xid_path,
             relations_path,
@@ -2375,7 +2378,15 @@ fn engine_loop(requests: Receiver<Request>) {
                             inner.data_dir.to_string_lossy().into_owned(),
                         ));
                         rusty_funcs::set_cancel_flag(cancel.clone());
-                        let ddl_snapshot = Arc::new(inner.ddl.clone());
+                        let ddl_snapshot = if matches!(&statement, Statement::Select(_))
+                            && !is_write(&statement)
+                            && !statement_modifies_catalog_extras(&statement)
+                        {
+                            inner.ddl_snapshot()
+                        } else {
+                            *inner.cached_ddl_snapshot.borrow_mut() = None;
+                            Arc::new(inner.ddl.clone())
+                        };
                         let privilege_catalog = Arc::clone(&catalog_snapshot);
                         rusty_funcs::set_privilege_provider(Some(Arc::new(
                             move |request: &PrivilegeRequest| {
@@ -6103,6 +6114,15 @@ impl EngineInner {
 
     /// Installs the statistics/catalog helper providers for one engine
     /// request.
+    fn ddl_snapshot(&self) -> Arc<DdlState> {
+        if let Some(cached) = self.cached_ddl_snapshot.borrow().as_ref() {
+            return Arc::clone(cached);
+        }
+        let snapshot = Arc::new(self.ddl.clone());
+        *self.cached_ddl_snapshot.borrow_mut() = Some(Arc::clone(&snapshot));
+        snapshot
+    }
+
     fn install_stat_helper_provider(&mut self, catalog: Arc<Catalog>, ddl: Arc<DdlState>) {
         let state = crate::stat_helpers::StatHelperState {
             stats: Arc::clone(&self.stats),
@@ -9588,23 +9608,32 @@ impl EngineInner {
     /// Collects the `CHECK` constraints of every relation for row-level
     /// enforcement during DML.
     fn collect_check_constraints(&self) -> BTreeMap<u32, Vec<CheckConstraint>> {
+        let has_checks = self.catalog.constraints().any(|constraint| {
+            constraint.kind == rusty_catalog::ConstraintKind::Check
+        });
+        if !has_checks {
+            return BTreeMap::new();
+        }
         let mut checks_by_relation = BTreeMap::new();
         for relation in self.catalog.relations() {
-            let columns: Vec<String> = relation
-                .visible_attributes()
-                .map(|attribute| attribute.name.clone())
-                .collect();
+            if relation.is_system() {
+                continue;
+            }
             let checks: Vec<CheckConstraint> = self
                 .catalog
                 .constraints_on(relation.oid)
                 .filter(|constraint| constraint.kind == rusty_catalog::ConstraintKind::Check)
                 .filter_map(|constraint| {
                     let expression = constraint.expression.clone()?;
+                    let columns: Vec<String> = relation
+                        .visible_attributes()
+                        .map(|attribute| attribute.name.clone())
+                        .collect();
                     Some(CheckConstraint {
                         relation: relation.name.clone(),
                         name: constraint.name.clone(),
                         expression,
-                        columns: columns.clone(),
+                        columns,
                     })
                 })
                 .collect();
@@ -9618,6 +9647,9 @@ impl EngineInner {
     /// Collects the domain NOT NULL and CHECK constraints of every relation
     /// for row-level enforcement during DML.
     fn collect_domain_constraints(&self) -> BTreeMap<u32, Vec<DomainConstraint>> {
+        if self.ddl.declared_types.is_empty() {
+            return BTreeMap::new();
+        }
         let mut constraints_by_relation = BTreeMap::new();
         for relation in self.catalog.relations() {
             if relation.is_system() {
@@ -9671,6 +9703,9 @@ impl EngineInner {
 
     /// Collects the generated column definitions of every relation for DML.
     fn collect_generated_columns(&self) -> BTreeMap<u32, Vec<GeneratedColumnDef>> {
+        if self.ddl.generated_columns.is_empty() {
+            return BTreeMap::new();
+        }
         let mut generated = BTreeMap::new();
         for relation in self.catalog.relations() {
             let defs = self.generated_columns_of(relation);
@@ -9683,6 +9718,9 @@ impl EngineInner {
 
     /// Collects the virtual generated column definitions of every relation.
     fn collect_virtual_generated_columns(&self) -> BTreeMap<u32, Vec<GeneratedColumnDef>> {
+        if self.ddl.virtual_generated_columns.is_empty() {
+            return BTreeMap::new();
+        }
         let mut generated = BTreeMap::new();
         for relation in self.catalog.relations() {
             let defs = self.virtual_generated_columns_of(relation);
@@ -11769,6 +11807,7 @@ impl EngineInner {
         self.plan_cache.borrow_mut().clear();
         *self.virtual_rows_cache.borrow_mut() = None;
         *self.cached_catalog_snapshot.borrow_mut() = None;
+        *self.cached_ddl_snapshot.borrow_mut() = None;
     }
 
     /// Number of plans currently in the plan cache.
@@ -27399,6 +27438,7 @@ impl EngineInner {
             current_xid: TransactionId::INVALID,
             session_search_path: Vec::new(),
             cached_catalog_snapshot: RefCell::new(None),
+            cached_ddl_snapshot: RefCell::new(None),
             sequence_sessions: BTreeMap::new(),
             next_xid_path: PathBuf::new(),
             relations_path: PathBuf::new(),
@@ -27477,7 +27517,13 @@ impl EngineInner {
         let generated_columns = self.collect_generated_columns();
         let virtual_generated_columns = self.collect_virtual_generated_columns();
         let relation_runtime = self.collect_relation_runtime();
-        let foreign_keys = self.collect_foreign_keys(&relation_runtime);
+        let foreign_keys = if self.catalog.constraints().any(|constraint| {
+            constraint.kind == rusty_catalog::ConstraintKind::ForeignKey
+        }) {
+            self.collect_foreign_keys(&relation_runtime)
+        } else {
+            Vec::new()
+        };
         let rls = if self.ddl.policies.is_empty() {
             BTreeMap::new()
         } else {
