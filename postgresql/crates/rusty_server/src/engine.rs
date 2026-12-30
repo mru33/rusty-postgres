@@ -1016,6 +1016,223 @@ struct CapturedLiteral {
     literal: rusty_sql::ast::Literal,
 }
 
+#[derive(Clone)]
+struct FastPointSelectSpec {
+    table: ObjectName,
+    projection: Vec<FastProjectionItem>,
+    where_column: String,
+    where_value: FastPointValue,
+}
+
+#[derive(Clone)]
+enum FastProjectionItem {
+    /// A bare `*`.
+    Wildcard,
+    /// A single unqualified column reference.
+    Column(String),
+}
+
+#[derive(Clone)]
+enum FastPointValue {
+    Literal(rusty_sql::ast::Literal),
+    Param(u32),
+}
+
+fn fast_point_select_spec(statement: &Statement) -> Option<FastPointSelectSpec> {
+    let Statement::Select(select) = statement else {
+        return None;
+    };
+    if select.with.is_some()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || select.fetch.is_some()
+        || !select.locking.is_empty()
+    {
+        return None;
+    }
+    let SelectBody::Simple(simple) = &select.body else {
+        return None;
+    };
+    if simple.into.is_some()
+        || simple.having.is_some()
+        || !simple.group_by.is_empty()
+        || !simple.window.is_empty()
+        || simple.distinct.is_some()
+        || simple.selection.is_none()
+    {
+        return None;
+    }
+    if simple.from.len() != 1 {
+        return None;
+    }
+    let from = &simple.from[0];
+    if !from.joins.is_empty() {
+        return None;
+    }
+    let table = match &from.relation {
+        FromRelation::Table { name, .. } => name.clone(),
+        _ => return None,
+    };
+    let mut projection = Vec::with_capacity(simple.targets.len());
+    for target in &simple.targets {
+        if target.alias.is_some() {
+            return None;
+        }
+        match &target.kind {
+            rusty_sql::ast::SelectItemKind::Wildcard { qualifier: None } => {
+                projection.push(FastProjectionItem::Wildcard);
+            }
+            rusty_sql::ast::SelectItemKind::Wildcard { qualifier: Some(_) } => return None,
+            rusty_sql::ast::SelectItemKind::Expr(expr) => match &expr.kind {
+                rusty_sql::ast::ExprKind::ColumnRef(reference)
+                    if reference.parts.len() == 1 =>
+                {
+                    projection
+                        .push(FastProjectionItem::Column(reference.parts[0].value.clone()))
+                }
+                _ => return None,
+            },
+        }
+    }
+    if projection.is_empty() {
+        return None;
+    }
+    let selection = simple.selection.as_ref()?;
+    let (where_column, where_value) = fast_point_eq(selection)?;
+    Some(FastPointSelectSpec {
+        table,
+        projection,
+        where_column,
+        where_value,
+    })
+}
+
+fn fast_point_eq(expr: &rusty_sql::ast::Expr) -> Option<(String, FastPointValue)> {
+    let rusty_sql::ast::ExprKind::Binary {
+        op: rusty_sql::ast::BinaryOp::Eq,
+        left,
+        right,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    let col_name = |expr: &rusty_sql::ast::Expr| -> Option<String> {
+        match &expr.kind {
+            rusty_sql::ast::ExprKind::ColumnRef(reference) if reference.parts.len() == 1 => {
+                Some(reference.parts[0].value.clone())
+            }
+            _ => None,
+        }
+    };
+    match (&left.kind, &right.kind) {
+        (rusty_sql::ast::ExprKind::ColumnRef(_), rusty_sql::ast::ExprKind::Literal(lit)) => {
+            Some((col_name(left)?, FastPointValue::Literal(lit.clone())))
+        }
+        (rusty_sql::ast::ExprKind::Literal(lit), rusty_sql::ast::ExprKind::ColumnRef(_)) => {
+            Some((col_name(right)?, FastPointValue::Literal(lit.clone())))
+        }
+        (rusty_sql::ast::ExprKind::ColumnRef(_), rusty_sql::ast::ExprKind::Parameter(n)) => {
+            Some((col_name(left)?, FastPointValue::Param(*n)))
+        }
+        (rusty_sql::ast::ExprKind::Parameter(n), rusty_sql::ast::ExprKind::ColumnRef(_)) => {
+            Some((col_name(right)?, FastPointValue::Param(*n)))
+        }
+        _ => None,
+    }
+}
+
+fn literal_to_datum_for_type(lit: &rusty_sql::ast::Literal, type_oid: u32) -> Option<Datum> {
+    use rusty_sql::ast::Literal as AstLiteral;
+    const OID_INT2: u32 = 21;
+    const OID_INT4: u32 = 23;
+    const OID_INT8: u32 = 20;
+    const OID_FLOAT4: u32 = 700;
+    const OID_FLOAT8: u32 = 701;
+    const OID_NUMERIC: u32 = 1700;
+    const OID_TEXT: u32 = 25;
+    const OID_VARCHAR: u32 = 1043;
+    const OID_BPCHAR: u32 = 1042;
+    const OID_NAME: u32 = 19;
+    const OID_BOOL: u32 = 16;
+    match lit {
+        AstLiteral::Null => Some(Datum::Null),
+        AstLiteral::Number(text) => match type_oid {
+            OID_INT2 => text.parse::<i16>().ok().map(Datum::Int2),
+            OID_INT4 => text.parse::<i32>().ok().map(Datum::Int4),
+            OID_INT8 => text.parse::<i64>().ok().map(Datum::Int8),
+            OID_FLOAT4 => text.parse::<f32>().ok().map(Datum::Float4),
+            OID_FLOAT8 => text.parse::<f64>().ok().map(Datum::Float8),
+            OID_NUMERIC | OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME => {
+                Some(Datum::Text(text.clone()))
+            }
+            _ => None,
+        },
+        AstLiteral::String(text) => match type_oid {
+            OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME => Some(Datum::Text(text.clone())),
+            OID_INT2 => text.parse::<i16>().ok().map(Datum::Int2),
+            OID_INT4 => text.parse::<i32>().ok().map(Datum::Int4),
+            OID_INT8 => text.parse::<i64>().ok().map(Datum::Int8),
+            OID_BOOL => match text.as_str() {
+                "t" | "true" | "TRUE" | "1" => Some(Datum::Bool(true)),
+                "f" | "false" | "FALSE" | "0" => Some(Datum::Bool(false)),
+                _ => None,
+            },
+            _ => None,
+        },
+        AstLiteral::Boolean(v) => match type_oid {
+            OID_BOOL => Some(Datum::Bool(*v)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn coerce_fast_param_datum(d: Datum, type_oid: u32) -> Option<Datum> {
+    const OID_INT2: u32 = 21;
+    const OID_INT4: u32 = 23;
+    const OID_INT8: u32 = 20;
+    const OID_TEXT: u32 = 25;
+    const OID_VARCHAR: u32 = 1043;
+    const OID_BPCHAR: u32 = 1042;
+    const OID_NAME: u32 = 19;
+    if matches!(d, Datum::Null) {
+        return Some(Datum::Null);
+    }
+    let d_oid = d.type_oid();
+    if d_oid == type_oid {
+        return Some(d);
+    }
+    match (d, type_oid) {
+        (Datum::Int2(v), OID_INT4) => Some(Datum::Int4(i32::from(v))),
+        (Datum::Int2(v), OID_INT8) => Some(Datum::Int8(i64::from(v))),
+        (Datum::Int4(v), OID_INT8) => Some(Datum::Int8(i64::from(v))),
+        (Datum::Int4(v), OID_INT2) => i16::try_from(v).ok().map(Datum::Int2),
+        (Datum::Int8(v), OID_INT4) => i32::try_from(v).ok().map(Datum::Int4),
+        (Datum::Int8(v), OID_INT2) => i16::try_from(v).ok().map(Datum::Int2),
+        (Datum::Text(s), OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME) => Some(Datum::Text(s)),
+        (Datum::Text(s), OID_INT4) => s.parse::<i32>().ok().map(Datum::Int4),
+        (Datum::Text(s), OID_INT8) => s.parse::<i64>().ok().map(Datum::Int8),
+        (Datum::Text(s), OID_INT2) => s.parse::<i16>().ok().map(Datum::Int2),
+        _ => None,
+    }
+}
+
+fn fast_point_datums_equal(actual: &Datum, expected: &Datum) -> bool {
+    if actual == expected {
+        return true;
+    }
+    match (actual, expected) {
+        (Datum::Int2(a), Datum::Int4(b)) => i32::from(*a) == *b,
+        (Datum::Int4(a), Datum::Int2(b)) => *a == i32::from(*b),
+        (Datum::Int2(a), Datum::Int8(b)) => i64::from(*a) == *b,
+        (Datum::Int8(a), Datum::Int2(b)) => *a == i64::from(*b),
+        (Datum::Int4(a), Datum::Int8(b)) => i64::from(*a) == *b,
+        (Datum::Int8(a), Datum::Int4(b)) => *a == i64::from(*b),
+        _ => false,
+    }
+}
+
 /// Returns a normalized cache key and captured literals for a simple point SELECT
 /// whose shape differs only by literals in WHERE comparisons (e.g. `id = 1`).
 ///
@@ -25320,6 +25537,199 @@ impl EngineInner {
 
     // -- SELECT -------------------------------------------------------------
 
+    fn try_fast_point_select(
+        &mut self,
+        statement: &Statement,
+        params: &[rusty_types::Datum],
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        _user: &str,
+    ) -> Result<Option<QueryResult>, DbError> {
+        let Some(spec) = fast_point_select_spec(statement) else {
+            return Ok(None);
+        };
+
+        let relation = match self.resolve_relation(&spec.table) {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        };
+        if relation.relkind != rusty_catalog::RelKind::Table {
+            return Ok(None);
+        }
+        if relation.row_security
+            || self
+                .ddl
+                .policies
+                .values()
+                .any(|p| p.relation == relation.oid.value())
+        {
+            return Ok(None);
+        }
+
+        let visible: Vec<(usize, String, u32, bool)> = relation
+            .visible_attributes()
+            .enumerate()
+            .map(|(pos, attr)| {
+                (
+                    pos,
+                    attr.name.clone(),
+                    attr.type_oid.value(),
+                    attr.dropped,
+                )
+            })
+            .collect();
+        let mut out_names = Vec::with_capacity(visible.len());
+        let mut out_positions = Vec::with_capacity(visible.len());
+        let mut out_type_oids = Vec::with_capacity(visible.len());
+        for item in &spec.projection {
+            match item {
+                FastProjectionItem::Wildcard => {
+                    for (pos, name, type_oid, dropped) in &visible {
+                        if *dropped {
+                            return Ok(None);
+                        }
+                        out_names.push(name.clone());
+                        out_positions.push(*pos);
+                        out_type_oids.push(*type_oid);
+                    }
+                }
+                FastProjectionItem::Column(col) => {
+                    let Some((pos, name, type_oid, dropped)) =
+                        visible.iter().find(|(_, name, _, _)| name == col)
+                    else {
+                        return Ok(None);
+                    };
+                    if *dropped {
+                        return Ok(None);
+                    }
+                    out_names.push(name.clone());
+                    out_positions.push(*pos);
+                    out_type_oids.push(*type_oid);
+                }
+            }
+        }
+
+        let mut where_attr_info = None;
+        for (pos, attr) in relation.visible_attributes().enumerate() {
+            if attr.name == spec.where_column {
+                where_attr_info = Some((pos, attr.attnum, attr.type_oid.value(), attr.dropped));
+                break;
+            }
+        }
+        let Some((where_pos, where_attnum, where_type_oid, where_dropped)) = where_attr_info else {
+            return Ok(None);
+        };
+        if where_dropped {
+            return Ok(None);
+        }
+
+        let mut chosen_index: Option<u32> = None;
+        for idx in self.indexes.values() {
+            if idx.entry.relation != relation.oid {
+                continue;
+            }
+            if idx.entry.columns.len() != 1 || idx.entry.columns[0] != where_attnum {
+                continue;
+            }
+            if idx.is_brin() || idx.is_gin() {
+                continue;
+            }
+            if idx.entry.predicate.is_some() {
+                continue;
+            }
+            if !matches!(idx.key_specs.as_slice(), [IndexKeySpec::Column { .. }]) {
+                continue;
+            }
+            chosen_index = Some(idx.entry.oid.value());
+            if idx.entry.unique {
+                break;
+            }
+        }
+        let Some(index_oid) = chosen_index else {
+            return Ok(None);
+        };
+
+        let key_datum = match &spec.where_value {
+            FastPointValue::Literal(lit) => literal_to_datum_for_type(lit, where_type_oid),
+            FastPointValue::Param(n) => {
+                let idx0 = (*n as usize).saturating_sub(1);
+                let Some(d) = params.get(idx0) else {
+                    return Ok(None);
+                };
+                coerce_fast_param_datum(d.clone(), where_type_oid)
+            }
+        };
+        let Some(key_datum) = key_datum else {
+            return Ok(None);
+        };
+        if matches!(key_datum, Datum::Null) {
+            let fields = out_names
+                .iter()
+                .zip(out_type_oids.iter())
+                .map(|(name, oid)| field_description(name.clone(), *oid))
+                .collect();
+            return Ok(Some(QueryResult::new(
+                fields,
+                Vec::new(),
+                "SELECT 0".to_owned(),
+            )));
+        }
+
+        let Some(index) = self.indexes.get(&index_oid) else {
+            return Ok(None);
+        };
+        let key_bytes = IndexStorage::key_bytes(std::slice::from_ref(&key_datum));
+        let Some(candidates) = index.eq_lookup.get(&key_bytes) else {
+            // Fall back when the in-memory eq lookup has no entry. It may be
+            // incomplete for on-disk-loaded indexes; correctness over speed.
+            return Ok(None);
+        };
+        let candidate_tids: Vec<u64> = candidates.iter().map(|(tid, _)| *tid).collect();
+        if candidate_tids.is_empty() {
+            return Ok(None);
+        }
+
+        let relation_oid = relation.oid;
+        let method = AccessMethod::from_name(&relation.options.access_method);
+        if !matches!(method, AccessMethod::Heap) {
+            return Ok(None);
+        }
+        let heap = ensure_storage(&mut self.relations, &self.data_dir, relation_oid, method)?;
+        let TableStorage::Heap(heap) = heap else {
+            return Ok(None);
+        };
+
+        let mut rows = Vec::new();
+        for raw_tid in candidate_tids {
+            let tid = Tid::new((raw_tid >> 16) as u32, (raw_tid & 0xffff) as u16);
+            let Some(tuple) = heap
+                .fetch_visible(tid, snapshot, &self.clog, xid)
+                .map_err(heap_error)?
+            else {
+                continue;
+            };
+            let Some(actual) = tuple.values.get(where_pos) else {
+                continue;
+            };
+            if !fast_point_datums_equal(actual, &key_datum) {
+                continue;
+            }
+            let mut out = Vec::with_capacity(out_positions.len());
+            for pos in &out_positions {
+                out.push(tuple.values.get(*pos).cloned().unwrap_or(Datum::Null));
+            }
+            rows.push(out);
+        }
+
+        let fields = out_names
+            .iter()
+            .zip(out_type_oids.iter())
+            .map(|(name, oid)| field_description(name.clone(), *oid))
+            .collect();
+        let tag = format!("SELECT {}", rows.len());
+        Ok(Some(QueryResult::new(fields, rows, tag)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn select(
         &mut self,
@@ -25332,6 +25742,11 @@ impl EngineInner {
         access_method: &str,
         user: &str,
     ) -> Result<QueryResult, DbError> {
+        if let Some(result) =
+            self.try_fast_point_select(statement, params, snapshot, xid, user)?
+        {
+            return Ok(result);
+        }
         let rewritten;
         let statement: &Statement = match statement {
             Statement::Select(select) if !select_uses_sequence_function(select) => statement,
