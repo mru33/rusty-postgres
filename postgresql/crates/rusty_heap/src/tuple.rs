@@ -977,16 +977,86 @@ pub fn decode_values_projected_with_count(
     projection: &[usize],
     toast: &dyn ToastReader,
 ) -> Result<Vec<Datum>, HeapError> {
-    decode_values_body_projected(bytes, usize::from(attr_count), projection, toast)
+    let mut out = vec![None; projection.len()];
+    decode_values_body_into(bytes, usize::from(attr_count), projection, toast, &mut out)?;
+    projected_slots_to_values(projection, out)
 }
 
+/// Decodes selected attributes into a caller-provided slot buffer.
+///
+/// `out` must have exactly `projection.len()` slots. On success every slot is
+/// filled, with `None` representing a SQL `NULL`. Reusing one buffer across
+/// rows lets scan loops avoid allocating a result vector per tuple.
+///
+/// # Errors
+///
+/// Returns the same errors as [`decode_values_projected_with_count`].
+pub fn decode_values_into_with_count(
+    bytes: &[u8],
+    attr_count: u16,
+    projection: &[usize],
+    toast: &dyn ToastReader,
+    out: &mut [Option<Datum>],
+) -> Result<(), HeapError> {
+    decode_values_body_into(bytes, usize::from(attr_count), projection, toast, out)
+}
 
-fn decode_values_body_projected(
+/// Decodes selected attributes without a toast reader into reusable slots.
+///
+/// This is the no-toast counterpart of [`decode_values_into_with_count`].
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] when a selected value is stored out of line
+/// (callers should retry with a toast reader) or the tuple is malformed.
+pub fn decode_values_into_count(
+    bytes: &[u8],
+    attr_count: u16,
+    projection: &[usize],
+    out: &mut [Option<Datum>],
+) -> Result<(), HeapError> {
+    decode_values_body_into(
+        bytes,
+        usize::from(attr_count),
+        projection,
+        &NoToastReader,
+        out,
+    )
+}
+
+/// Converts filled projection slots into the public value vector.
+fn projected_slots_to_values(
+    projection: &[usize],
+    out: Vec<Option<Datum>>,
+) -> Result<Vec<Datum>, HeapError> {
+    let mut result = Vec::with_capacity(projection.len());
+    for (slot, &p) in out.into_iter().zip(projection.iter()) {
+        match slot {
+            Some(value) => result.push(value),
+            None => {
+                // This can happen only if the tuple has fewer attrs than
+                // attr_count claimed? Should not happen due to validation.
+                return Err(corrupt(format!("projection index {p} was not decoded")));
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn decode_values_body_into(
     bytes: &[u8],
     attr_count: usize,
     projection: &[usize],
     toast: &dyn ToastReader,
-) -> Result<Vec<Datum>, HeapError> {
+    out: &mut [Option<Datum>],
+) -> Result<(), HeapError> {
+    if out.len() != projection.len() {
+        return Err(corrupt(format!(
+            "projection output buffer has {} slots for {} attributes",
+            out.len(),
+            projection.len()
+        )));
+    }
     for &index in projection {
         if index >= attr_count {
             return Err(corrupt(format!(
@@ -1021,11 +1091,11 @@ fn decode_values_body_projected(
     }
 
     let has_checksums = bytes[FLAGS_OFFSET] & TUPLE_FLAG_ATTRIBUTE_CHECKSUMS != 0;
-    let mut out: Vec<Option<Datum>> = vec![None; projection.len()];
+    out.fill(None);
     let mut remaining = projection.len();
     let mut position = values_start;
     for index in 0..attr_count {
-        let needed = remaining != 0 && projection.iter().any(|&p| p == index);
+        let needed = remaining != 0 && projection.contains(&index);
         let descriptor = descriptors_start + index * DESCRIPTOR_SIZE;
         let type_oid = read_u32(bytes, descriptor)?;
         let length_field = read_u32(bytes, descriptor + 4)?;
@@ -1125,7 +1195,7 @@ fn decode_values_body_projected(
             continue;
         }
 
-        let mut owned: Option<Vec<u8>> = None;
+        let owned: Option<Vec<u8>>;
         let value: &[u8] = if external {
             if length != EXTERNAL_POINTER_SIZE {
                 return Err(corrupt(format!(
@@ -1166,22 +1236,9 @@ fn decode_values_body_projected(
         }
     }
 
-    // Any still-None means projection asked for an index >= attr_count, but we
-    // checked up front. A null projected attribute was filled as Some(Null).
-    let mut result = Vec::with_capacity(projection.len());
-    for (slot, &p) in out.into_iter().zip(projection.iter()) {
-        match slot {
-            Some(value) => result.push(value),
-            None => {
-                // This can happen only if the tuple has fewer attrs than
-                // attr_count claimed? Should not happen due to validation.
-                return Err(corrupt(format!(
-                    "projection index {p} was not decoded"
-                )));
-            }
-        }
-    }
-    Ok(result)
+    // Every requested slot was filled (a SQL NULL is `Some(Datum::Null)`); an
+    // out-of-range projection index was rejected up front.
+    Ok(())
 }
 
 fn decode_values_body(
@@ -1247,7 +1304,7 @@ fn decode_values_body(
             None
         };
 
-        let mut owned: Option<Vec<u8>> = None;
+        let owned: Option<Vec<u8>>;
         let value: &[u8] = if external {
             if length != EXTERNAL_POINTER_SIZE {
                 return Err(corrupt(format!(

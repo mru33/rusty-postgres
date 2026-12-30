@@ -37,7 +37,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 
 use rusty_funcs::{AggregateKind, AggregateState, FuncError, Registry, cast};
-use rusty_planner::plan::{HashAggregate, PlanColumn};
+use rusty_planner::plan::{HashAggregate, Plan, PlanColumn};
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
@@ -49,6 +49,7 @@ use crate::exec::{Compiler, ExecNode};
 use crate::expr::{CompiledAggregate, CompiledExpr, HashKey};
 use crate::memory::{MemoryAccount, datum_width, row_width};
 use crate::operators::scan::WorkStealingQueue;
+use crate::provider::ScanAggregate;
 use crate::spill::{SpillDir, read_record, write_record};
 use crate::vector::{Batch, Vector};
 
@@ -1313,11 +1314,148 @@ impl ExecNode for AggregateNode {
     }
 }
 
+/// A one-row node emitting the result of a direct provider aggregate scan.
+struct DirectAggregateNode {
+    schema: Vec<PlanColumn>,
+    types: Vec<u32>,
+    row: Option<Vec<Datum>>,
+    emitted: bool,
+}
+
+impl ExecNode for DirectAggregateNode {
+    fn schema(&self) -> &[PlanColumn] {
+        &self.schema
+    }
+
+    fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
+        if self.emitted {
+            return None;
+        }
+        self.emitted = true;
+        let row = self.row.take().unwrap_or_default();
+        let columns = self
+            .types
+            .iter()
+            .enumerate()
+            .map(|(column, type_oid)| {
+                let value = row.get(column).cloned().unwrap_or(Datum::Null);
+                Vector::try_from_datums(std::slice::from_ref(&value), *type_oid)
+            })
+            .collect::<Result<Vec<_>, _>>();
+        match columns.and_then(|columns| Batch::try_new_with_len(columns, 1)) {
+            Ok(batch) => Some(Ok(batch)),
+            Err(error) => Some(Err(error)),
+        }
+    }
+}
+
+/// Returns whether a compiled aggregate is a plain `count(*)` with no
+/// modifiers.
+fn is_plain_count_star(aggregate: &CompiledAggregate) -> bool {
+    aggregate.kind == AggregateKind::CountStar
+        && !aggregate.distinct
+        && aggregate.filter.is_none()
+        && aggregate.order_by.is_empty()
+}
+
+/// Returns the scanned column for a plain, unmodified `count(col)` or
+/// `sum(col)` whose argument is a bare column reference.
+fn direct_column_arg(aggregate: &CompiledAggregate) -> Option<usize> {
+    if aggregate.distinct
+        || aggregate.filter.is_some()
+        || !aggregate.order_by.is_empty()
+        || aggregate.args.len() != 1
+    {
+        return None;
+    }
+    aggregate.args[0].column_index()
+}
+
+/// Whether a sum argument's type is one the direct scanner accumulates.
+fn is_direct_sum_type(type_oid: u32) -> bool {
+    matches!(
+        type_oid,
+        OID_INT2 | OID_INT4 | OID_INT8 | OID_FLOAT4 | OID_FLOAT8 | OID_NUMERIC
+    )
+}
+
+/// Tries to compile a scalar aggregate as one direct provider scan.
+///
+/// The fast path covers only `count(*)`, `count(col)` and numeric `sum(col)`
+/// over an unfiltered sequential scan, with no `GROUP BY`, `DISTINCT`,
+/// `FILTER` or `ORDER BY` on the aggregate. Every other shape returns `None`
+/// and compiles through the normal vectorized path.
+fn try_compile_direct_scan_aggregate(
+    compiler: &Compiler,
+    node: &HashAggregate,
+) -> Result<Option<Box<dyn ExecNode>>, ExecError> {
+    if !node.group_by.is_empty() || node.aggregates.is_empty() {
+        return Ok(None);
+    }
+    // The aggregate must sit directly on a sequential scan with no scan
+    // filter: a filter is evaluated by the scan node after the cursor returns
+    // and the direct provider call would bypass it.
+    let scan = match &*node.input {
+        Plan::SeqScan(scan) if scan.filter.is_none() => scan,
+        _ => return Ok(None),
+    };
+
+    let layout = compiler.layout_of(&node.input)?;
+    let aggregates = compiler.aggregates(&node.aggregates, &layout)?;
+
+    let mut requests = Vec::with_capacity(aggregates.len());
+    for aggregate in &aggregates {
+        if is_plain_count_star(aggregate) {
+            requests.push(ScanAggregate::CountStar);
+            continue;
+        }
+        let Some(column) = direct_column_arg(aggregate) else {
+            return Ok(None);
+        };
+        match aggregate.kind {
+            AggregateKind::Count => requests.push(ScanAggregate::CountColumn(column)),
+            AggregateKind::Sum => {
+                if !is_direct_sum_type(aggregate.args[0].type_oid()) {
+                    return Ok(None);
+                }
+                requests.push(ScanAggregate::Sum(column));
+            }
+            _ => return Ok(None),
+        }
+    }
+
+    crate::exec::check_cancelled(&compiler.cancel)?;
+    let provider = compiler.provider(scan.relation_oid)?;
+    let values = provider.scan_aggregate(&requests, compiler.batch_size())?;
+
+    // Apply the same result-type coercion as the normal finalization path.
+    let mut row = Vec::with_capacity(values.len());
+    for (mut value, aggregate) in values.into_iter().zip(aggregates.iter()) {
+        if !value.is_null()
+            && aggregate.result_type != OID_INVALID
+            && value.type_oid() != aggregate.result_type
+        {
+            value = cast(&value, aggregate.result_type).map_err(ExecError::Function)?;
+        }
+        row.push(value);
+    }
+
+    Ok(Some(Box::new(DirectAggregateNode {
+        schema: node.schema.clone(),
+        types: node.schema.iter().map(|column| column.type_oid).collect(),
+        row: Some(row),
+        emitted: false,
+    })))
+}
+
 /// Compiles a [`HashAggregate`] into a pull node.
 pub(crate) fn compile(
     compiler: &Compiler,
     node: &HashAggregate,
 ) -> Result<Box<dyn ExecNode>, ExecError> {
+    if let Some(node) = try_compile_direct_scan_aggregate(compiler, node)? {
+        return Ok(node);
+    }
     // Under a memory budget, keep the scan under this aggregate serial: a
     // parallel scan materializes its batches and would exhaust the same budget
     // before the aggregate can spill.
@@ -1402,4 +1540,264 @@ pub(crate) fn compile(
         position: 0,
         batch_size: compiler.batch_size(),
     }))
+}
+
+#[cfg(test)]
+mod direct_scan_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use rusty_catalog::Oid;
+    use rusty_planner::cost::Cost;
+    use rusty_planner::plan::{HashAggregate, NodeStats, Plan, PlanColumn, SeqScan};
+    use rusty_planner::query::{AggregateExpr, Const, ConstValue, Expr, OpKind, Var};
+    use rusty_types::datum::Datum;
+    use rusty_types::oid::{OID_BOOL, OID_INT4, OID_INT8, OID_TEXT};
+
+    use crate::{
+        Batch, ExecError, Executor, InMemoryTable, ScanAggregate, TableCursor, TableProvider,
+    };
+
+    fn relation_oid() -> Oid {
+        Oid::new(16_384)
+    }
+
+    fn stats() -> NodeStats {
+        NodeStats::new(Cost::new(0.0, 1.0), 1.0, 8)
+    }
+
+    fn column(name: &str, type_oid: u32) -> PlanColumn {
+        PlanColumn::new(name, type_oid)
+    }
+
+    fn schema() -> Vec<PlanColumn> {
+        vec![
+            column("id", OID_INT4),
+            column("grp", OID_TEXT),
+            column("value", OID_INT4),
+        ]
+    }
+
+    fn rows() -> Vec<Vec<Datum>> {
+        vec![
+            vec![Datum::Int4(1), Datum::Text("a".into()), Datum::Int4(10)],
+            vec![Datum::Int4(2), Datum::Text("b".into()), Datum::Int4(20)],
+            vec![Datum::Int4(3), Datum::Text("a".into()), Datum::Int4(30)],
+            vec![Datum::Int4(4), Datum::Null, Datum::Null],
+            vec![Datum::Int4(5), Datum::Text("b".into()), Datum::Int4(50)],
+        ]
+    }
+
+    fn var(attno: i16, name: &str, type_oid: u32) -> Expr {
+        Expr::Var(Var {
+            varno: 1,
+            varattno: attno,
+            relation: "r1".into(),
+            name: name.into(),
+            var_type: type_oid,
+            varlevelsup: 0,
+        })
+    }
+
+    fn int_const(value: i32) -> Expr {
+        Expr::Const(Const {
+            value: ConstValue::Number(value.to_string()),
+            const_type: OID_INT4,
+        })
+    }
+
+    fn value_gt_20() -> Expr {
+        Expr::Op {
+            op: OpKind::Gt,
+            left: Box::new(var(3, "value", OID_INT4)),
+            right: Box::new(int_const(20)),
+            result_type: OID_BOOL,
+        }
+    }
+
+    fn seq_scan(filter: Option<Expr>) -> Plan {
+        Plan::SeqScan(SeqScan {
+            rte_index: 1,
+            alias: "t".into(),
+            relation_name: "t".into(),
+            relation_oid: relation_oid(),
+            filter,
+            parallel_aware: false,
+            schema: schema(),
+            stats: stats(),
+        })
+    }
+
+    fn aggregate_expr(
+        name: &str,
+        args: Vec<Expr>,
+        filter: Option<Expr>,
+        star: bool,
+        result_type: u32,
+    ) -> Expr {
+        Expr::Aggregate(AggregateExpr {
+            name: name.into(),
+            args,
+            distinct: false,
+            filter: filter.map(Box::new),
+            order_by: Vec::new(),
+            star,
+            within_group: Vec::new(),
+            result_type,
+        })
+    }
+
+    fn hash_aggregate(
+        input: Plan,
+        group_by: Vec<Expr>,
+        aggregates: Vec<Expr>,
+        output: Vec<PlanColumn>,
+    ) -> Plan {
+        Plan::HashAggregate(HashAggregate {
+            input: Box::new(input),
+            group_by,
+            aggregates,
+            schema: output,
+            stats: stats(),
+        })
+    }
+
+    /// Records direct aggregate scan calls while serving in-memory rows.
+    struct CountingProvider {
+        inner: InMemoryTable,
+        calls: Rc<Cell<usize>>,
+    }
+
+    impl TableProvider for CountingProvider {
+        fn schema(&self) -> Vec<PlanColumn> {
+            self.inner.schema()
+        }
+
+        fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError> {
+            self.inner.scan(batch_size)
+        }
+
+        fn scan_aggregate(
+            &self,
+            aggregates: &[ScanAggregate],
+            batch_size: usize,
+        ) -> Result<Vec<Datum>, ExecError> {
+            self.calls.set(self.calls.get() + 1);
+            self.inner.scan_aggregate(aggregates, batch_size)
+        }
+    }
+
+    fn executor(calls: Rc<Cell<usize>>) -> Executor {
+        let table = InMemoryTable::from_rows(schema(), rows()).unwrap();
+        let mut executor = Executor::new();
+        executor.register_provider(
+            relation_oid(),
+            CountingProvider {
+                inner: table,
+                calls,
+            },
+        );
+        executor
+    }
+
+    fn run(executor: &Executor, plan: &Plan) -> Vec<Vec<Datum>> {
+        let batches = executor.execute(plan).unwrap();
+        batches.iter().flat_map(Batch::rows).collect()
+    }
+
+    #[test]
+    fn scalar_count_sum_uses_one_direct_scan() {
+        let calls = Rc::new(Cell::new(0));
+        let executor = executor(Rc::clone(&calls));
+        let plan = hash_aggregate(
+            seq_scan(None),
+            Vec::new(),
+            vec![
+                aggregate_expr("count", Vec::new(), None, true, OID_INT8),
+                aggregate_expr(
+                    "sum",
+                    vec![var(3, "value", OID_INT4)],
+                    None,
+                    false,
+                    OID_INT8,
+                ),
+            ],
+            vec![column("count", OID_INT8), column("sum", OID_INT8)],
+        );
+        let rows = run(&executor, &plan);
+        assert_eq!(rows, vec![vec![Datum::Int8(5), Datum::Int8(110)]]);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn scalar_count_column_skips_nulls() {
+        let calls = Rc::new(Cell::new(0));
+        let executor = executor(Rc::clone(&calls));
+        let plan = hash_aggregate(
+            seq_scan(None),
+            Vec::new(),
+            vec![aggregate_expr(
+                "count",
+                vec![var(3, "value", OID_INT4)],
+                None,
+                false,
+                OID_INT8,
+            )],
+            vec![column("count", OID_INT8)],
+        );
+        let rows = run(&executor, &plan);
+        assert_eq!(rows, vec![vec![Datum::Int8(4)]]);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn grouped_aggregate_uses_hash_path() {
+        let calls = Rc::new(Cell::new(0));
+        let executor = executor(Rc::clone(&calls));
+        let plan = hash_aggregate(
+            seq_scan(None),
+            vec![var(2, "grp", OID_TEXT)],
+            vec![aggregate_expr("count", Vec::new(), None, true, OID_INT8)],
+            vec![column("grp", OID_TEXT), column("count", OID_INT8)],
+        );
+        let rows = run(&executor, &plan);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn aggregate_filter_falls_back() {
+        let calls = Rc::new(Cell::new(0));
+        let executor = executor(Rc::clone(&calls));
+        let plan = hash_aggregate(
+            seq_scan(None),
+            Vec::new(),
+            vec![aggregate_expr(
+                "sum",
+                vec![var(3, "value", OID_INT4)],
+                Some(value_gt_20()),
+                false,
+                OID_INT8,
+            )],
+            vec![column("sum", OID_INT8)],
+        );
+        let rows = run(&executor, &plan);
+        assert_eq!(rows, vec![vec![Datum::Int8(80)]]);
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn filtered_scan_falls_back() {
+        let calls = Rc::new(Cell::new(0));
+        let executor = executor(Rc::clone(&calls));
+        let plan = hash_aggregate(
+            seq_scan(Some(value_gt_20())),
+            Vec::new(),
+            vec![aggregate_expr("count", Vec::new(), None, true, OID_INT8)],
+            vec![column("count", OID_INT8)],
+        );
+        let rows = run(&executor, &plan);
+        assert_eq!(rows, vec![vec![Datum::Int8(2)]]);
+        assert_eq!(calls.get(), 0);
+    }
 }

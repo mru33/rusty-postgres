@@ -106,7 +106,7 @@ pub use metrics::{AnalyzedPlan, NodeMetrics};
 pub use operators::window::{
     FrameBound, FrameExclusion, FrameMode, WindowExpr, WindowFrame, WindowFunction, WindowSpec,
 };
-pub use provider::{InMemoryTable, TableCursor, TableProvider, TableSink};
+pub use provider::{InMemoryTable, ScanAggregate, TableCursor, TableProvider, TableSink};
 pub use push::{CollectSink, Pipeline, PushSink};
 pub use recursive::RecursiveCte;
 pub use vector::{Batch, Vector};
