@@ -441,40 +441,47 @@ impl Vector {
     /// Entries past the end of `mask` count as `false`.
     #[must_use]
     pub fn filter(&self, mask: &[bool]) -> Self {
-        let indices: Vec<usize> = (0..self.len())
-            .filter(|index| mask.get(*index).copied().unwrap_or(false))
-            .collect();
-        self.take_indices(&indices)
-    }
-
-    /// Keeps only the rows at the given indices.
-    #[must_use]
-    fn take_indices(&self, indices: &[usize]) -> Self {
         match self {
-            Self::Null(_) => Self::Null(indices.len()),
-            Self::Bool(values) => Self::Bool(select_indices(values, indices)),
-            Self::Int2(values) => Self::Int2(select_indices(values, indices)),
-            Self::Int4(values) => Self::Int4(select_indices(values, indices)),
-            Self::Int8(values) => Self::Int8(select_indices(values, indices)),
-            Self::Float4(values) => Self::Float4(select_indices(values, indices)),
-            Self::Float8(values) => Self::Float8(select_indices(values, indices)),
-            Self::Numeric(values) => Self::Numeric(select_indices(values, indices)),
-            Self::Text(values) => Self::Text(select_indices(values, indices)),
-            Self::Bytes(values) => Self::Bytes(select_indices(values, indices)),
-            Self::Datum(values) => Self::Datum(select_indices(values, indices)),
+            Self::Null(_) => Self::Null(count_mask(mask, self.len())),
+            Self::Bool(values) => Self::Bool(filter_slice(values, mask)),
+            Self::Int2(values) => Self::Int2(filter_slice(values, mask)),
+            Self::Int4(values) => Self::Int4(filter_slice(values, mask)),
+            Self::Int8(values) => Self::Int8(filter_slice(values, mask)),
+            Self::Float4(values) => Self::Float4(filter_slice(values, mask)),
+            Self::Float8(values) => Self::Float8(filter_slice(values, mask)),
+            Self::Numeric(values) => Self::Numeric(filter_slice(values, mask)),
+            Self::Text(values) => Self::Text(filter_slice(values, mask)),
+            Self::Bytes(values) => Self::Bytes(filter_slice(values, mask)),
+            Self::Datum(values) => Self::Datum(filter_slice(values, mask)),
             Self::Dictionary { codes, values } => Self::Dictionary {
-                codes: select_indices(codes, indices),
+                codes: filter_slice(codes, mask),
                 values: values.clone(),
             },
         }
     }
+
 }
 
-/// Selects entries of a slice by explicit row indices.
-fn select_indices<T: Clone>(values: &[Option<T>], indices: &[usize]) -> Vec<Option<T>> {
-    let mut out = Vec::with_capacity(indices.len());
-    for &index in indices {
-        out.push(values.get(index).cloned().unwrap_or(None));
+/// Counts `true` entries in `mask` up to `len`.
+fn count_mask(mask: &[bool], len: usize) -> usize {
+    let mut count = 0usize;
+    let limit = len.min(mask.len());
+    for &keep in &mask[..limit] {
+        if keep {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Filters a typed slice by a boolean mask in one pass.
+fn filter_slice<T: Clone>(values: &[Option<T>], mask: &[bool]) -> Vec<Option<T>> {
+    let limit = values.len().min(mask.len());
+    let mut out = Vec::with_capacity(count_mask(mask, values.len()));
+    for index in 0..limit {
+        if mask[index] {
+            out.push(values[index].clone());
+        }
     }
     out
 }
@@ -761,25 +768,20 @@ impl Batch {
     /// Keeps only the rows whose mask entry is `true`.
     #[must_use]
     pub fn filter(&self, mask: &[bool]) -> Self {
-        let indices: Vec<usize> = (0..self.len)
-            .filter(|index| mask.get(*index).copied().unwrap_or(false))
-            .collect();
+        let len = count_mask(mask, self.len);
         let tids = self.tids.as_ref().map(|tids| {
-            let mut out = Vec::with_capacity(indices.len());
-            for &index in &indices {
-                if let Some(&tid) = tids.get(index) {
-                    out.push(tid);
+            let limit = self.len.min(mask.len()).min(tids.len());
+            let mut out = Vec::with_capacity(len);
+            for index in 0..limit {
+                if mask[index] {
+                    out.push(tids[index]);
                 }
             }
             out
         });
         Self {
-            columns: self
-                .columns
-                .iter()
-                .map(|column| column.take_indices(&indices))
-                .collect(),
-            len: indices.len(),
+            columns: self.columns.iter().map(|column| column.filter(mask)).collect(),
+            len,
             tids,
         }
     }
