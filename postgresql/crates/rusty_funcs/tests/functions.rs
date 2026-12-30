@@ -869,6 +869,66 @@ fn cast_rejects_nan_to_integer() {
 }
 
 #[test]
+fn cast_text_float_out_of_range_reports_pg_style_error() {
+    let err = cast(&text("1e309"), OID_FLOAT8).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        "\"1e309\" is out of range for type double precision"
+    );
+
+    let err = cast(&text("-1e309"), OID_FLOAT8).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        "\"-1e309\" is out of range for type double precision"
+    );
+
+    let err = cast(&text("1e-400"), OID_FLOAT8).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        "\"1e-400\" is out of range for type double precision"
+    );
+
+    let err = cast(&text("1e309"), OID_FLOAT4).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        "\"1e309\" is out of range for type real"
+    );
+
+    let err = cast(&text("3.5e38"), OID_FLOAT4).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        "\"3.5e38\" is out of range for type real"
+    );
+
+    let err = cast(&text("1e-46"), OID_FLOAT4).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        "\"1e-46\" is out of range for type real"
+    );
+
+    // Special tokens and true zero remain valid.
+    assert!(matches!(
+        cast(&text("Infinity"), OID_FLOAT8).unwrap(),
+        Datum::Float8(v) if v.is_infinite() && v.is_sign_positive()
+    ));
+    assert!(matches!(
+        cast(&text("  -inf  "), OID_FLOAT4).unwrap(),
+        Datum::Float4(v) if v.is_infinite() && v.is_sign_negative()
+    ));
+    assert_eq!(cast(&text("0e999"), OID_FLOAT8).unwrap(), Datum::Float8(0.0));
+    assert!(matches!(
+        cast(&text("-0.0"), OID_FLOAT4).unwrap(),
+        Datum::Float4(v) if v == 0.0 && v.is_sign_negative()
+    ));
+}
+
+#[test]
 fn cast_text_to_integer() {
     assert_eq!(cast(&text(" 42 "), OID_INT4).unwrap(), Datum::Int4(42));
     let error = cast(&text("abc"), OID_INT4).unwrap_err();
