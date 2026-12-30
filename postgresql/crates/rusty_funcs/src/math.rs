@@ -1596,12 +1596,22 @@ fn atan2_float8(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `sinh(float8)`.
 fn sinh_float8(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Float8(float8_arg(args, 0)?.sinh()))
+    let value = float8_arg(args, 0)?;
+    let result = value.sinh();
+    if result.is_infinite() && !value.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    Ok(Datum::Float8(result))
 }
 
 /// `cosh(float8)`.
 fn cosh_float8(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Float8(float8_arg(args, 0)?.cosh()))
+    let value = float8_arg(args, 0)?;
+    let result = value.cosh();
+    if result.is_infinite() && !value.is_infinite() {
+        return Err(float_range("value out of range: overflow"));
+    }
+    Ok(Datum::Float8(result))
 }
 
 /// `tanh(float8)`.
@@ -1626,14 +1636,8 @@ fn acosh_float8(args: &[Datum]) -> Result<Datum, FuncError> {
 /// `atanh(float8)`.
 fn atanh_float8(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = float8_arg(args, 0)?;
-    if value < -1.0 || value > 1.0 {
+    if value <= -1.0 || value >= 1.0 {
         return Err(float_range("input is out of range"));
-    }
-    if value == 1.0 {
-        return Ok(Datum::Float8(f64::INFINITY));
-    }
-    if value == -1.0 {
-        return Ok(Datum::Float8(f64::NEG_INFINITY));
     }
     Ok(Datum::Float8(value.atanh()))
 }
@@ -2537,4 +2541,39 @@ fn numeric_power_value(base: &Numeric, exponent: &Numeric) -> Result<Numeric, Fu
     let ln_base = ln_numeric_at_scale(base, work_rscale)?;
     let ln_product = ln_base.checked_mul(exponent).map_err(numeric_error)?;
     exp_numeric_at_scale(&ln_product, rscale)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusty_types::datum::Datum;
+
+    use super::{atanh_float8, cosh_float8, sinh_float8};
+
+    #[test]
+    fn atanh_one_is_out_of_range() {
+        let err = atanh_float8(&[Datum::Float8(1.0)]).expect_err("atanh(1)");
+        assert_eq!(err.sqlstate(), "22003");
+        assert_eq!(err.to_string(), "input is out of range");
+    }
+
+    #[test]
+    fn atanh_minus_one_is_out_of_range() {
+        let err = atanh_float8(&[Datum::Float8(-1.0)]).expect_err("atanh(-1)");
+        assert_eq!(err.sqlstate(), "22003");
+        assert_eq!(err.to_string(), "input is out of range");
+    }
+
+    #[test]
+    fn sinh_overflow_reports_out_of_range() {
+        let err = sinh_float8(&[Datum::Float8(1000.0)]).expect_err("sinh overflow");
+        assert_eq!(err.sqlstate(), "22003");
+        assert_eq!(err.to_string(), "value out of range: overflow");
+    }
+
+    #[test]
+    fn cosh_overflow_reports_out_of_range() {
+        let err = cosh_float8(&[Datum::Float8(1000.0)]).expect_err("cosh overflow");
+        assert_eq!(err.sqlstate(), "22003");
+        assert_eq!(err.to_string(), "value out of range: overflow");
+    }
 }
