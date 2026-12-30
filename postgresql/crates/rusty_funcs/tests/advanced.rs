@@ -669,6 +669,72 @@ fn array_fill_builds_arrays() {
 }
 
 #[test]
+fn array_search_functions_use_sql_null_semantics() {
+    let registry = Registry::bootstrap();
+    let array = Datum::Array(vec![
+        Datum::Int4(1),
+        Datum::Null,
+        Datum::Int4(2),
+        Datum::Null,
+    ]);
+
+    // NULL is never equal to NULL in SQL comparisons.
+    assert_eq!(
+        call(&registry, "array_position", &[array.clone(), Datum::Null]),
+        Datum::Null
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "array_position",
+            &[array.clone(), Datum::Null, Datum::Int4(1)]
+        ),
+        Datum::Null
+    );
+    assert_eq!(
+        call(&registry, "array_positions", &[array.clone(), Datum::Null]),
+        Datum::Array(vec![])
+    );
+    assert_eq!(
+        call(&registry, "array_remove", &[array.clone(), Datum::Null]),
+        array
+    );
+    let replaced = Datum::Array(vec![Datum::Int4(1), Datum::Null, Datum::Int4(2)]);
+    assert_eq!(
+        call(
+            &registry,
+            "array_replace",
+            &[replaced.clone(), Datum::Null, Datum::Int4(9)]
+        ),
+        replaced
+    );
+}
+
+#[test]
+fn array_containment_uses_sql_null_semantics() {
+    let registry = Registry::bootstrap();
+    let with_null = Datum::Array(vec![Datum::Int4(1), Datum::Null]);
+    let only_null = Datum::Array(vec![Datum::Null]);
+
+    assert_eq!(
+        call(&registry, "@>", &[with_null.clone(), only_null.clone()]),
+        Datum::Bool(false)
+    );
+    assert_eq!(
+        call(&registry, "<@", &[only_null, with_null.clone()]),
+        Datum::Bool(false)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "&&",
+            &[with_null, Datum::Array(vec![Datum::Null])]
+        ),
+        Datum::Bool(false)
+    );
+}
+
+#[test]
 fn array_fill_rejects_invalid_dimensions() {
     let registry = Registry::bootstrap();
     let err = call_err(

@@ -506,6 +506,13 @@ fn array_cat(args: &[Datum]) -> Result<Datum, FuncError> {
     })
 }
 
+/// Returns true when two datums are considered equal by array search functions.
+///
+/// PostgreSQL uses SQL equality semantics, so `NULL` never matches `NULL`.
+fn array_element_eq(left: &Datum, right: &Datum) -> bool {
+    !left.is_null() && !right.is_null() && left == right
+}
+
 /// `array_position(array, element)`.
 fn array_position(args: &[Datum]) -> Result<Datum, FuncError> {
     if args.first().is_none_or(Datum::is_null) {
@@ -513,7 +520,7 @@ fn array_position(args: &[Datum]) -> Result<Datum, FuncError> {
     }
     let items = array_arg(args, 0)?;
     let target = args.get(1).cloned().unwrap_or(Datum::Null);
-    match items.iter().position(|item| *item == target) {
+    match items.iter().position(|item| array_element_eq(item, &target)) {
         Some(index) => count(index + 1),
         None => Ok(Datum::Null),
     }
@@ -537,7 +544,7 @@ fn array_position_start(args: &[Datum]) -> Result<Datum, FuncError> {
         .iter()
         .enumerate()
         .skip(skip)
-        .find(|(_, item)| **item == target)
+        .find(|(_, item)| array_element_eq(item, &target))
     {
         Some((index, _)) => count(index + 1),
         None => Ok(Datum::Null),
@@ -554,7 +561,7 @@ fn array_remove(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Array(
         items
             .iter()
-            .filter(|item| **item != target)
+            .filter(|item| !array_element_eq(item, &target))
             .cloned()
             .collect(),
     ))
@@ -572,7 +579,7 @@ fn array_replace(args: &[Datum]) -> Result<Datum, FuncError> {
         items
             .iter()
             .map(|item| {
-                if *item == from {
+                if array_element_eq(item, &from) {
                     to.clone()
                 } else {
                     item.clone()
@@ -737,25 +744,25 @@ fn array_pair<'a>(name: &str, args: &'a [Datum]) -> Result<(&'a [Datum], &'a [Da
 /// `array @> array`: contains every element of the right array.
 fn array_contains(args: &[Datum]) -> Result<Datum, FuncError> {
     let (left, right) = array_pair("@>", args)?;
-    Ok(Datum::Bool(
-        right.iter().all(|needle| left.contains(needle)),
-    ))
+    Ok(Datum::Bool(right.iter().all(|needle| {
+        left.iter().any(|item| array_element_eq(item, needle))
+    })))
 }
 
 /// `array <@ array`: is contained by the right array.
 fn array_contained(args: &[Datum]) -> Result<Datum, FuncError> {
     let (left, right) = array_pair("<@", args)?;
-    Ok(Datum::Bool(
-        left.iter().all(|needle| right.contains(needle)),
-    ))
+    Ok(Datum::Bool(left.iter().all(|needle| {
+        right.iter().any(|item| array_element_eq(item, needle))
+    })))
 }
 
 /// `array && array`: shares at least one element.
 fn array_overlaps(args: &[Datum]) -> Result<Datum, FuncError> {
     let (left, right) = array_pair("&&", args)?;
-    Ok(Datum::Bool(
-        left.iter().any(|needle| right.contains(needle)),
-    ))
+    Ok(Datum::Bool(left.iter().any(|needle| {
+        right.iter().any(|item| array_element_eq(item, needle))
+    })))
 }
 
 /// Macro for named array comparison functions.
@@ -938,7 +945,7 @@ fn array_positions(args: &[Datum]) -> Result<Datum, FuncError> {
     let positions: Vec<Datum> = items
         .iter()
         .enumerate()
-        .filter(|(_, item)| **item == target)
+        .filter(|(_, item)| array_element_eq(item, &target))
         .map(|(index, _)| Datum::Int4(index as i32 + 1))
         .collect();
     Ok(Datum::Array(positions))
