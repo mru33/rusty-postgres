@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::async_io::AsyncIo;
@@ -117,12 +117,19 @@ pub struct BufferPoolConfig {
 /// The default is [`Checksums::Off`], which accepts pages produced by callers
 /// that do not maintain the page checksum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
 pub enum Checksums {
     /// Verify checksums on read and refresh them on write.
-    On,
+    On = 1,
     /// Do not touch the checksum field.
     #[default]
-    Off,
+    Off = 0,
+}
+
+impl Checksums {
+    fn from_u8(value: u8) -> Self {
+        if value == 1 { Self::On } else { Self::Off }
+    }
 }
 
 /// How far ahead the buffer pool records read-ahead requests.
@@ -493,7 +500,7 @@ pub struct BufferPool {
     wal: Option<WalWriterHandle>,
     failpoint: Latch<Option<Arc<dyn Failpoint>>>,
     last_checkpoint: Latch<Option<Checkpoint>>,
-    checksums: Latch<Checksums>,
+    checksums: AtomicU8,
     codec: Latch<Option<PageCodec>>,
     prefetch_policy: Latch<PrefetchPolicy>,
     prefetch_depth: Latch<usize>,
@@ -568,7 +575,7 @@ impl BufferPool {
             wal: None,
             failpoint: Latch::new(None),
             last_checkpoint: Latch::new(None),
-            checksums: Latch::new(Checksums::Off),
+            checksums: AtomicU8::new(Checksums::Off as u8),
             codec: Latch::new(None),
             prefetch_policy: Latch::new(PrefetchPolicy::Off),
             prefetch_depth: Latch::new(0),
@@ -592,13 +599,13 @@ impl BufferPool {
 
     /// Selects whether pages are checksum-verified.
     pub fn set_checksums(&self, checksums: Checksums) {
-        *self.checksums.write() = checksums;
+        self.checksums.store(checksums as u8, Ordering::Relaxed);
     }
 
     /// Returns the checksum policy.
     #[must_use]
     pub fn checksums(&self) -> Checksums {
-        *self.checksums.read()
+        Checksums::from_u8(self.checksums.load(Ordering::Relaxed))
     }
 
     /// Installs or clears the optional page compression hook.
@@ -827,7 +834,7 @@ impl BufferPool {
         F: FnOnce(BufferTag) -> Result<Page, StorageError>,
     {
         let shard = self.shard_for(tag);
-        let checksums = *self.checksums.read();
+        let checksums = self.checksums();
         {
             let mut inner = self.lock_shard(shard);
             if let Some(&index) = inner.index.get(&tag) {
@@ -945,7 +952,7 @@ impl BufferPool {
         F: FnOnce(BufferTag) -> Result<Page, StorageError>,
     {
         let shard = self.shard_for(tag);
-        let checksums = *self.checksums.read();
+        let checksums = self.checksums();
         {
             let mut inner = self.lock_shard(shard);
             if let Some(&index) = inner.index.get(&tag) {
@@ -1139,7 +1146,7 @@ impl BufferPool {
     /// every buffer in the tag's shard is pinned.
     pub fn write(&self, tag: BufferTag, page: Page) -> Result<BufferId, StorageError> {
         let mut page = page;
-        let checksums = *self.checksums.read();
+        let checksums = self.checksums();
         if checksums == Checksums::On {
             page.update_checksum();
         }
@@ -1303,7 +1310,7 @@ impl BufferPool {
     /// decompression or a bad checksum.
     pub fn page(&self, id: BufferId) -> Result<Page, StorageError> {
         let codec = *self.codec.read();
-        let checksums = *self.checksums.read();
+        let checksums = self.checksums();
         let inner = self.buffer(id)?;
         let slot = &inner.slots[id.slot];
         let page = match &slot.compressed {
