@@ -237,7 +237,9 @@ impl ExecNode for ScanNode {
                                     } else if mask.all_false {
                                         continue;
                                     } else {
-                                        batch.with_tids(tids).filter(&mask.bits)
+                                        batch
+                                            .with_tids(tids)
+                                            .filter_with_kept(&mask.bits, mask.kept)
                                     }
                                 }
                                 Err(error) => return Some(Err(error)),
