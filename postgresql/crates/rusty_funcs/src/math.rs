@@ -750,7 +750,8 @@ fn lcm_i64(left: i64, right: i64) -> Result<i64, FuncError> {
     let gcd = i64::try_from(gcd).map_err(|_| FuncError::Overflow)?;
     (left / gcd)
         .checked_mul(right)
-        .map(i64::abs)
+        .ok_or(FuncError::Overflow)?
+        .checked_abs()
         .ok_or(FuncError::Overflow)
 }
 
