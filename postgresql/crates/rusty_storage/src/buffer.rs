@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::async_io::AsyncIo;
@@ -100,6 +100,25 @@ impl BufferStats {
         self.misses += other.misses;
         self.evictions += other.evictions;
         self.writes += other.writes;
+    }
+}
+
+#[derive(Debug, Default)]
+struct AtomicBufferStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+    writes: AtomicU64,
+}
+
+impl AtomicBufferStats {
+    fn snapshot(&self) -> BufferStats {
+        BufferStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            writes: self.writes.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -324,7 +343,7 @@ struct BufferSlot {
     tag: Option<BufferTag>,
     page: Page,
     compressed: Option<Vec<u8>>,
-    usage_count: u32,
+    usage_count: AtomicU32,
     pin_count: AtomicU32,
     dirty: bool,
     lsn: u64,
@@ -372,7 +391,7 @@ struct ShardInner {
     index: HashMap<BufferTag, usize, TagBuildHasher>,
     clock_hand: usize,
     writeback: VecDeque<WritebackEntry>,
-    stats: BufferStats,
+    stats: AtomicBufferStats,
 }
 
 impl ShardInner {
@@ -382,7 +401,7 @@ impl ShardInner {
                 tag: None,
                 page: Page::new(),
                 compressed: None,
-                usage_count: 0,
+                usage_count: AtomicU32::new(0),
                 pin_count: AtomicU32::new(0),
                 dirty: false,
                 lsn: 0,
@@ -394,7 +413,7 @@ impl ShardInner {
             index: HashMap::with_hasher(TagBuildHasher::default()),
             clock_hand: 0,
             writeback: VecDeque::new(),
-            stats: BufferStats::default(),
+            stats: AtomicBufferStats::default(),
         }
     }
 
@@ -413,8 +432,9 @@ impl ShardInner {
             if slot.pin_count.load(Ordering::SeqCst) > 0 {
                 continue;
             }
-            if slot.usage_count > 0 {
-                slot.usage_count -= 1;
+            let usage = slot.usage_count.load(Ordering::Relaxed);
+            if usage > 0 {
+                slot.usage_count.store(usage - 1, Ordering::Relaxed);
                 continue;
             }
             let evicted = slot.tag.take();
@@ -432,7 +452,7 @@ impl ShardInner {
                 if let Some((page, lsn)) = dirty_page {
                     self.writeback.push_back(WritebackEntry { tag, page, lsn });
                 }
-                self.stats.evictions += 1;
+                self.stats.evictions.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(index);
         }
@@ -813,7 +833,7 @@ impl BufferPool {
     pub fn stats(&self) -> BufferStats {
         let mut total = BufferStats::default();
         for shard in &self.shards {
-            total.add(shard.inner.read().stats);
+            total.add(shard.inner.read().stats.snapshot());
         }
         total
     }
@@ -864,9 +884,10 @@ impl BufferPool {
         let shard = self.shard_for(tag);
         let checksums = self.checksums();
         {
-            let mut inner = self.lock_shard(shard);
+            // Fast hit path: shared latch allows concurrent readers.
+            let inner = self.shards[shard].inner.read();
             if let Some(&index) = inner.index.get(&tag) {
-                let slot = &mut inner.slots[index];
+                let slot = &inner.slots[index];
                 if checksums == Checksums::On && !slot.page.verify_checksum() {
                     return Err(StorageError::Corrupt(format!(
                         "buffer {index} failed its page checksum"
@@ -884,15 +905,15 @@ impl BufferPool {
                     }
                     None => slot.page.clone(),
                 };
-                slot.usage_count = USAGE_MAX;
-                inner.stats.hits += 1;
+                slot.usage_count.store(USAGE_MAX, Ordering::Relaxed);
+                inner.stats.hits.fetch_add(1, Ordering::Relaxed);
                 drop(inner);
                 if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
                     self.note_prefetch(tag);
                 }
                 return Ok(page);
             }
-            inner.stats.misses += 1;
+            inner.stats.misses.fetch_add(1, Ordering::Relaxed);
         }
 
         let page = loader(tag)?;
@@ -926,8 +947,8 @@ impl BufferPool {
                         None => slot.page.clone(),
                     }
                 };
-                inner.slots[index].usage_count = USAGE_MAX;
-                inner.stats.hits += 1;
+                inner.slots[index].usage_count.store(USAGE_MAX, Ordering::Relaxed);
+                inner.stats.hits.fetch_add(1, Ordering::Relaxed);
                 drop(inner);
                 if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
                     self.note_prefetch(tag);
@@ -941,7 +962,7 @@ impl BufferPool {
                         slot.tag = Some(tag);
                         slot.page = page.clone();
                         slot.compressed = compressed;
-                        slot.usage_count = USAGE_MAX;
+                        slot.usage_count.store(USAGE_MAX, Ordering::Relaxed);
                         slot.pin_count.store(0, Ordering::SeqCst);
                         slot.dirty = false;
                         slot.lsn = lsn;
@@ -977,16 +998,18 @@ impl BufferPool {
         let shard = self.shard_for(tag);
         let checksums = self.checksums();
         {
-            let mut inner = self.lock_shard(shard);
+            // Fast hit path: shared latch allows concurrent readers.
+            let inner = self.shards[shard].inner.read();
             if let Some(&index) = inner.index.get(&tag) {
                 if checksums == Checksums::On && !inner.slots[index].page.verify_checksum() {
                     return Err(StorageError::Corrupt(format!(
                         "buffer {index} failed its page checksum"
                     )));
                 }
-                inner.slots[index].usage_count = USAGE_MAX;
-                inner.slots[index].pin_count.fetch_add(1, Ordering::SeqCst);
-                inner.stats.hits += 1;
+                let slot = &inner.slots[index];
+                slot.usage_count.store(USAGE_MAX, Ordering::Relaxed);
+                slot.pin_count.fetch_add(1, Ordering::SeqCst);
+                inner.stats.hits.fetch_add(1, Ordering::Relaxed);
                 let id = BufferId::new(shard, index);
                 drop(inner);
                 if record_prefetch {
@@ -994,7 +1017,7 @@ impl BufferPool {
                 }
                 return Ok(id);
             }
-            inner.stats.misses += 1;
+            inner.stats.misses.fetch_add(1, Ordering::Relaxed);
         }
 
         let page = loader(tag)?;
@@ -1010,27 +1033,30 @@ impl BufferPool {
         };
         let lsn = page.lsn();
 
-        let mut inner = self.lock_shard(shard);
-        if let Some(&index) = inner.index.get(&tag) {
-            inner.slots[index].usage_count = USAGE_MAX;
-            inner.slots[index].pin_count.fetch_add(1, Ordering::SeqCst);
-            inner.stats.hits += 1;
-            let id = BufferId::new(shard, index);
-            drop(inner);
-            if record_prefetch {
-                self.note_prefetch(tag);
+        {
+            let inner = self.lock_shard(shard);
+            if let Some(&index) = inner.index.get(&tag) {
+                let slot = &inner.slots[index];
+                slot.usage_count.store(USAGE_MAX, Ordering::Relaxed);
+                slot.pin_count.fetch_add(1, Ordering::SeqCst);
+                inner.stats.hits.fetch_add(1, Ordering::Relaxed);
+                let id = BufferId::new(shard, index);
+                drop(inner);
+                if record_prefetch {
+                    self.note_prefetch(tag);
+                }
+                return Ok(id);
             }
-            return Ok(id);
         }
-        drop(inner);
 
         let deadline = Instant::now() + BUFFER_WAIT_TIMEOUT;
         loop {
             let mut inner = self.lock_shard(shard);
             if let Some(&index) = inner.index.get(&tag) {
-                inner.slots[index].usage_count = USAGE_MAX;
-                inner.slots[index].pin_count.fetch_add(1, Ordering::SeqCst);
-                inner.stats.hits += 1;
+                let slot = &inner.slots[index];
+                slot.usage_count.store(USAGE_MAX, Ordering::Relaxed);
+                slot.pin_count.fetch_add(1, Ordering::SeqCst);
+                inner.stats.hits.fetch_add(1, Ordering::Relaxed);
                 let id = BufferId::new(shard, index);
                 drop(inner);
                 if record_prefetch {
@@ -1045,7 +1071,7 @@ impl BufferPool {
                         slot.tag = Some(tag);
                         slot.page = page;
                         slot.compressed = compressed;
-                        slot.usage_count = USAGE_MAX;
+                        slot.usage_count.store(USAGE_MAX, Ordering::Relaxed);
                         slot.pin_count.store(1, Ordering::SeqCst);
                         slot.dirty = false;
                         slot.lsn = lsn;
@@ -1179,7 +1205,7 @@ impl BufferPool {
         };
         let shard = self.shard_for(tag);
         let page_lsn = page.lsn();
-        self.lock_shard(shard).stats.writes += 1;
+        self.lock_shard(shard).stats.writes.fetch_add(1, Ordering::Relaxed);
         let deadline = Instant::now() + BUFFER_WAIT_TIMEOUT;
         loop {
             let mut inner = self.lock_shard(shard);
@@ -1188,7 +1214,7 @@ impl BufferPool {
                 slot.page = page;
                 slot.compressed = compressed;
                 slot.dirty = true;
-                slot.usage_count = USAGE_MAX;
+                slot.usage_count.store(USAGE_MAX, Ordering::Relaxed);
                 slot.pin_count.fetch_add(1, Ordering::SeqCst);
                 slot.lsn = page_lsn;
                 slot.version = slot.version.wrapping_add(1);
@@ -1201,7 +1227,7 @@ impl BufferPool {
                         slot.tag = Some(tag);
                         slot.page = page;
                         slot.compressed = compressed;
-                        slot.usage_count = USAGE_MAX;
+                        slot.usage_count.store(USAGE_MAX, Ordering::Relaxed);
                         slot.pin_count.store(1, Ordering::SeqCst);
                         slot.dirty = true;
                         slot.lsn = page_lsn;
@@ -1244,7 +1270,7 @@ impl BufferPool {
         if slot.page.lsn() < lsn {
             slot.page.set_lsn(lsn);
         }
-        slot.usage_count = USAGE_MAX;
+        slot.usage_count.store(USAGE_MAX, Ordering::Relaxed);
         slot.version = slot.version.wrapping_add(1);
         Ok(BufferId::new(shard, index))
     }
@@ -1296,7 +1322,7 @@ impl BufferPool {
     /// Returns [`StorageError::Corrupt`] for an out-of-range id.
     pub fn usage_count(&self, id: BufferId) -> Result<u32, StorageError> {
         let inner = self.buffer(id)?;
-        Ok(inner.slots[id.slot].usage_count)
+        Ok(inner.slots[id.slot].usage_count.load(Ordering::Relaxed))
     }
 
     /// Returns whether a buffer is dirty.
