@@ -44,9 +44,9 @@ use crate::store::{PageCompression, PageStore, fork_path};
 use crate::toast::{ToastRelation, ToastStats};
 use crate::tuple::{
     HINT_XMAX_ABORTED, HINT_XMAX_COMMITTED, HINT_XMIN_ABORTED, HINT_XMIN_COMMITTED,
-    INVALID_CTID_BLOCK, decode_header, decode_values, decode_values_with,
-    encode_tuple_with_checksums, external_ids, overwrite_ctid, overwrite_header, set_hint_bits,
-    tuple_ctid,
+    INVALID_CTID_BLOCK, decode_header, decode_header_and_count, decode_values_count,
+    decode_values_with_count, encode_tuple_with_checksums, external_ids, overwrite_ctid,
+    overwrite_header, set_hint_bits, tuple_ctid,
 };
 use crate::vm::{VisibilityMap, VisibilitySnapshot};
 use crate::wal::{HEAP_RMID, HeapRecord, apply_record_to_page};
@@ -1708,11 +1708,15 @@ impl HeapTable {
                     found
                 }
                 _ => {
-                    let bytes = page.get_item(index)?;
-                    let header = decode_header(bytes)?;
+                    let start = usize::from(id.offset());
+                    let end = start + usize::from(id.length());
+                    let bytes = page.as_bytes().get(start..end).ok_or_else(|| {
+                        HeapError::Corrupt(format!("item {index} is outside the page"))
+                    })?;
+                    let (header, attr_count) = decode_header_and_count(bytes)?;
                     counters.tuples_scanned += 1;
                     if header.visibility(snapshot, clog, current_xid) == Visibility::Visible {
-                        let values = self.decode_tuple_values(bytes)?;
+                        let values = self.decode_tuple_values_count(bytes, attr_count)?;
                         Some(ScanTuple {
                             tid: Tid::new(
                                 block,
@@ -2575,14 +2579,18 @@ impl HeapTable {
         Ok(hidden)
     }
 
-    fn decode_tuple_values(&self, bytes: &[u8]) -> Result<Vec<Datum>, HeapError> {
-        match decode_values(bytes) {
+    fn decode_tuple_values_count(
+        &self,
+        bytes: &[u8],
+        attr_count: u16,
+    ) -> Result<Vec<Datum>, HeapError> {
+        match decode_values_count(bytes, attr_count) {
             Ok(values) => Ok(values),
             Err(HeapError::Corrupt(msg))
                 if msg.contains("external value but no toast relation was given") =>
             {
                 let toast = lock(&self.toast);
-                decode_values_with(bytes, &*toast)
+                decode_values_with_count(bytes, attr_count, &*toast)
             }
             Err(err) => Err(err),
         }
@@ -2599,8 +2607,8 @@ impl HeapTable {
             return Ok(None);
         }
         let bytes = page.get_item(index)?;
-        let header = decode_header(bytes)?;
-        let values = self.decode_tuple_values(bytes)?;
+        let (header, attr_count) = decode_header_and_count(bytes)?;
+        let values = self.decode_tuple_values_count(bytes, attr_count)?;
         Ok(Some(ScanTuple {
             tid: Tid::new(
                 block,
@@ -2625,11 +2633,11 @@ impl HeapTable {
             return Ok(None);
         }
         let bytes = page.get_item(index)?;
-        let header = decode_header(bytes)?;
+        let (header, attr_count) = decode_header_and_count(bytes)?;
         if header.visibility(snapshot, clog, current_xid) != Visibility::Visible {
             return Ok(None);
         }
-        let values = self.decode_tuple_values(bytes)?;
+        let values = self.decode_tuple_values_count(bytes, attr_count)?;
         Ok(Some(ScanTuple {
             tid: Tid::new(
                 block,

@@ -767,6 +767,37 @@ pub fn decode_header(bytes: &[u8]) -> Result<HeapTupleHeader, HeapError> {
     decode_header_fields(bytes)
 }
 
+/// Decodes the MVCC header and validated attribute count of an encoded tuple.
+///
+/// This validates the fixed header once and is useful when the caller will
+/// also decode values, avoiding a second validation pass.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed headers and
+/// [`HeapError::TooLarge`] when the stored length exceeds [`MAX_TUPLE_SIZE`].
+pub fn decode_header_and_count(bytes: &[u8]) -> Result<(HeapTupleHeader, u16), HeapError> {
+    let attr_count = validate_fixed(bytes)?;
+    let header = decode_header_fields(bytes)?;
+    Ok((header, attr_count))
+}
+
+/// Decodes attribute values from a tuple whose fixed header has already been
+/// validated, resolving out-of-line values through `toast`.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed data, [`HeapError::TooLarge`]
+/// for an oversized tuple or value, [`HeapError::UnsupportedType`] for an
+/// unknown type OID, and whatever `toast` reports when fetching a value fails.
+pub fn decode_values_with_count(
+    bytes: &[u8],
+    attr_count: u16,
+    toast: &dyn ToastReader,
+) -> Result<Vec<Datum>, HeapError> {
+    decode_values_body(bytes, usize::from(attr_count), toast)
+}
+
 /// Returns `true` when any non-null attribute is stored out of line.
 ///
 /// This only validates the tuple header and descriptors, not the attribute
@@ -896,6 +927,19 @@ pub fn decode_values_with(
     decode_values_body(bytes, attr_count, toast)
 }
 
+/// Decodes only the attribute values of a tuple whose fixed header was already
+/// validated and that contains no out-of-line values.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed data (including an out-of-line
+/// value, which needs [`decode_values_with_count`]), [`HeapError::TooLarge`]
+/// for an oversized tuple and [`HeapError::UnsupportedType`] for an unknown
+/// type OID.
+pub fn decode_values_count(bytes: &[u8], attr_count: u16) -> Result<Vec<Datum>, HeapError> {
+    decode_values_with_count(bytes, attr_count, &NoToastReader)
+}
+
 fn decode_values_body(
     bytes: &[u8],
     attr_count: usize,
@@ -958,7 +1002,8 @@ fn decode_values_body(
             None
         };
 
-        let value = if external {
+        let mut owned: Option<Vec<u8>> = None;
+        let value: &[u8] = if external {
             if length != EXTERNAL_POINTER_SIZE {
                 return Err(corrupt(format!(
                     "external attribute pointer has {length} bytes, expected {EXTERNAL_POINTER_SIZE}"
@@ -974,20 +1019,22 @@ fn decode_values_body(
             if fetched.len() != total_len as usize {
                 return Err(corrupt("toast reader returned the wrong number of bytes"));
             }
-            compression.decompress(&fetched)?
+            owned = Some(compression.decompress(&fetched)?);
+            owned.as_deref().unwrap_or(&[])
         } else if compressed {
-            Compression::Lz4.decompress(payload)?
+            owned = Some(Compression::Lz4.decompress(payload)?);
+            owned.as_deref().unwrap_or(&[])
         } else {
-            payload.to_vec()
+            payload
         };
         if let Some(expected) = stored_checksum
-            && crc32c(&value) != expected
+            && crc32c(value) != expected
         {
             return Err(corrupt(format!(
                 "attribute {index} checksum mismatch: stored {expected:#010X}"
             )));
         }
-        values.push(decode_datum(type_oid, &value)?);
+        values.push(decode_datum(type_oid, value)?);
     }
     Ok(values)
 }
