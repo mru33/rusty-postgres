@@ -12,6 +12,7 @@
 use crate::checksum::{page_checksum16, verify_page_checksum};
 use crate::error::StorageError;
 use std::fmt;
+use std::sync::Arc;
 
 /// Size of a storage page in bytes (PostgreSQL's `BLCKSZ`).
 pub const PAGE_SIZE: usize = 8192;
@@ -195,7 +196,7 @@ impl fmt::Debug for PageCodec {
 /// A fixed-size 8 KiB page of storage.
 #[derive(Clone)]
 pub struct Page {
-    data: Box<[u8; PAGE_SIZE]>,
+    data: Arc<[u8; PAGE_SIZE]>,
 }
 
 impl Page {
@@ -205,7 +206,7 @@ impl Page {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            data: Box::new([0u8; PAGE_SIZE]),
+            data: Arc::new([0u8; PAGE_SIZE]),
         }
     }
 
@@ -219,9 +220,9 @@ impl Page {
         if bytes.len() != PAGE_SIZE {
             return Err(StorageError::InvalidPage);
         }
-        let mut page = Self::new();
-        page.data.copy_from_slice(bytes);
-        Ok(page)
+        let mut data = [0u8; PAGE_SIZE];
+        data.copy_from_slice(bytes);
+        Ok(Self { data: Arc::new(data) })
     }
 
     /// Returns the whole page as a byte array.
@@ -232,7 +233,12 @@ impl Page {
 
     /// Returns the whole page as a mutable byte array.
     pub fn as_bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
-        &mut self.data
+        Arc::make_mut(&mut self.data)
+    }
+
+    #[inline]
+    fn data_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
+        Arc::make_mut(&mut self.data)
     }
 
     /// Resets the page to an empty, initialised state.
@@ -240,7 +246,7 @@ impl Page {
     /// `pd_lower` is set just past the header, `pd_upper` and `pd_special` to
     /// the end of the page, and `pd_pagesize_version` to [`PAGE_SIZE_VERSION`].
     pub fn init(&mut self) {
-        self.data.fill(0);
+        self.data_mut().fill(0);
         self.set_lower(PAGE_HEADER_SIZE as u16);
         self.set_upper(PAGE_SIZE as u16);
         self.set_special(PAGE_SIZE as u16);
@@ -252,7 +258,7 @@ impl Page {
     }
 
     fn set_u16(&mut self, offset: usize, value: u16) {
-        self.data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        self.data_mut()[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     fn get_u32(&self, offset: usize) -> u32 {
@@ -265,7 +271,7 @@ impl Page {
     }
 
     fn set_u32(&mut self, offset: usize, value: u32) {
-        self.data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        self.data_mut()[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     fn get_u64(&self, offset: usize) -> u64 {
@@ -275,7 +281,7 @@ impl Page {
     }
 
     fn set_u64(&mut self, offset: usize, value: u64) {
-        self.data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        self.data_mut()[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
 
     /// Returns the log sequence number (`pd_lsn`).
@@ -450,7 +456,7 @@ impl Page {
 
     fn write_item_id(&mut self, index: usize, id: ItemId) {
         let offset = PAGE_HEADER_SIZE + index * ITEM_ID_SIZE;
-        self.data[offset..offset + ITEM_ID_SIZE].copy_from_slice(&id.raw().to_le_bytes());
+        self.data_mut()[offset..offset + ITEM_ID_SIZE].copy_from_slice(&id.raw().to_le_bytes());
     }
 
     /// Returns the payload referenced by the line pointer at `index`.
@@ -516,8 +522,11 @@ impl Page {
         }
         let index = self.item_count();
         let id = ItemId::encode(new_upper as u16, data.len() as u16, flags)?;
-        self.data[new_upper..new_upper + data.len()].copy_from_slice(data);
-        self.data[new_upper + data.len()..new_upper + aligned].fill(0);
+        {
+            let page = self.data_mut();
+            page[new_upper..new_upper + data.len()].copy_from_slice(data);
+            page[new_upper + data.len()..new_upper + aligned].fill(0);
+        }
         self.write_item_id(index, id);
         self.set_lower((lower + ITEM_ID_SIZE) as u16);
         self.set_upper(new_upper as u16);
