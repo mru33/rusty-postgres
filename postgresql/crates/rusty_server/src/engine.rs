@@ -3001,7 +3001,23 @@ fn heap_block_from_raw_tid(raw: u64) -> u32 {
 struct IndexStorage {
     entry: IndexEntry,
     backing: IndexBacking,
-    rows: Vec<IndexRow>,
+    /// Index entries in stable insertion order.
+    ///
+    /// Deletion tombstones the slot (`None`) instead of shifting the vector so
+    /// the relative order of surviving entries is unchanged; ordered index
+    /// scans rely on that order. Tombstones are reclaimed by
+    /// [`IndexStorage::compact_rows`] once they dominate the vector.
+    rows: Vec<Option<IndexRow>>,
+    /// Number of tombstoned (`None`) slots in `rows` awaiting compaction.
+    deleted_slots: usize,
+    /// Reverse map from tuple identifier to its slot in `rows`.
+    ///
+    /// Tuple identifiers are unique within one index image: every heap or
+    /// columnar tuple version gets a fresh identifier and each version contributes
+    /// at most one entry to a given index. The map lets deletion locate the row
+    /// without a linear scan. Slot positions stay stable until compaction, which
+    /// rebuilds this map.
+    tid_pos: HashMap<u64, usize>,
     tid_xmin: HashMap<u64, TransactionId>,
     /// Equality lookup by encoded key bytes, preserving insertion order.
     eq_lookup: HashMap<Vec<u8>, Vec<(u64, TransactionId)>>,
@@ -3009,6 +3025,9 @@ struct IndexStorage {
     column_names: Vec<String>,
     is_columnar: bool,
 }
+
+/// Tombstone count that must accumulate before an index image is compacted.
+const INDEX_COMPACT_MIN_TOMBSTONES: usize = 64;
 
 impl IndexStorage {
     fn key_bytes(key: &[Datum]) -> Vec<u8> {
@@ -3084,16 +3103,18 @@ impl IndexStorage {
             .or_default()
             .push((tid, xmin));
         self.tid_xmin.insert(tid, xmin);
-        self.rows.push(IndexRow { key, tid, xmin });
+        let position = self.rows.len();
+        self.rows.push(Some(IndexRow { key, tid, xmin }));
+        self.tid_pos.insert(tid, position);
         Ok(())
     }
 
     fn delete(&mut self, key: &[Datum], tid: u64) -> Result<(), DbError> {
+        let key_bytes = Self::key_bytes(key);
         match &mut self.backing {
             IndexBacking::BTree(btree) => {
-                let bytes = Self::key_bytes(key);
                 btree
-                    .delete(&bytes, rusty_index::Tid::new(tid))
+                    .delete(&key_bytes, rusty_index::Tid::new(tid))
                     .map_err(index_error)?;
             }
             IndexBacking::Brin(_) => {}
@@ -3110,24 +3131,84 @@ impl IndexStorage {
                 }
             }
         }
-        if let Some(position) = self
-            .rows
-            .iter()
-            .position(|row| row.key == key && row.tid == tid)
-        {
-            self.rows.remove(position);
+        self.remove_row_entry(key, tid);
+        let mut remove_key = false;
+        if let Some(entries) = self.eq_lookup.get_mut(&key_bytes) {
+            if let Some(position) = entries
+                .iter()
+                .position(|(entry_tid, _)| *entry_tid == tid)
+            {
+                entries.swap_remove(position);
+            }
+            remove_key = entries.is_empty();
         }
-        if let Some(entries) = self.eq_lookup.get_mut(&Self::key_bytes(key)) {
-            if let Some(pos) = entries.iter().position(|(entry_tid, _)| *entry_tid == tid) {
-                entries.remove(pos);
-            }
-            if entries.is_empty() {
-                let key_bytes = Self::key_bytes(key);
-                self.eq_lookup.remove(&key_bytes);
-            }
+        if remove_key {
+            self.eq_lookup.remove(&key_bytes);
         }
         self.tid_xmin.remove(&tid);
         Ok(())
+    }
+
+    /// Removes the `(key, tid)` row image from `rows`, keeping `tid_pos`
+    /// aligned with the surviving entries.
+    ///
+    /// The reverse map locates the entry in constant time and the slot is
+    /// tombstoned in place, so survivor order is unchanged. A linear scan stays
+    /// only as a fallback for a missing or stale map position, preserving the
+    /// exact `(key, tid)` matching of the previous implementation.
+    fn remove_row_entry(&mut self, key: &[Datum], tid: u64) {
+        if let Some(position) = self.tid_pos.get(&tid).copied() {
+            if self.rows.get(position).is_some_and(|slot| {
+                slot.as_ref()
+                    .is_some_and(|row| row.tid == tid && row.key == key)
+            }) {
+                self.tombstone_row(position);
+                return;
+            }
+        }
+        if let Some(position) = self.rows.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|row| row.tid == tid && row.key == key)
+        }) {
+            self.tombstone_row(position);
+        }
+    }
+
+    /// Tombstones the row slot at `position` and drops its reverse-map entry.
+    fn tombstone_row(&mut self, position: usize) {
+        if let Some(row) = self.rows[position].take() {
+            self.tid_pos.remove(&row.tid);
+            self.deleted_slots += 1;
+            self.compact_rows_if_needed();
+        }
+    }
+
+    /// Compacts away tombstoned slots once they make up at least half of the
+    /// vector and have accumulated past the minimum threshold.
+    ///
+    /// Compaction preserves the relative order of surviving entries and
+    /// rebuilds the position map. Its linear cost is amortized over the
+    /// deletions that accumulated the tombstones.
+    fn compact_rows_if_needed(&mut self) {
+        if self.deleted_slots < INDEX_COMPACT_MIN_TOMBSTONES
+            || self.deleted_slots * 2 < self.rows.len()
+        {
+            return;
+        }
+        self.compact_rows();
+    }
+
+    /// Drops every tombstoned slot, preserving survivor order, and rebuilds
+    /// the reverse position map.
+    fn compact_rows(&mut self) {
+        self.rows.retain(Option::is_some);
+        self.tid_pos.clear();
+        for (position, slot) in self.rows.iter().enumerate() {
+            if let Some(row) = slot {
+                self.tid_pos.insert(row.tid, position);
+            }
+        }
+        self.deleted_slots = 0;
     }
 
     /// Removes the entry matching `key` whose tuple identifier belongs to
@@ -3144,12 +3225,20 @@ impl IndexStorage {
         candidate_tids: &[u64],
         fallback_tid: u64,
     ) -> Result<(), DbError> {
-        let anchored_tid = self
-            .rows
-            .iter()
-            .find(|row| row.key == key && candidate_tids.contains(&row.tid))
-            .map(|row| row.tid)
-            .unwrap_or(fallback_tid);
+        let mut anchored_tid = fallback_tid;
+        for candidate in candidate_tids {
+            if let Some(position) = self.tid_pos.get(candidate).copied() {
+                if self
+                    .rows
+                    .get(position)
+                    .and_then(|slot| slot.as_ref())
+                    .is_some_and(|row| row.key == key)
+                {
+                    anchored_tid = *candidate;
+                    break;
+                }
+            }
+        }
         self.delete(key, anchored_tid)
     }
 
@@ -3259,6 +3348,8 @@ impl IndexStorage {
             entry,
             backing,
             rows: Vec::new(),
+            deleted_slots: 0,
+            tid_pos: HashMap::new(),
             tid_xmin: HashMap::new(),
             eq_lookup: HashMap::new(),
             key_specs,
@@ -5336,7 +5427,7 @@ impl IndexProvider for ServerIndexProvider {
                 .indexes
                 .get(&self.oid.value())
                 .ok_or_else(|| ExecError::Plan(format!("index {} is not open", self.oid.value())))?;
-            for row in &index.rows {
+            for row in index.rows.iter().flatten() {
                 if row.xmin != store.xid && snapshot.xid_in_progress(row.xmin) {
                     continue;
                 }
@@ -13169,7 +13260,7 @@ impl EngineInner {
             }
             let key = index_key(&storage, &values)?;
             if create.unique {
-                for existing in &storage.rows {
+                for existing in storage.rows.iter().flatten() {
                     if existing.key == key
                         && self.clog.get_status(existing.xmin) != TransactionStatus::Aborted
                     {
@@ -13612,8 +13703,10 @@ impl EngineInner {
                     fastupdate,
                 )?;
                 index.rows.clear();
-            index.tid_xmin.clear();
-            index.eq_lookup.clear();
+                index.deleted_slots = 0;
+                index.tid_pos.clear();
+                index.tid_xmin.clear();
+                index.eq_lookup.clear();
             }
         }
 
@@ -13855,7 +13948,19 @@ impl EngineInner {
                     if let IndexBacking::Gin { index: gin, .. } = &mut index.backing {
                         gin.vacuum(&dead).map_err(index_error)?;
                     }
-                    index.rows.retain(|row| !dead.contains(&row.tid));
+                    let mut vacuumed = 0;
+                    for slot in &mut index.rows {
+                        if let Some(row) = slot {
+                            if dead.contains(&row.tid) {
+                                *slot = None;
+                                vacuumed += 1;
+                            }
+                        }
+                    }
+                    index.deleted_slots += vacuumed;
+                    if index.deleted_slots > 0 {
+                        index.compact_rows();
+                    }
                 }
             }
             AccessMethod::Columnar => {
@@ -17066,6 +17171,8 @@ impl EngineInner {
                 fastupdate,
             )?;
             index.rows.clear();
+            index.deleted_slots = 0;
+            index.tid_pos.clear();
             index.tid_xmin.clear();
             index.eq_lookup.clear();
             for (values, tid, xmin) in &rows {
@@ -17074,7 +17181,7 @@ impl EngineInner {
                 }
                 let key = index_key(&index, values)?;
                 if index.entry.unique
-                    && index.rows.iter().any(|existing| {
+                    && index.rows.iter().flatten().any(|existing| {
                         existing.key == key
                             && self.clog.get_status(existing.xmin) != TransactionStatus::Aborted
                     })
@@ -25393,21 +25500,26 @@ impl EngineInner {
                     xmin: TransactionId::INVALID,
                 });
             }
-            index.rows = rebuilt;
+            index.rows = rebuilt.into_iter().map(Some).collect();
+            index.deleted_slots = 0;
             index.eq_lookup.clear();
             index.tid_xmin.clear();
-            for row in &index.rows {
+            index.tid_pos.clear();
+            for (position, slot) in index.rows.iter().enumerate() {
+                let Some(row) = slot else { continue };
                 index
                     .eq_lookup
                     .entry(IndexStorage::key_bytes(&row.key))
                     .or_default()
                     .push((row.tid, row.xmin));
                 index.tid_xmin.insert(row.tid, row.xmin);
+                index.tid_pos.insert(row.tid, position);
             }
             if matches!(index.backing, IndexBacking::Brin(_)) {
                 let mut brin_entries: Vec<(u32, Option<Vec<u8>>)> = index
                     .rows
                     .iter()
+                    .flatten()
                     .map(|row| {
                         let encoded =
                             if row.key.first().is_none_or(|value| value.is_null()) {
@@ -25585,6 +25697,8 @@ impl EngineInner {
             )?;
             let rows = self.relation_rows_for_index(index.entry.relation, snapshot, xid)?;
             index.rows.clear();
+            index.deleted_slots = 0;
+            index.tid_pos.clear();
             index.tid_xmin.clear();
             index.eq_lookup.clear();
             for (values, tid, xmin) in rows {
@@ -25593,7 +25707,7 @@ impl EngineInner {
                 }
                 let key = index_key(&index, &values)?;
                 if index.entry.unique
-                    && index.rows.iter().any(|existing| {
+                    && index.rows.iter().flatten().any(|existing| {
                         existing.key == key
                             && self.clog.get_status(existing.xmin) != TransactionStatus::Aborted
                     })
@@ -38731,5 +38845,281 @@ mod plan_cache_tests {
         }
         assert_eq!(inner.plan_cache_len(), PLAN_CACHE_MAX_ENTRIES);
         let _ = fs::remove_dir_all(directory);
+    }
+}
+
+#[cfg(test)]
+mod index_delete_map_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    const ROWS: u64 = 500;
+    const TID_BASE: u64 = 50_000;
+
+    fn temp_index_dir() -> PathBuf {
+        let suffix = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "rusty_index_delete_{}_{}_{}",
+            std::process::id(),
+            suffix,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("temp index dir");
+        directory
+    }
+
+    fn open_storage(directory: &Path, unique: bool) -> IndexStorage {
+        let entry = IndexEntry::new(
+            Oid::new(9100),
+            "delete_map_idx",
+            Oid::new(1),
+            Oid::new(2),
+            rusty_catalog::BTREE_AM,
+        )
+        .expect("index entry")
+        .with_columns(vec![1])
+        .with_unique(unique);
+        let path = directory.join("index.bin");
+        let backing = IndexBacking::BTree(BTreeIndex::create(&path, unique).expect("btree create"));
+        IndexStorage::from_entry(entry, backing, &Catalog::new())
+    }
+
+    fn key_for(i: u64) -> Vec<Datum> {
+        // Many rows share a key so the per-key eq_lookup vectors also churn.
+        vec![Datum::Int4((i % 17) as i32)]
+    }
+
+    fn tid_for(i: u64) -> u64 {
+        TID_BASE + i
+    }
+
+    fn populate(index: &mut IndexStorage) {
+        for i in 0..ROWS {
+            index
+                .insert(key_for(i), tid_for(i), TransactionId::from_u32(9))
+                .expect("insert index row");
+        }
+    }
+
+    fn assert_invariants(index: &IndexStorage, expected: &HashSet<u64>) {
+        let live = index.rows.iter().flatten().count();
+        assert_eq!(live, expected.len(), "live rows length");
+        assert_eq!(index.tid_pos.len(), live, "tid_pos length");
+        assert_eq!(index.tid_xmin.len(), live, "tid_xmin length");
+        assert!(index.deleted_slots <= index.rows.len());
+
+        for (position, slot) in index.rows.iter().enumerate() {
+            let Some(row) = slot else { continue };
+            assert_eq!(
+                index.tid_pos.get(&row.tid),
+                Some(&position),
+                "tid_pos position for tid {}",
+                row.tid
+            );
+            assert_eq!(
+                index.tid_xmin.get(&row.tid),
+                Some(&row.xmin),
+                "tid_xmin for tid {}",
+                row.tid
+            );
+        }
+
+        let positioned: HashSet<u64> = index.tid_pos.keys().copied().collect();
+        assert_eq!(positioned, *expected, "tid_pos key set");
+        let xmin_tids: HashSet<u64> = index.tid_xmin.keys().copied().collect();
+        assert_eq!(xmin_tids, *expected, "tid_xmin key set");
+
+        let mut eq_tids: Vec<u64> = Vec::with_capacity(expected.len());
+        for (key_bytes, entries) in &index.eq_lookup {
+            assert!(!entries.is_empty(), "empty eq_lookup vector retained");
+            for (tid, xmin) in entries {
+                eq_tids.push(*tid);
+                let position = *index
+                    .tid_pos
+                    .get(tid)
+                    .unwrap_or_else(|| panic!("eq entry tid {tid} missing from rows"));
+                let row = index.rows[position]
+                    .as_ref()
+                    .expect("tid_pos slot is live");
+                assert_eq!(
+                    &IndexStorage::key_bytes(&row.key),
+                    key_bytes,
+                    "eq key mismatch for tid {tid}"
+                );
+                assert_eq!(xmin, &row.xmin, "eq xmin mismatch for tid {tid}");
+            }
+        }
+        eq_tids.sort_unstable();
+        let mut expected_sorted: Vec<u64> = expected.iter().copied().collect();
+        expected_sorted.sort_unstable();
+        assert_eq!(eq_tids, expected_sorted, "eq_lookup tid multiset");
+    }
+
+    fn assert_empty(index: &IndexStorage) {
+        assert_eq!(index.rows.iter().flatten().count(), 0);
+        assert!(index.rows.iter().all(Option::is_none));
+        assert!(index.tid_pos.is_empty());
+        assert!(index.tid_xmin.is_empty());
+        assert!(index.eq_lookup.is_empty());
+    }
+
+    fn full_set() -> HashSet<u64> {
+        (0..ROWS).map(tid_for).collect()
+    }
+
+    fn run_delete_order(order: Vec<u64>) {
+        let directory = temp_index_dir();
+        let mut index = open_storage(&directory, false);
+        populate(&mut index);
+        let mut alive = full_set();
+        assert_invariants(&index, &alive);
+
+        for i in order {
+            index
+                .delete(&key_for(i), tid_for(i))
+                .expect("delete index row");
+            assert!(alive.remove(&tid_for(i)));
+            assert_invariants(&index, &alive);
+        }
+
+        assert_empty(&index);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn delete_forward_keeps_every_map_consistent() {
+        run_delete_order((0..ROWS).collect());
+    }
+
+    #[test]
+    fn delete_reverse_keeps_every_map_consistent() {
+        run_delete_order((0..ROWS).rev().collect());
+    }
+
+    #[test]
+    fn delete_alternating_keeps_every_map_consistent() {
+        let mut order: Vec<u64> = (0..ROWS).filter(|i| i % 2 == 0).collect();
+        order.extend((0..ROWS).filter(|i| i % 2 == 1));
+        run_delete_order(order);
+    }
+
+    #[test]
+    fn delete_by_permuted_pk_ranges_keeps_every_map_consistent() {
+        let mut starts: Vec<u64> = (0..ROWS).step_by(37).collect();
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        for i in (1..starts.len()).rev() {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let j = ((seed >> 33) as usize) % (i + 1);
+            starts.swap(i, j);
+        }
+        let mut order = Vec::with_capacity(ROWS as usize);
+        for start in starts {
+            let end = (start + 37).min(ROWS);
+            order.extend(start..end);
+        }
+        assert_eq!(order.len(), ROWS as usize);
+        run_delete_order(order);
+    }
+
+    #[test]
+    fn anchored_fallback_and_redundant_deletes_stay_consistent() {
+        let directory = temp_index_dir();
+        let mut index = open_storage(&directory, false);
+        let key = vec![Datum::Int4(7)];
+        for i in 0..4u64 {
+            index
+                .insert(key.clone(), 700 + i, TransactionId::from_u32(3))
+                .expect("insert");
+        }
+        let mut alive: HashSet<u64> = [700, 701, 702, 703].into_iter().collect();
+        assert_invariants(&index, &alive);
+
+        // The first candidate that owns a matching entry is removed.
+        index
+            .delete_anchored(&key, &[900, 702, 701], 999)
+            .expect("anchored delete");
+        assert!(alive.remove(&702));
+        assert_invariants(&index, &alive);
+
+        // No candidate matches: the fallback tid owns the entry.
+        index
+            .delete_anchored(&key, &[900, 901], 700)
+            .expect("fallback delete");
+        assert!(alive.remove(&700));
+        assert_invariants(&index, &alive);
+
+        // A candidate anchor wins over the fallback.
+        index
+            .delete_anchored(&key, &[701], 703)
+            .expect("anchor delete");
+        assert!(alive.remove(&701));
+        assert_invariants(&index, &alive);
+
+        // Deleting an already-gone tid is a no-op across every structure.
+        index.delete(&key, 701).expect("redundant delete");
+        assert_invariants(&index, &alive);
+
+        index.delete(&key, 703).expect("last delete");
+        assert_empty(&index);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn tombstoned_deletes_preserve_order_and_compact() {
+        let directory = temp_index_dir();
+        let mut index = open_storage(&directory, false);
+        populate(&mut index);
+
+        let first_key = index.rows[0].as_ref().unwrap().key.clone();
+        let first_tid = tid_for(0);
+        index.delete(&first_key, first_tid).expect("delete first");
+
+        // The deleted slot is tombstoned in place and every survivor keeps its
+        // original slot and relative order.
+        assert!(index.rows[0].is_none());
+        assert_eq!(index.rows[1].as_ref().unwrap().tid, tid_for(1));
+        assert_eq!(index.tid_pos[&tid_for(1)], 1);
+        assert!(!index.tid_pos.contains_key(&first_tid));
+        assert_eq!(index.rows.len(), ROWS as usize);
+
+        let alive: HashSet<u64> = (1..ROWS).map(tid_for).collect();
+        assert_invariants(&index, &alive);
+
+        // Delete the first 300 rows in order. Tombstones cross the compaction
+        // threshold, so the image is compacted while survivor order is kept.
+        for i in 1..300 {
+            index
+                .delete(&key_for(i), tid_for(i))
+                .expect("delete range");
+        }
+        let alive: HashSet<u64> = (300..ROWS).map(tid_for).collect();
+        assert_invariants(&index, &alive);
+        let ordered: Vec<u64> = index
+            .rows
+            .iter()
+            .flatten()
+            .map(|row| row.tid)
+            .collect();
+        let expected: Vec<u64> = (300..ROWS).map(tid_for).collect();
+        assert_eq!(ordered, expected, "survivor order after compaction");
+        // The invariant check above already proves every tid maps to its exact
+        // (gap-aware) slot position after the compaction rebuild.
+
+        for i in 300..ROWS {
+            index
+                .delete(&key_for(i), tid_for(i))
+                .expect("delete rest");
+        }
+        assert_empty(&index);
+        let _ = fs::remove_dir_all(&directory);
     }
 }
