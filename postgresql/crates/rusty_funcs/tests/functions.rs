@@ -607,6 +607,18 @@ fn text_substring_rejects_negative_length() {
         &[text("abcdef"), Datum::Int4(1), Datum::Int4(-1)],
     );
     assert_eq!(error.to_string(), "negative substring length not allowed");
+    assert_eq!(error.sqlstate(), "22011");
+
+    let substr_error = call_err(
+        &registry,
+        "substr",
+        &[text("abcdef"), Datum::Int4(1), Datum::Int4(-1)],
+    );
+    assert_eq!(
+        substr_error.to_string(),
+        "negative substring length not allowed"
+    );
+    assert_eq!(substr_error.sqlstate(), "22011");
 }
 
 #[test]

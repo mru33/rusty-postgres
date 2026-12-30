@@ -1255,20 +1255,61 @@ where
     })
 }
 
+fn is_float_infinity_literal(text: &str) -> bool {
+    matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "infinity" | "+infinity" | "-infinity" | "inf" | "+inf" | "-inf"
+    )
+}
+
+fn is_nonzero_float_literal(text: &str) -> bool {
+    let trimmed = text.trim();
+    let without_sign = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    let mantissa = without_sign
+        .split_once(['e', 'E'])
+        .map_or(without_sign, |(mantissa, _)| mantissa);
+    mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'))
+}
+
 /// Parses a float4 value.
 fn parse_float4(text: &str) -> Result<Datum, TypeIoError> {
-    text.trim()
-        .parse::<f32>()
-        .map(Datum::Float4)
-        .map_err(|_| invalid_for(OID_FLOAT4, text))
+    let trimmed = text.trim();
+    let value: f32 = trimmed
+        .parse()
+        .map_err(|_| invalid_for(OID_FLOAT4, text))?;
+    if value.is_infinite() && !is_float_infinity_literal(trimmed) {
+        return Err(TypeIoError::out_of_range(format!(
+            "{trimmed:?} is out of range for type real"
+        )));
+    }
+    if value == 0.0 && is_nonzero_float_literal(trimmed) {
+        return Err(TypeIoError::out_of_range(format!(
+            "{trimmed:?} is out of range for type real"
+        )));
+    }
+    Ok(Datum::Float4(value))
 }
 
 /// Parses a float8 value.
 fn parse_float8(text: &str) -> Result<Datum, TypeIoError> {
-    text.trim()
-        .parse::<f64>()
-        .map(Datum::Float8)
-        .map_err(|_| invalid_for(OID_FLOAT8, text))
+    let trimmed = text.trim();
+    let value: f64 = trimmed
+        .parse()
+        .map_err(|_| invalid_for(OID_FLOAT8, text))?;
+    if value.is_infinite() && !is_float_infinity_literal(trimmed) {
+        return Err(TypeIoError::out_of_range(format!(
+            "{trimmed:?} is out of range for type double precision"
+        )));
+    }
+    if value == 0.0 && is_nonzero_float_literal(trimmed) {
+        return Err(TypeIoError::out_of_range(format!(
+            "{trimmed:?} is out of range for type double precision"
+        )));
+    }
+    Ok(Datum::Float8(value))
 }
 
 /// Parses PostgreSQL bytea text (hex or escape format).

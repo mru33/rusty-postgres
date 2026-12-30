@@ -516,9 +516,10 @@ fn substring(args: &[Datum]) -> Result<Datum, FuncError> {
     let start = i64::from(int_arg(args, 1)?);
     let length = i64::from(int_arg(args, 2)?);
     if length < 0 {
-        return Err(FuncError::InvalidArgument(
-            "negative substring length not allowed".into(),
-        ));
+        return Err(FuncError::Runtime {
+            sqlstate: "22011",
+            message: "negative substring length not allowed".into(),
+        });
     }
     let (start, length) = if start < 1 {
         (1, length + start - 1)
