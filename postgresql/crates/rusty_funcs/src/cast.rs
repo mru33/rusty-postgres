@@ -855,7 +855,11 @@ fn to_jsonpath(value: &Datum) -> Result<Datum, FuncError> {
         Datum::JsonPath(path) => Ok(Datum::JsonPath(path.clone())),
         Datum::Text(text) => rusty_types::jsonpath::JsonPath::parse(text)
             .map(Datum::JsonPath)
-            .map_err(|error| FuncError::InvalidArgument(error.to_string())),
+            .map_err(|_| {
+                FuncError::InvalidTextRepresentation(format!(
+                    "invalid input syntax for type jsonpath: \"{text}\""
+                ))
+            }),
         other => Err(undefined_cast(other, OID_JSONPATH)),
     }
 }
