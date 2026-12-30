@@ -11,6 +11,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use rusty_funcs::Registry;
 use rusty_mvcc::{Snapshot, TransactionId};
@@ -313,7 +314,7 @@ pub struct InMemoryIndex {
     entries: Vec<IndexEntry>,
     covering: HashMap<Tid, Vec<Datum>>,
     schema: Vec<PlanColumn>,
-    registry: Registry,
+    registry: Rc<Registry>,
 }
 
 impl InMemoryIndex {
@@ -324,7 +325,7 @@ impl InMemoryIndex {
             entries: Vec::new(),
             covering: HashMap::new(),
             schema,
-            registry: Registry::bootstrap(),
+            registry: crate::exec::shared_registry(),
         }
     }
 

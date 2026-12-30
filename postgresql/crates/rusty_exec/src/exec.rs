@@ -205,6 +205,18 @@ impl ExecNode for InstrumentedNode {
     }
 }
 
+thread_local! {
+    static SHARED_REGISTRY: Rc<Registry> = Rc::new(Registry::bootstrap());
+}
+
+/// Returns the immutable built-in function registry shared by every executor
+/// on the current thread. The registry contains only built-in definitions;
+/// session functions use [`UserFunctionProvider`].
+#[must_use]
+pub fn shared_registry() -> Rc<Registry> {
+    SHARED_REGISTRY.with(Rc::clone)
+}
+
 /// A compiled and configured query executor.
 ///
 /// Tables are resolved by relation OID: register a [`TableProvider`] for scans
@@ -236,7 +248,7 @@ impl Executor {
             providers: HashMap::new(),
             sinks: HashMap::new(),
             indexes: HashMap::new(),
-            registry: Rc::new(Registry::bootstrap()),
+            registry: shared_registry(),
             user_functions: None,
             config,
             params: Vec::new(),
