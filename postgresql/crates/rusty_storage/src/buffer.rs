@@ -75,12 +75,19 @@ impl BufferId {
 }
 
 /// Key identifying a cached page: relation id and block number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BufferTag {
     /// Relation identifier.
     pub rel: u32,
     /// Block number within the relation.
     pub block: u32,
+}
+
+impl std::hash::Hash for BufferTag {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64((u64::from(self.rel) << 32) | u64::from(self.block));
+    }
 }
 
 impl BufferTag {
