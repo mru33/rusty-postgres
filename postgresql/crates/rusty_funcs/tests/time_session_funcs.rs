@@ -669,3 +669,60 @@ fn date_trunc_interval_truncates_days_and_time() {
         Datum::Interval(rusty_types::datetime::Interval::new(0, -14, 0))
     );
 }
+
+#[test]
+fn make_time_and_timestamp_round_fractional_seconds() {
+    let registry = Registry::bootstrap();
+
+    let time = call(
+        &registry,
+        "make_time",
+        &[Datum::Int4(8), Datum::Int4(15), Datum::Float8(59.9999995)],
+    );
+    assert_eq!(
+        time,
+        Datum::Time(rusty_types::datetime::Time::from_hms_micro(8, 16, 0, 0).unwrap())
+    );
+
+    let timestamp = call(
+        &registry,
+        "make_timestamp",
+        &[
+            Datum::Int4(2013),
+            Datum::Int4(7),
+            Datum::Int4(15),
+            Datum::Int4(8),
+            Datum::Int4(15),
+            Datum::Float8(59.9999995),
+        ],
+    );
+    assert_eq!(
+        timestamp,
+        Datum::Timestamp(
+            "2013-07-15 08:16:00"
+                .parse::<rusty_types::datetime::Timestamp>()
+                .unwrap()
+        )
+    );
+
+    let rolled = call(
+        &registry,
+        "make_timestamp",
+        &[
+            Datum::Int4(2013),
+            Datum::Int4(7),
+            Datum::Int4(15),
+            Datum::Int4(23),
+            Datum::Int4(59),
+            Datum::Float8(59.9999995),
+        ],
+    );
+    assert_eq!(
+        rolled,
+        Datum::Timestamp(
+            "2013-07-16 00:00:00"
+                .parse::<rusty_types::datetime::Timestamp>()
+                .unwrap()
+        )
+    );
+}
