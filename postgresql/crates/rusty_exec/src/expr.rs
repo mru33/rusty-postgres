@@ -7,6 +7,7 @@
 //! and casts resolve through the [`rusty_funcs`] registry, which also provides
 //! strict-NULL handling and three-valued boolean logic.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::hash::Hash;
 use std::rc::Rc;
@@ -549,6 +550,21 @@ impl CompiledExpr {
         match &self.kind {
             ExprKind::Column(index) => Some(*index),
             _ => None,
+        }
+    }
+
+    /// Evaluates the expression, borrowing a batch column when possible.
+    ///
+    /// This avoids cloning the backing vector for plain column references.
+    pub(crate) fn eval_ref<'a>(&'a self, batch: &'a Batch) -> Result<Cow<'a, Vector>, ExecError> {
+        match &self.kind {
+            ExprKind::Column(index) => batch.column(*index).map(Cow::Borrowed).ok_or_else(|| {
+                ExecError::InvalidBatch(format!(
+                    "expression references column {index} but the batch has {} columns",
+                    batch.width()
+                ))
+            }),
+            _ => self.eval(batch).map(Cow::Owned),
         }
     }
 
