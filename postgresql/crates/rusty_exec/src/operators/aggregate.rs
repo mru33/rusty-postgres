@@ -250,6 +250,64 @@ impl Aggregator {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        // Scalar aggregate fast path: one group, no key hashing.
+        if self.group_expressions.is_empty() {
+            if self.groups.is_empty() {
+                let aggregates = self
+                    .aggregates
+                    .iter()
+                    .map(|aggregate| AggregateSlot {
+                        state: if aggregate.order_by.is_empty() {
+                            AggregateState::init(aggregate.kind)
+                                .with_order_descending(aggregate.order_descending)
+                        } else {
+                            AggregateState::init_ordered(aggregate.kind)
+                                .with_order_descending(aggregate.order_descending)
+                        },
+                        seen: aggregate.distinct.then(HashSet::new),
+                        ordered: (!aggregate.order_by.is_empty()).then(Vec::new),
+                    })
+                    .collect();
+                self.groups.push(GroupState {
+                    values: Vec::new(),
+                    aggregates,
+                });
+                // keep index consistent for completeness
+                self.index.insert(Vec::new(), 0);
+            }
+            let group = 0usize;
+            for row in 0..batch.len() {
+                for aggregate_index in 0..self.aggregates.len() {
+                    if let Some(filter) = &filter_vectors[aggregate_index] {
+                        match filter.get(row).unwrap_or(Datum::Null) {
+                            Datum::Bool(true) => {}
+                            _ => continue,
+                        }
+                    }
+                    let args: Vec<Datum> = argument_vectors[aggregate_index]
+                        .iter()
+                        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+                        .collect();
+                    let slot = &mut self.groups[group].aggregates[aggregate_index];
+                    if let Some(seen) = &mut slot.seen {
+                        if !seen.insert(HashKey::from_row(&args)) {
+                            continue;
+                        }
+                    }
+                    if let Some(ordered) = &mut slot.ordered {
+                        let key = order_vectors[aggregate_index]
+                            .iter()
+                            .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+                            .collect();
+                        ordered.push(OrderedEntry { key, args });
+                    } else {
+                        slot.state.accumulate(&args).map_err(ExecError::Function)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         for row in 0..batch.len() {
             let key: Vec<HashKey> = group_vectors
                 .iter()
