@@ -117,7 +117,7 @@ impl HashJoinNode {
             let key_vectors = self
                 .hash_pairs
                 .iter()
-                .map(|(_, build)| build.eval(&batch))
+                .map(|(_, build)| build.eval_ref(&batch))
                 .collect::<Result<Vec<_>, _>>()?;
             for (index, row) in rows.into_iter().enumerate() {
                 let key: Vec<HashKey> = key_vectors
@@ -490,7 +490,7 @@ impl ParallelHashJoinNode {
             let key_vectors = self
                 .hash_pairs
                 .iter()
-                .map(|(_, build)| build.eval(&batch))
+                .map(|(_, build)| build.eval_ref(&batch))
                 .collect::<Result<Vec<_>, _>>()?;
             for (index, row) in rows.into_iter().enumerate() {
                 let key = key_vectors
@@ -517,7 +517,7 @@ impl ParallelHashJoinNode {
             let key_vectors = self
                 .hash_pairs
                 .iter()
-                .map(|(probe, _)| probe.eval(&batch))
+                .map(|(probe, _)| probe.eval_ref(&batch))
                 .collect::<Result<Vec<_>, _>>()?;
             for (index, row) in rows.into_iter().enumerate() {
                 let key = key_vectors
