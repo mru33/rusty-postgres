@@ -1096,6 +1096,8 @@ fn map_type_error(error: TypeError, type_name: &str, input: &str) -> FuncError {
         TypeError::OutOfRange(_) => {
             if type_name == "interval" {
                 FuncError::DateTimeFieldOutOfRange("interval out of range".into())
+            } else if type_name == "numeric" {
+                FuncError::OutOfRange("value overflows numeric format".into())
             } else {
                 FuncError::DateTimeFieldOutOfRange(format!(
                     "date/time field value out of range: \"{input}\""

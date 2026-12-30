@@ -2,7 +2,9 @@
 
 use rusty_funcs::{FuncError, cast};
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_BOOL, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB, OID_OID};
+use rusty_types::oid::{
+    OID_BOOL, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB, OID_NUMERIC, OID_OID,
+};
 
 fn text(value: &str) -> Datum {
     Datum::Text(value.to_owned())
@@ -107,4 +109,31 @@ fn oid_out_of_range_uses_22003_and_oid_message() {
     let err = cast(&Datum::Int4(-1), OID_OID).unwrap_err();
     assert_eq!(err.sqlstate(), "22003");
     assert_eq!(err.to_string(), "oid out of range");
+}
+
+#[test]
+fn numeric_text_accepts_signed_infinity() {
+    // PostgreSQL accepts +Infinity (and inf spellings) for numeric.
+    let pos = cast(&text("+Infinity"), OID_NUMERIC).unwrap();
+    let pos_inf = cast(&text("Infinity"), OID_NUMERIC).unwrap();
+    assert_eq!(pos, pos_inf);
+
+    let pos = cast(&text("+inf"), OID_NUMERIC).unwrap();
+    assert_eq!(pos, pos_inf);
+
+    let neg = cast(&text("-inf"), OID_NUMERIC).unwrap();
+    let neg_inf = cast(&text("-Infinity"), OID_NUMERIC).unwrap();
+    assert_eq!(neg, neg_inf);
+}
+
+#[test]
+fn numeric_text_out_of_range_uses_22003() {
+    // A numerically out-of-range numeric literal must report
+    // numeric_value_out_of_range (22003), not a datetime field error.
+    let err = cast(&text("1e99999999999999999999"), OID_NUMERIC).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert!(
+        err.to_string().contains("value overflows numeric format"),
+        "{err}"
+    );
 }
