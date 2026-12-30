@@ -625,19 +625,21 @@ fn jsonb_number(text: &str, target: &str) -> Result<Option<String>, FuncError> {
     }
 }
 
-/// Converts a float to numeric, rejecting infinities and NaN.
-fn float_to_numeric(value: f64, rendered: &str) -> Result<Numeric, FuncError> {
+/// Converts a float to numeric, preserving NaN and infinities.
+///
+/// PostgreSQL allows casting float NaN/Infinity to numeric.
+fn float_to_numeric(value: f64, _rendered: &str) -> Result<Numeric, FuncError> {
     if value.is_nan() {
-        return Err(FuncError::InvalidArgument(
-            "cannot convert NaN to numeric".into(),
-        ));
+        return Ok(Numeric::nan());
     }
     if value.is_infinite() {
-        return Err(FuncError::InvalidArgument(
-            "cannot convert infinity to numeric".into(),
-        ));
+        return Ok(if value.is_sign_negative() {
+            Numeric::neg_infinity()
+        } else {
+            Numeric::infinity()
+        });
     }
-    Numeric::parse(rendered).map_err(|_| FuncError::Overflow)
+    Numeric::parse(_rendered).map_err(|_| FuncError::Overflow)
 }
 
 /// Converts a value to `real`.
@@ -694,8 +696,20 @@ fn to_float8(value: &Datum) -> Result<Datum, FuncError> {
     Ok(Datum::Float8(float))
 }
 
-/// Converts a numeric to a float, reporting values too large for `f64`.
+/// Converts a numeric to a float, preserving NaN and infinities.
+///
+/// Finite values that overflow `f64` are reported as out of range.
 fn numeric_to_float(value: &Numeric) -> Result<f64, FuncError> {
+    if value.is_nan() {
+        return Ok(f64::NAN);
+    }
+    if value.is_infinite() {
+        return Ok(if value.to_string().starts_with('-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
     let text = value.to_string();
     let float: f64 = text.parse().map_err(|_| {
         FuncError::InvalidArgument(format!(
