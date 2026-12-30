@@ -429,6 +429,28 @@ fn int2_math_overloads_match_postgres_semantics() {
 }
 
 #[test]
+fn gcd_lcm_min_int_overflow_matches_postgres() {
+    let registry = Registry::bootstrap();
+
+    assert_eq!(
+        call_err(&registry, "gcd", &[Datum::Int4(i32::MIN), Datum::Int4(0)]),
+        FuncError::Overflow
+    );
+    assert_eq!(
+        call_err(&registry, "lcm", &[Datum::Int4(i32::MIN), Datum::Int4(1)]),
+        FuncError::Overflow
+    );
+    assert_eq!(
+        call_err(&registry, "gcd", &[Datum::Int8(i64::MIN), Datum::Int8(0)]),
+        FuncError::Overflow
+    );
+    assert_eq!(
+        call_err(&registry, "lcm", &[Datum::Int8(i64::MIN), Datum::Int8(1)]),
+        FuncError::Overflow
+    );
+}
+
+#[test]
 fn sign_returns_nan_for_float_nan() {
     let registry = Registry::bootstrap();
     match call(&registry, "sign", &[Datum::Float8(f64::NAN)]) {
