@@ -186,11 +186,13 @@ fn empty_and_single_row_semantics() {
 }
 
 #[test]
-fn horizontal_line_r2_is_one() {
+fn horizontal_line_has_null_correlation_and_r2() {
     let rows: [&[Datum]; 2] = [
         &[Datum::Float8(3.0), Datum::Float8(1.0)],
         &[Datum::Float8(3.0), Datum::Float8(2.0)],
     ];
+    // y is constant: slope is 0 and intercept is y, but correlation is
+    // undefined in PostgreSQL because there is no variation in y.
     assert_eq!(
         aggregate(AggregateKind::RegrSlope, &rows),
         Datum::Float8(0.0)
@@ -199,10 +201,7 @@ fn horizontal_line_r2_is_one() {
         aggregate(AggregateKind::RegrIntercept, &rows),
         Datum::Float8(3.0)
     );
-    assert_eq!(
-        aggregate(AggregateKind::RegrR2, &rows),
-        Datum::Float8(1.0)
-    );
+    assert_eq!(aggregate(AggregateKind::RegrR2, &rows), Datum::Null);
 }
 
 #[test]

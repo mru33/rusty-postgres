@@ -1478,14 +1478,10 @@ fn finalize_statistic(
                 (sum_y - sum_x * sxy / sxx) / count
             }
             AggregateKind::RegrR2 => {
-                if sxx == 0.0 {
+                if sxx == 0.0 || syy == 0.0 {
                     return Ok(Datum::Null);
                 }
-                if syy == 0.0 {
-                    1.0
-                } else {
-                    (sxy * sxy) / (sxx * syy)
-                }
+                (sxy * sxy) / (sxx * syy)
             }
             _ => unreachable!(),
         };
@@ -1532,6 +1528,9 @@ fn finalize_statistic(
             }
             let xx = population_variance(&pairs.iter().map(|(_, x)| *x).collect::<Vec<_>>());
             let yy = population_variance(&pairs.iter().map(|(y, _)| *y).collect::<Vec<_>>());
+            if xx == 0.0 || yy == 0.0 {
+                return Ok(Datum::Null);
+            }
             covariance(pairs, false) / (xx.sqrt() * yy.sqrt())
         }
         _ => return Ok(Datum::Null),
