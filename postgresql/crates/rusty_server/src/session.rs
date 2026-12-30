@@ -504,6 +504,24 @@ pub fn run<Stream: Connection + 'static>(
         shared: Arc::clone(&shared),
         pid: backend_pid,
     };
+    let pending_notifications: Arc<Mutex<Vec<Notification>>> = Arc::new(Mutex::new(Vec::new()));
+    let notify_pending = Arc::clone(&pending_notifications);
+    let notify_provider: rusty_funcs::NotifyProvider = Arc::new(move |channel, payload| {
+        notify_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Notification {
+                pid: backend_pid,
+                channel,
+                payload,
+            });
+    });
+    let cancel_state = Arc::clone(&shared);
+    let cancel_backend_provider: rusty_funcs::BackendControl =
+        Arc::new(move |pid| cancel_state.cancel_backend(pid));
+    let terminate_state = Arc::clone(&shared);
+    let terminate_backend_provider: rusty_funcs::BackendControl =
+        Arc::new(move |pid| terminate_state.terminate_backend(pid));
     let mut session = Session {
         engine: shared.engine(),
         shared: Arc::clone(&shared),
@@ -529,13 +547,25 @@ pub fn run<Stream: Connection + 'static>(
         replication: replication_mode,
         replication_streaming: false,
         notifications: shared.notifications(),
-        pending_notifications: Arc::new(Mutex::new(Vec::new())),
+        pending_notifications,
         listening_channels: BTreeSet::new(),
         notify_tx: notification_tx,
         client_addr: info.address.map(|addr| addr.to_string()),
         client_port: info.client_port,
         server_addr: info.server_address.map(|addr| addr.to_string()),
         server_port: info.server_port,
+        prepared_revision: 0,
+        cursors_revision: 0,
+        guc_cache_generation: u64::MAX,
+        settings_cache: Vec::new(),
+        setting_details_cache: Vec::new(),
+        prepared_cache_revision: u64::MAX,
+        prepared_statements_cache: Vec::new(),
+        cursors_cache_revision: u64::MAX,
+        cursors_cache: Vec::new(),
+        notify_provider,
+        cancel_backend_provider,
+        terminate_backend_provider,
     };
 
     loop {
@@ -1242,6 +1272,30 @@ struct Session {
     server_addr: Option<String>,
     /// TCP server port, absent for Unix sockets.
     server_port: Option<i32>,
+    /// Bumped after every change to [`Self::prepared`] or [`Self::sql_prepared`].
+    prepared_revision: u64,
+    /// Bumped after every change to [`Self::cursors`].
+    cursors_revision: u64,
+    /// GUC generation the cached settings snapshots were built for.
+    guc_cache_generation: u64,
+    /// Cached `SessionContext.settings` pairs for the current GUC generation.
+    settings_cache: Vec<(String, String)>,
+    /// Cached `pg_settings` detail rows for the current GUC generation.
+    setting_details_cache: Vec<SettingDetail>,
+    /// Revision the prepared-statement snapshot was built from.
+    prepared_cache_revision: u64,
+    /// Cached `pg_prepared_statements` rows.
+    prepared_statements_cache: Vec<PreparedStatementInfo>,
+    /// Revision the cursor snapshot was built from.
+    cursors_cache_revision: u64,
+    /// Cached `pg_cursors` rows.
+    cursors_cache: Vec<CursorInfo>,
+    /// Stable `pg_notify` callback shared by every statement context.
+    notify_provider: rusty_funcs::NotifyProvider,
+    /// Stable `pg_cancel_backend` callback shared by every statement context.
+    cancel_backend_provider: rusty_funcs::BackendControl,
+    /// Stable `pg_terminate_backend` callback shared by every statement context.
+    terminate_backend_provider: rusty_funcs::BackendControl,
 }
 
 impl Session {
@@ -1381,6 +1435,7 @@ impl Session {
                 match message.target {
                     StatementTarget::Statement => {
                         self.prepared.remove(&message.name);
+                        self.prepared_revision = self.prepared_revision.wrapping_add(1);
                     }
                     StatementTarget::Portal => {
                         self.portals.remove(&message.name);
@@ -1853,6 +1908,7 @@ impl Session {
                         prepare_time: unix_time_seconds(),
                     },
                 );
+                self.prepared_revision = self.prepared_revision.wrapping_add(1);
                 Ok(QueryResult::command("PREPARE"))
             }
             Statement::Execute(execute) => {
@@ -1877,11 +1933,13 @@ impl Session {
                 match &deallocate.target {
                     DeallocateTarget::All => {
                         self.sql_prepared.clear();
+                        self.prepared_revision = self.prepared_revision.wrapping_add(1);
                     }
                     DeallocateTarget::Name(name) => {
                         if self.sql_prepared.remove(&name.value).is_none() {
                             return Err(missing(&name.value));
                         }
+                        self.prepared_revision = self.prepared_revision.wrapping_add(1);
                     }
                 }
                 Ok(QueryResult::command("DEALLOCATE"))
@@ -2127,7 +2185,8 @@ impl Session {
                 let Some(copy) = self.copy_in.take() else {
                     return false;
                 };
-                let result = match &self.engine {
+                let engine = self.engine.clone();
+                let result = match engine {
                     Some(engine) => {
                         let session = self.engine_session_context();
                         engine.copy_from(&mut self.txn, &copy.statement, &copy.data, &session)
@@ -2235,6 +2294,7 @@ impl Session {
                 prepare_time: unix_time_seconds(),
             },
         );
+        self.prepared_revision = self.prepared_revision.wrapping_add(1);
         if name.is_empty() {
             self.portals.remove("");
         }
@@ -2549,6 +2609,7 @@ impl Session {
             }
             let route_to_engine = needs_engine(statement)
                 || (matches!(statement, Statement::Select(_))
+                    && statement_has_function_call(statement)
                     && engine.uses_user_function(statement)?);
             if route_to_engine {
                 let batch_size = self
@@ -2667,6 +2728,8 @@ impl Session {
                 self.prepared.clear();
                 self.portals.clear();
                 self.cursors.clear();
+                self.prepared_revision = self.prepared_revision.wrapping_add(1);
+                self.cursors_revision = self.cursors_revision.wrapping_add(1);
                 self.extended_error = false;
                 self.state.gucs.reset_all(crate::guc::GucSource::Session);
                 if let Some(engine) = self.engine.clone() {
@@ -2783,6 +2846,7 @@ impl Session {
                 creation_time: unix_time_seconds(),
             },
         );
+        self.cursors_revision = self.cursors_revision.wrapping_add(1);
         Ok(QueryResult::command("DECLARE CURSOR"))
     }
 
@@ -2800,8 +2864,10 @@ impl Session {
                         format!("cursor \"{}\" does not exist", name.value),
                     ));
                 }
+                self.cursors_revision = self.cursors_revision.wrapping_add(1);
             } else {
                 self.cursors.clear();
+                self.cursors_revision = self.cursors_revision.wrapping_add(1);
             }
             return Ok(QueryResult::command("CLOSE CURSOR"));
         }
@@ -2955,14 +3021,8 @@ impl Session {
         }
     }
 
-    /// Builds the session snapshot handed to the engine for one statement.
-    fn engine_session_context(&self) -> SessionContext {
-        let search_path = self.state.gucs.get("search_path").unwrap_or("");
-        let pid = self.state.backend_pid;
-        let pending = Arc::clone(&self.pending_notifications);
-        let cancel_shared = Arc::clone(&self.shared);
-        let terminate_shared = Arc::clone(&self.shared);
-        let setting_details = build_setting_details(&self.state.gucs);
+    /// Builds the `pg_prepared_statements` snapshot from both prepared-statement maps.
+    fn build_prepared_statement_infos(&self) -> Vec<PreparedStatementInfo> {
         let mut prepared_statements: Vec<PreparedStatementInfo> = self
             .sql_prepared
             .iter()
@@ -3004,8 +3064,12 @@ impl Session {
             }
         }));
         prepared_statements.sort_by(|left, right| left.name.cmp(&right.name));
-        let cursors = self
-            .cursors
+        prepared_statements
+    }
+
+    /// Builds the `pg_cursors` snapshot from the open-cursor map.
+    fn build_cursor_infos(&self) -> Vec<CursorInfo> {
+        self.cursors
             .iter()
             .map(|(name, cursor)| CursorInfo {
                 name: name.clone(),
@@ -3015,41 +3079,62 @@ impl Session {
                 is_scrollable: cursor.is_scrollable,
                 creation_time: cursor.creation_time,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Builds the session snapshot handed to the engine for one statement.
+    ///
+    /// The GUC-derived settings rows and the prepared-statement/cursor
+    /// snapshots are rebuilt only when their source state changed. Every
+    /// other statement clones the cached snapshots, avoiding the full GUC
+    /// definition scan, type-name rendering and sorting on the hot path.
+    /// The snapshots stay populated even for statements that do not query
+    /// the introspection views because user-defined views and functions can
+    /// read them through the same session context.
+    fn engine_session_context(&mut self) -> SessionContext {
+        let search_path = self.state.gucs.get("search_path").unwrap_or("");
+        let pid = self.state.backend_pid;
+        let guc_generation = self.state.gucs.generation();
+        if self.guc_cache_generation != guc_generation {
+            self.settings_cache = self
+                .state
+                .gucs
+                .settings()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect();
+            self.setting_details_cache = build_setting_details(&self.state.gucs);
+            self.guc_cache_generation = guc_generation;
+        }
+        if self.prepared_cache_revision != self.prepared_revision {
+            let snapshot = self.build_prepared_statement_infos();
+            self.prepared_statements_cache = snapshot;
+            self.prepared_cache_revision = self.prepared_revision;
+        }
+        if self.cursors_cache_revision != self.cursors_revision {
+            let snapshot = self.build_cursor_infos();
+            self.cursors_cache = snapshot;
+            self.cursors_cache_revision = self.cursors_revision;
+        }
         SessionContext {
             user: self.state.effective_user(),
             session_user: self.state.session_user(),
             database: self.state.database.clone(),
             current_schema: first_search_path_schema(search_path),
             backend_pid: pid,
-            settings: self
-                .state
-                .gucs
-                .settings()
-                .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                .collect(),
+            settings: self.settings_cache.clone(),
             listening_channels: self.listening_channels.iter().cloned().collect(),
-            notify: Some(Arc::new(move |channel, payload| {
-                pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(Notification {
-                        pid,
-                        channel,
-                        payload,
-                    });
-            })),
+            notify: Some(Arc::clone(&self.notify_provider)),
             data_directory: self
                 .state
                 .data_dir
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             cancel: Some(Arc::clone(&self.cancel)),
-            cancel_backend: Some(Arc::new(move |pid| cancel_shared.cancel_backend(pid))),
-            terminate_backend: Some(Arc::new(move |pid| terminate_shared.terminate_backend(pid))),
-            setting_details,
-            prepared_statements,
-            cursors,
+            cancel_backend: Some(Arc::clone(&self.cancel_backend_provider)),
+            terminate_backend: Some(Arc::clone(&self.terminate_backend_provider)),
+            setting_details: self.setting_details_cache.clone(),
+            prepared_statements: self.prepared_statements_cache.clone(),
+            cursors: self.cursors_cache.clone(),
             server_addr: self.server_addr.clone(),
             server_port: self.server_port,
             client_addr: self.client_addr.clone(),
@@ -3657,6 +3742,25 @@ fn select_uses_privilege_inquiry(select: &rusty_sql::ast::SelectStmt) -> bool {
             if name.starts_with("has_") && name.ends_with("_privilege") {
                 found = true;
             }
+        }
+        Ok(())
+    });
+    found
+}
+
+/// Whether the statement contains any function-call expression.
+///
+/// The engine's user-function analysis walks the same AST and only inspects
+/// function-call nodes, so a `false` result guarantees that the engine check
+/// would also return `false`; callers can skip its channel round-trip.
+fn statement_has_function_call(statement: &Statement) -> bool {
+    use rusty_sql::ast::ExprKind;
+
+    let mut probe = statement.clone();
+    let mut found = false;
+    let _ = crate::user_functions::walk_statement_mut(&mut probe, &mut |expr| {
+        if matches!(expr.kind, ExprKind::Function(_)) {
+            found = true;
         }
         Ok(())
     });

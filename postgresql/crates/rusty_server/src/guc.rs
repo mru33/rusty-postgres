@@ -1145,6 +1145,8 @@ pub struct GucMap {
     /// Originals of custom parameters touched by `SET LOCAL`; `None` means
     /// the parameter did not exist before.
     custom_local: BTreeMap<String, Option<GucEntry>>,
+    /// Monotonic counter bumped after every successful value or source change.
+    generation: u64,
 }
 
 impl GucMap {
@@ -1168,7 +1170,23 @@ impl GucMap {
             custom: BTreeMap::new(),
             local: BTreeMap::new(),
             custom_local: BTreeMap::new(),
+            generation: 0,
         }
+    }
+
+    /// Returns a version number that changes whenever a parameter value or
+    /// source changes through [`Self::set`], [`Self::set_local`],
+    /// [`Self::reset`], [`Self::reset_all`] or [`Self::end_local_scope`].
+    ///
+    /// Failed mutations and reads do not change the generation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Records that a successful mutation changed the map.
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Normalizes a user-defined parameter name (`class.name`).
@@ -1282,6 +1300,7 @@ impl GucMap {
                             source,
                         },
                     );
+                    self.bump_generation();
                     return Ok(());
                 }
                 return Err(error);
@@ -1301,6 +1320,7 @@ impl GucMap {
             entry.value = value;
             entry.source = source;
         }
+        self.bump_generation();
         Ok(())
     }
 
@@ -1326,6 +1346,7 @@ impl GucMap {
                             source: GucSource::Session,
                         },
                     );
+                    self.bump_generation();
                     return Ok(());
                 }
                 return Err(error);
@@ -1346,6 +1367,7 @@ impl GucMap {
             entry.value = value;
             entry.source = GucSource::Session;
         }
+        self.bump_generation();
         Ok(())
     }
 
@@ -1353,12 +1375,15 @@ impl GucMap {
     ///
     /// Called when a transaction block ends, whether it commits or rolls back.
     pub fn end_local_scope(&mut self) {
+        let mut restored = false;
         for (name, saved) in std::mem::take(&mut self.local) {
             if let Some(entry) = self.entries.get_mut(name) {
                 *entry = saved;
+                restored = true;
             }
         }
         for (name, saved) in std::mem::take(&mut self.custom_local) {
+            restored = true;
             match saved {
                 Some(entry) => {
                     self.custom.insert(name, entry);
@@ -1367,6 +1392,9 @@ impl GucMap {
                     self.custom.remove(&name);
                 }
             }
+        }
+        if restored {
+            self.bump_generation();
         }
     }
 
@@ -1382,6 +1410,7 @@ impl GucMap {
                 if let Some(custom) = Self::custom_name(name) {
                     self.custom_local.remove(&custom);
                     self.custom.remove(&custom);
+                    self.bump_generation();
                     return Ok(());
                 }
                 return Err(error);
@@ -1399,6 +1428,7 @@ impl GucMap {
             entry.value = def.default_value.to_owned();
             entry.source = GucSource::Default;
         }
+        self.bump_generation();
         Ok(())
     }
 
@@ -1414,6 +1444,7 @@ impl GucMap {
         if source == GucSource::Session {
             self.local.clear();
         }
+        self.bump_generation();
     }
 
     /// Iterates over all parameters (known and custom) in name order.
@@ -1841,6 +1872,61 @@ mod tests {
             .unwrap();
         gucs.end_local_scope();
         assert_eq!(gucs.get("application_name"), Some("session"));
+    }
+
+    #[test]
+    fn generation_tracks_every_successful_mutation() {
+        let mut gucs = GucMap::with_defaults();
+        let initial = gucs.generation();
+
+        // Reads do not invalidate cached snapshots.
+        let _ = gucs.get("work_mem");
+        let _ = gucs.settings().count();
+        assert_eq!(gucs.generation(), initial);
+
+        // Failed validation and unknown parameters do not bump either.
+        assert!(
+            gucs.set("work_mem", "not-a-size", GucSource::Session)
+                .is_err()
+        );
+        assert!(
+            gucs.set("not_a_known_guc", "1", GucSource::Session)
+                .is_err()
+        );
+        assert_eq!(gucs.generation(), initial);
+
+        gucs.set("work_mem", "64MB", GucSource::Session).unwrap();
+        let after_set = gucs.generation();
+        assert!(after_set > initial);
+
+        gucs.set_local("work_mem", "128MB").unwrap();
+        let after_local = gucs.generation();
+        assert!(after_local > after_set);
+
+        // Ending a local scope restores the saved value and must invalidate.
+        gucs.end_local_scope();
+        assert!(gucs.generation() > after_local);
+        assert_eq!(gucs.get("work_mem"), Some("65536"));
+
+        gucs.reset("work_mem", GucSource::Session).unwrap();
+        assert!(gucs.generation() > after_local);
+
+        // A no-op local-scope end does not need to invalidate.
+        let before_noop_end = gucs.generation();
+        gucs.end_local_scope();
+        assert_eq!(gucs.generation(), before_noop_end);
+
+        // Custom parameters participate in the same generation.
+        let before_custom = gucs.generation();
+        gucs.set("myapp.setting", "on", GucSource::Session).unwrap();
+        assert!(gucs.generation() > before_custom);
+        gucs.reset("myapp.setting", GucSource::Session).unwrap();
+        assert!(gucs.generation() > before_custom);
+
+        // reset_all always moves the generation.
+        let before_reset_all = gucs.generation();
+        gucs.reset_all(GucSource::Session);
+        assert!(gucs.generation() > before_reset_all);
     }
 
     #[test]
