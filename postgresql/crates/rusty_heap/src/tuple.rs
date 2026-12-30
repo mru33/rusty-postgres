@@ -941,6 +941,249 @@ pub fn decode_values_count(bytes: &[u8], attr_count: u16) -> Result<Vec<Datum>, 
     decode_values_with_count(bytes, attr_count, &NoToastReader)
 }
 
+/// Decodes selected attribute values of a tuple whose fixed header was already
+/// validated and that contains no out-of-line values.
+///
+/// `projection` lists attribute indexes to return, in output order. The tuple
+/// is still walked in physical order so offsets remain correct, but only the
+/// projected attributes are decoded.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed data (including an out-of-line
+/// value, which needs [`decode_values_projected_with_count`]), for an
+/// out-of-range projection index, or for bad payloads, and
+/// [`HeapError::UnsupportedType`] for an unknown type OID.
+pub fn decode_values_projected_count(
+    bytes: &[u8],
+    attr_count: u16,
+    projection: &[usize],
+) -> Result<Vec<Datum>, HeapError> {
+    decode_values_projected_with_count(bytes, attr_count, projection, &NoToastReader)
+}
+
+/// Decodes selected attribute values of a tuple whose fixed header was already
+/// validated, resolving out-of-line values through `toast`.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed data or an out-of-range
+/// projection index, [`HeapError::TooLarge`] for an oversized value,
+/// [`HeapError::UnsupportedType`] for an unknown type OID, and whatever `toast`
+/// reports when fetching a value fails.
+pub fn decode_values_projected_with_count(
+    bytes: &[u8],
+    attr_count: u16,
+    projection: &[usize],
+    toast: &dyn ToastReader,
+) -> Result<Vec<Datum>, HeapError> {
+    decode_values_body_projected(bytes, usize::from(attr_count), projection, toast)
+}
+
+
+fn decode_values_body_projected(
+    bytes: &[u8],
+    attr_count: usize,
+    projection: &[usize],
+    toast: &dyn ToastReader,
+) -> Result<Vec<Datum>, HeapError> {
+    for &index in projection {
+        if index >= attr_count {
+            return Err(corrupt(format!(
+                "projection index {index} is out of range ({attr_count} attributes)"
+            )));
+        }
+    }
+    // Fast path: nothing requested.
+    if projection.is_empty() {
+        // Still validate the tuple structure by walking it.
+        // Fall through with no outputs needed.
+    }
+
+    let bitmap_len = attr_count.div_ceil(8);
+    let descriptors_start = TUPLE_HEADER_SIZE
+        .checked_add(bitmap_len)
+        .ok_or(HeapError::TooLarge)?;
+    let values_start = align_up(
+        descriptors_start
+            .checked_add(
+                attr_count
+                    .checked_mul(DESCRIPTOR_SIZE)
+                    .ok_or(HeapError::TooLarge)?,
+            )
+            .ok_or(HeapError::TooLarge)?,
+    )
+    .ok_or(HeapError::TooLarge)?;
+    if values_start > bytes.len() {
+        return Err(corrupt(
+            "tuple attribute area starts past the end of the tuple",
+        ));
+    }
+
+    let has_checksums = bytes[FLAGS_OFFSET] & TUPLE_FLAG_ATTRIBUTE_CHECKSUMS != 0;
+    let mut out: Vec<Option<Datum>> = vec![None; projection.len()];
+    let mut remaining = projection.len();
+    let mut position = values_start;
+    for index in 0..attr_count {
+        let needed = remaining != 0 && projection.iter().any(|&p| p == index);
+        let descriptor = descriptors_start + index * DESCRIPTOR_SIZE;
+        let type_oid = read_u32(bytes, descriptor)?;
+        let length_field = read_u32(bytes, descriptor + 4)?;
+        let is_null = bytes[TUPLE_HEADER_SIZE + index / 8] & (1 << (index % 8)) != 0;
+        if is_null {
+            if length_field != 0 || type_oid != OID_INVALID {
+                return Err(corrupt("null attribute carries a type OID or length"));
+            }
+            if needed {
+                for (slot, &p) in out.iter_mut().zip(projection.iter()) {
+                    if p == index {
+                        *slot = Some(Datum::Null);
+                        remaining -= 1;
+                    }
+                }
+            }
+            continue;
+        }
+        let external = length_field & EXTERNAL_LENGTH_FLAG != 0;
+        let compressed = length_field & COMPRESSED_LENGTH_FLAG != 0;
+        if external && compressed {
+            return Err(corrupt(
+                "external attribute also carries the inline compression flag",
+            ));
+        }
+        let length =
+            usize::try_from(length_field & LENGTH_MASK).map_err(|_| HeapError::TooLarge)?;
+        position = align_up(position).ok_or(HeapError::TooLarge)?;
+        let end = position.checked_add(length).ok_or(HeapError::TooLarge)?;
+        let payload = bytes
+            .get(position..end)
+            .ok_or_else(|| corrupt("attribute payload runs past the end of the tuple"))?;
+        position = end;
+        let stored_checksum = if has_checksums {
+            let checksum = read_u32(bytes, position)?;
+            position = position.checked_add(4).ok_or(HeapError::TooLarge)?;
+            Some(checksum)
+        } else {
+            None
+        };
+
+        // For unneeded columns, keep structural validation cheap.
+        if !needed {
+            if let Some(expected) = stored_checksum {
+                // Inline uncompressed: verify directly over payload.
+                // Compressed/external: must materialize to verify checksum.
+                if external {
+                    if length != EXTERNAL_POINTER_SIZE {
+                        return Err(corrupt(format!(
+                            "external attribute pointer has {length} bytes, expected {EXTERNAL_POINTER_SIZE}"
+                        )));
+                    }
+                    let toast_id = read_u64(payload, 0)?;
+                    let total_len = read_u32(payload, 8)?;
+                    let compression = Compression::from_tag(payload[12])?;
+                    if total_len as usize > MAX_TUPLE_SIZE {
+                        return Err(HeapError::TooLarge);
+                    }
+                    let fetched = toast.fetch(toast_id, total_len)?;
+                    if fetched.len() != total_len as usize {
+                        return Err(corrupt("toast reader returned the wrong number of bytes"));
+                    }
+                    let value = compression.decompress(&fetched)?;
+                    if crc32c(&value) != expected {
+                        return Err(corrupt(format!(
+                            "attribute {index} checksum mismatch: stored {expected:#010X}"
+                        )));
+                    }
+                } else if compressed {
+                    let value = Compression::Lz4.decompress(payload)?;
+                    if crc32c(&value) != expected {
+                        return Err(corrupt(format!(
+                            "attribute {index} checksum mismatch: stored {expected:#010X}"
+                        )));
+                    }
+                } else if crc32c(payload) != expected {
+                    return Err(corrupt(format!(
+                        "attribute {index} checksum mismatch: stored {expected:#010X}"
+                    )));
+                }
+            } else if external {
+                // Validate pointer shape even if not projected.
+                if length != EXTERNAL_POINTER_SIZE {
+                    return Err(corrupt(format!(
+                        "external attribute pointer has {length} bytes, expected {EXTERNAL_POINTER_SIZE}"
+                    )));
+                }
+                let _toast_id = read_u64(payload, 0)?;
+                let total_len = read_u32(payload, 8)?;
+                let _compression = Compression::from_tag(payload[12])?;
+                if total_len as usize > MAX_TUPLE_SIZE {
+                    return Err(HeapError::TooLarge);
+                }
+            } else if compressed {
+                // Structural validation only; don't decompress.
+            }
+            continue;
+        }
+
+        let mut owned: Option<Vec<u8>> = None;
+        let value: &[u8] = if external {
+            if length != EXTERNAL_POINTER_SIZE {
+                return Err(corrupt(format!(
+                    "external attribute pointer has {length} bytes, expected {EXTERNAL_POINTER_SIZE}"
+                )));
+            }
+            let toast_id = read_u64(payload, 0)?;
+            let total_len = read_u32(payload, 8)?;
+            let compression = Compression::from_tag(payload[12])?;
+            if total_len as usize > MAX_TUPLE_SIZE {
+                return Err(HeapError::TooLarge);
+            }
+            let fetched = toast.fetch(toast_id, total_len)?;
+            if fetched.len() != total_len as usize {
+                return Err(corrupt("toast reader returned the wrong number of bytes"));
+            }
+            owned = Some(compression.decompress(&fetched)?);
+            owned.as_deref().unwrap_or(&[])
+        } else if compressed {
+            owned = Some(Compression::Lz4.decompress(payload)?);
+            owned.as_deref().unwrap_or(&[])
+        } else {
+            payload
+        };
+        if let Some(expected) = stored_checksum
+            && crc32c(value) != expected
+        {
+            return Err(corrupt(format!(
+                "attribute {index} checksum mismatch: stored {expected:#010X}"
+            )));
+        }
+        let decoded = decode_datum(type_oid, value)?;
+        for (slot, &p) in out.iter_mut().zip(projection.iter()) {
+            if p == index {
+                *slot = Some(decoded.clone());
+                remaining -= 1;
+            }
+        }
+    }
+
+    // Any still-None means projection asked for an index >= attr_count, but we
+    // checked up front. A null projected attribute was filled as Some(Null).
+    let mut result = Vec::with_capacity(projection.len());
+    for (slot, &p) in out.into_iter().zip(projection.iter()) {
+        match slot {
+            Some(value) => result.push(value),
+            None => {
+                // This can happen only if the tuple has fewer attrs than
+                // attr_count claimed? Should not happen due to validation.
+                return Err(corrupt(format!(
+                    "projection index {p} was not decoded"
+                )));
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn decode_values_body(
     bytes: &[u8],
     attr_count: usize,
