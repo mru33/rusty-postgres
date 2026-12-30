@@ -698,7 +698,7 @@ fn parse_float_text(text: &str, type_name: &str) -> Result<f64, FuncError> {
     let trimmed = text.trim();
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        "nan" => return Ok(f64::NAN),
+        "nan" | "+nan" | "-nan" => return Ok(f64::NAN),
         "infinity" | "inf" | "+infinity" | "+inf" => return Ok(f64::INFINITY),
         "-infinity" | "-inf" => return Ok(f64::NEG_INFINITY),
         _ => {}

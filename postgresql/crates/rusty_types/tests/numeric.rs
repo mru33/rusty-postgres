@@ -230,6 +230,13 @@ fn nan_and_infinity_parse_display() {
     assert!(num("NaN").is_nan());
     assert!(num("Infinity").is_infinite());
     assert!(num("+Infinity").is_infinite());
+
+    // PostgreSQL accepts signed NaN spellings and normalizes them to NaN.
+    for input in ["+NaN", "-NaN", "+nan", "-nan", "  -NAN  "] {
+        let value = num(input);
+        assert!(value.is_nan(), "expected NaN for {input:?}");
+        assert_eq!(value.to_string(), "NaN", "display for {input:?}");
+    }
 }
 
 #[test]
