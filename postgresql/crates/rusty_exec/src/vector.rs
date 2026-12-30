@@ -441,20 +441,28 @@ impl Vector {
     /// Entries past the end of `mask` count as `false`.
     #[must_use]
     pub fn filter(&self, mask: &[bool]) -> Self {
+        let kept = count_mask(mask, self.len());
+        self.filter_with_kept(mask, kept)
+    }
+
+    /// Keeps only the rows whose mask entry is `true`, using a precomputed
+    /// number of kept rows to avoid recounting the mask.
+    #[must_use]
+    pub(crate) fn filter_with_kept(&self, mask: &[bool], kept: usize) -> Self {
         match self {
-            Self::Null(_) => Self::Null(count_mask(mask, self.len())),
-            Self::Bool(values) => Self::Bool(filter_slice(values, mask)),
-            Self::Int2(values) => Self::Int2(filter_slice(values, mask)),
-            Self::Int4(values) => Self::Int4(filter_slice(values, mask)),
-            Self::Int8(values) => Self::Int8(filter_slice(values, mask)),
-            Self::Float4(values) => Self::Float4(filter_slice(values, mask)),
-            Self::Float8(values) => Self::Float8(filter_slice(values, mask)),
-            Self::Numeric(values) => Self::Numeric(filter_slice(values, mask)),
-            Self::Text(values) => Self::Text(filter_slice(values, mask)),
-            Self::Bytes(values) => Self::Bytes(filter_slice(values, mask)),
-            Self::Datum(values) => Self::Datum(filter_slice(values, mask)),
+            Self::Null(_) => Self::Null(kept),
+            Self::Bool(values) => Self::Bool(filter_slice(values, mask, kept)),
+            Self::Int2(values) => Self::Int2(filter_slice(values, mask, kept)),
+            Self::Int4(values) => Self::Int4(filter_slice(values, mask, kept)),
+            Self::Int8(values) => Self::Int8(filter_slice(values, mask, kept)),
+            Self::Float4(values) => Self::Float4(filter_slice(values, mask, kept)),
+            Self::Float8(values) => Self::Float8(filter_slice(values, mask, kept)),
+            Self::Numeric(values) => Self::Numeric(filter_slice(values, mask, kept)),
+            Self::Text(values) => Self::Text(filter_slice(values, mask, kept)),
+            Self::Bytes(values) => Self::Bytes(filter_slice(values, mask, kept)),
+            Self::Datum(values) => Self::Datum(filter_slice(values, mask, kept)),
             Self::Dictionary { codes, values } => Self::Dictionary {
-                codes: filter_slice(codes, mask),
+                codes: filter_slice(codes, mask, kept),
                 values: values.clone(),
             },
         }
@@ -475,9 +483,9 @@ fn count_mask(mask: &[bool], len: usize) -> usize {
 }
 
 /// Filters a typed slice by a boolean mask in one pass.
-fn filter_slice<T: Clone>(values: &[Option<T>], mask: &[bool]) -> Vec<Option<T>> {
+fn filter_slice<T: Clone>(values: &[Option<T>], mask: &[bool], kept: usize) -> Vec<Option<T>> {
     let limit = values.len().min(mask.len());
-    let mut out = Vec::with_capacity(count_mask(mask, values.len()));
+    let mut out = Vec::with_capacity(kept);
     for index in 0..limit {
         if mask[index] {
             out.push(values[index].clone());
@@ -768,10 +776,10 @@ impl Batch {
     /// Keeps only the rows whose mask entry is `true`.
     #[must_use]
     pub fn filter(&self, mask: &[bool]) -> Self {
-        let len = count_mask(mask, self.len);
+        let kept = count_mask(mask, self.len);
         let tids = self.tids.as_ref().map(|tids| {
             let limit = self.len.min(mask.len()).min(tids.len());
-            let mut out = Vec::with_capacity(len);
+            let mut out = Vec::with_capacity(kept);
             for index in 0..limit {
                 if mask[index] {
                     out.push(tids[index]);
@@ -780,8 +788,12 @@ impl Batch {
             out
         });
         Self {
-            columns: self.columns.iter().map(|column| column.filter(mask)).collect(),
-            len,
+            columns: self
+                .columns
+                .iter()
+                .map(|column| column.filter_with_kept(mask, kept))
+                .collect(),
+            len: kept,
             tids,
         }
     }

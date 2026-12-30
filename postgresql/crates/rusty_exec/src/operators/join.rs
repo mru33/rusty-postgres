@@ -339,10 +339,10 @@ impl HashJoinNode {
         }
 
         for (row, matches) in surviving.iter().enumerate() {
-            let probe_row = batch.row(row).unwrap_or_default();
-            let probe_tid = batch.tid(row).unwrap_or(Tid::INVALID);
             if matches.is_empty() {
                 if preserve_probe {
+                    let probe_row = batch.row(row).unwrap_or_default();
+                    let probe_tid = batch.tid(row).unwrap_or(Tid::INVALID);
                     self.output.push(self.probe_only(probe_row));
                     self.output_tids.push(probe_tid);
                 }
