@@ -2249,14 +2249,14 @@ fn date_bin(args: &[Datum]) -> Result<Datum, FuncError> {
     let source = timestamp_arg(args, 1)?;
     let origin = timestamp_arg(args, 2)?;
     if stride.months != 0 {
-        return Err(FuncError::InvalidArgument(
+        return Err(FuncError::Unsupported(
             "timestamps cannot be binned into intervals containing months or years".into(),
         ));
     }
     let stride_micros =
         i128::from(stride.days) * i128::from(MICROS_PER_DAY) + i128::from(stride.micros);
     if stride_micros <= 0 {
-        return Err(FuncError::InvalidArgument(
+        return Err(FuncError::DateTimeFieldOutOfRange(
             "stride must be greater than zero".into(),
         ));
     }
