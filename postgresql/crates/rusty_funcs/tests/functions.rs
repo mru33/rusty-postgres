@@ -755,16 +755,40 @@ fn text_split_part() {
         ),
         text("b")
     );
-    let err = call_err(
-        &registry,
-        "split_part",
-        &[text("a,b,c"), text(","), Datum::Int4(-1)],
+    // PostgreSQL 14+: negative field counts from the right.
+    assert_eq!(
+        call(
+            &registry,
+            "split_part",
+            &[text("a,b,c"), text(","), Datum::Int4(-1)],
+        ),
+        text("c")
     );
     assert_eq!(
-        err,
-        FuncError::InvalidArgument("field position must be greater than zero".into())
+        call(
+            &registry,
+            "split_part",
+            &[text("abc,def,ghi,jkl"), text(","), Datum::Int4(-2)],
+        ),
+        text("ghi")
     );
-    assert_eq!(err.sqlstate(), "22023");
+    // Empty delimiter: only field 1 or -1 returns the whole string.
+    assert_eq!(
+        call(
+            &registry,
+            "split_part",
+            &[text("abc"), text(""), Datum::Int4(-1)],
+        ),
+        text("abc")
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "split_part",
+            &[text("abc"), text(""), Datum::Int4(2)],
+        ),
+        text("")
+    );
     let err = call_err(
         &registry,
         "split_part",
@@ -772,7 +796,7 @@ fn text_split_part() {
     );
     assert_eq!(
         err,
-        FuncError::InvalidArgument("field position must be greater than zero".into())
+        FuncError::InvalidArgument("field position must not be zero".into())
     );
     assert_eq!(err.sqlstate(), "22023");
     assert_eq!(
@@ -782,6 +806,46 @@ fn text_split_part() {
             &[text("a,b,c"), text(","), Datum::Int4(9)]
         ),
         text("")
+    );
+}
+
+#[test]
+fn text_overlay() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(
+            &registry,
+            "overlay",
+            &[text("Txxxxas"), text("hom"), Datum::Int4(2), Datum::Int4(4)]
+        ),
+        text("Thomas")
+    );
+    // PostgreSQL formula: substring(s from 1 for start-1) || new || substring(s from start+count)
+    // start < 1 reduces the effective removed span rather than clamping the span.
+    assert_eq!(
+        call(
+            &registry,
+            "overlay",
+            &[text("hello"), text("XX"), Datum::Int4(0), Datum::Int4(3)]
+        ),
+        text("XXllo")
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "overlay",
+            &[text("hello"), text("XX"), Datum::Int4(-2), Datum::Int4(5)]
+        ),
+        text("XXllo")
+    );
+    // Omitted count defaults to replacement length in characters.
+    assert_eq!(
+        call(
+            &registry,
+            "overlay",
+            &[text("abcde"), text("XY"), Datum::Int4(2)]
+        ),
+        text("aXYde")
     );
 }
 

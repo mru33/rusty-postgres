@@ -757,19 +757,24 @@ fn split_part(args: &[Datum]) -> Result<Datum, FuncError> {
     let text = text_arg(args, 0)?;
     let delimiter = text_arg(args, 1)?;
     let field = int_arg(args, 2)?;
-    if field < 1 {
+    if field == 0 {
         return Err(FuncError::InvalidArgument(
-            "field position must be greater than zero".into(),
+            "field position must not be zero".into(),
         ));
     }
     if delimiter.is_empty() {
-        return Ok(Datum::Text(if field == 1 {
+        return Ok(Datum::Text(if field == 1 || field == -1 {
             text.to_owned()
         } else {
             String::new()
         }));
     }
-    let part = text.split(delimiter).nth(field as usize - 1).unwrap_or("");
+    let part = if field > 0 {
+        text.split(delimiter).nth(field as usize - 1).unwrap_or("")
+    } else {
+        let index = (i64::from(-field) - 1) as usize;
+        text.rsplit(delimiter).nth(index).unwrap_or("")
+    };
     Ok(Datum::Text(part.to_owned()))
 }
 
@@ -1268,7 +1273,7 @@ fn overlay_with_length(args: &[Datum]) -> Result<Datum, FuncError> {
 fn overlay_impl(args: &[Datum], length: Option<i32>) -> Result<Datum, FuncError> {
     let target = text_arg(args, 0)?;
     let replacement = text_arg(args, 1)?;
-    let start = int_arg(args, 2)?;
+    let start = i64::from(int_arg(args, 2)?);
     if let Some(length) = length {
         if length < 0 {
             return Err(FuncError::Runtime {
@@ -1278,15 +1283,29 @@ fn overlay_impl(args: &[Datum], length: Option<i32>) -> Result<Datum, FuncError>
         }
     }
     let characters: Vec<char> = target.chars().collect();
-    let start = usize::try_from(start.max(1) - 1).unwrap_or(usize::MAX);
-    let start = start.min(characters.len());
-    let span = length
-        .map(|length| usize::try_from(length).unwrap_or(usize::MAX))
-        .unwrap_or_else(|| replacement.chars().count());
-    let end = start.saturating_add(span).min(characters.len());
-    let mut out: String = characters[..start].iter().collect();
+    let replacement_len = i64::try_from(replacement.chars().count()).unwrap_or(i64::MAX);
+    let count = length.map(i64::from).unwrap_or(replacement_len);
+
+    // Follow PostgreSQL semantics:
+    // substring(target from 1 for start - 1) || replacement || substring(target from start + count)
+    let prefix_len = if start > 1 {
+        usize::try_from(start - 1).unwrap_or(usize::MAX)
+    } else {
+        0
+    }
+    .min(characters.len());
+
+    let suffix_start = start.saturating_add(count);
+    let suffix_skip = if suffix_start > 1 {
+        usize::try_from(suffix_start - 1).unwrap_or(usize::MAX)
+    } else {
+        0
+    }
+    .min(characters.len());
+
+    let mut out: String = characters[..prefix_len].iter().collect();
     out.push_str(replacement);
-    out.extend(characters[end..].iter());
+    out.extend(characters[suffix_skip..].iter());
     Ok(Datum::Text(out))
 }
 
