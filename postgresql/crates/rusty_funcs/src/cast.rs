@@ -569,6 +569,7 @@ fn parse_integer_text(text: &str, target: u32) -> Result<i128, FuncError> {
 /// Converts a value to `numeric`.
 fn to_numeric(value: &Datum) -> Result<Datum, FuncError> {
     let numeric = match value {
+        Datum::Bool(value) => Numeric::from_i64(i64::from(*value)),
         Datum::Int2(value) => Numeric::from_i64(i64::from(*value)),
         Datum::Int4(value) => Numeric::from_i64(i64::from(*value)),
         Datum::Int8(value) => Numeric::from_i64(*value),
@@ -627,6 +628,7 @@ fn float_to_numeric(value: f64, rendered: &str) -> Result<Numeric, FuncError> {
 /// Converts a value to `real`.
 fn to_float4(value: &Datum) -> Result<Datum, FuncError> {
     let float = match value {
+        Datum::Bool(value) => if *value { 1.0 } else { 0.0 },
         Datum::Int2(value) => f64::from(*value),
         Datum::Int4(value) => f64::from(*value),
         Datum::Int8(value) => *value as f64,
@@ -654,6 +656,7 @@ fn to_float4(value: &Datum) -> Result<Datum, FuncError> {
 /// Converts a value to `double precision`.
 fn to_float8(value: &Datum) -> Result<Datum, FuncError> {
     let float = match value {
+        Datum::Bool(value) => if *value { 1.0 } else { 0.0 },
         Datum::Int2(value) => f64::from(*value),
         Datum::Int4(value) => f64::from(*value),
         Datum::Int8(value) => *value as f64,
