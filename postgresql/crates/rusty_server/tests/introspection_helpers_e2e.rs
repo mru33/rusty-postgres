@@ -937,3 +937,154 @@ fn new_views_are_read_only() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn introspection_snapshots_stay_fresh_after_cache_warmup() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    // Populate every cached snapshot on statements that do not read them.
+    for _ in 0..3 {
+        assert_eq!(scalar(&mut client, "SELECT 1").as_deref(), Some("1"));
+    }
+    let _ = scalar(&mut client, "SELECT count(*) FROM pg_settings");
+    let _ = scalar(&mut client, "SELECT count(*) FROM pg_prepared_statements");
+    let _ = scalar(&mut client, "SELECT count(*) FROM pg_cursors");
+
+    // SET invalidates the cached GUC snapshots even after unrelated queries.
+    run(&mut client, "SET work_mem = '16MB'");
+    for _ in 0..2 {
+        let _ = scalar(&mut client, "SELECT 1");
+    }
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT setting FROM pg_settings WHERE name = 'work_mem'"
+        )
+        .as_deref(),
+        Some("16384")
+    );
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT source FROM pg_settings WHERE name = 'work_mem'"
+        )
+        .as_deref(),
+        Some("session")
+    );
+    assert!(
+        column(&mut client, "SELECT * FROM pg_show_all_settings()")
+            .iter()
+            .any(|row| row.contains("work_mem,16384"))
+    );
+
+    // RESET invalidates the cache as well.
+    run(&mut client, "RESET work_mem");
+    let _ = scalar(&mut client, "SELECT 1");
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT setting FROM pg_settings WHERE name = 'work_mem'"
+        )
+        .as_deref(),
+        Some("4096")
+    );
+
+    // Restoring SET LOCAL at COMMIT invalidates the cache.
+    run(&mut client, "BEGIN");
+    run(&mut client, "SET LOCAL work_mem = '32MB'");
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT setting FROM pg_settings WHERE name = 'work_mem'"
+        )
+        .as_deref(),
+        Some("32768")
+    );
+    run(&mut client, "COMMIT");
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT setting FROM pg_settings WHERE name = 'work_mem'"
+        )
+        .as_deref(),
+        Some("4096")
+    );
+
+    // The prepared-statement snapshot tracks PREPARE/DEALLOCATE after warmup.
+    run(&mut client, "PREPARE cache_stmt (int) AS SELECT $1");
+    let _ = scalar(&mut client, "SELECT 1");
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM pg_prepared_statements").as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        row_texts(&mut client, "SELECT * FROM pg_prepared_statement()").len(),
+        1
+    );
+    run(&mut client, "DEALLOCATE cache_stmt");
+    let _ = scalar(&mut client, "SELECT 1");
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM pg_prepared_statements").as_deref(),
+        Some("0")
+    );
+
+    // The cursor snapshot tracks DECLARE/CLOSE after warmup.
+    run(&mut client, "DECLARE cache_cur CURSOR FOR SELECT 1");
+    let _ = scalar(&mut client, "SELECT 1");
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM pg_cursors").as_deref(),
+        Some("1")
+    );
+    run(&mut client, "CLOSE cache_cur");
+    let _ = scalar(&mut client, "SELECT 1");
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM pg_cursors").as_deref(),
+        Some("0")
+    );
+
+    // User views over the introspection views must still see full metadata
+    // and current rows through the cached session context.
+    run(&mut client, "SET work_mem = '8MB'");
+    run(
+        &mut client,
+        "CREATE VIEW cached_settings_view AS \
+         SELECT name, context, vartype FROM pg_settings",
+    );
+    let settings_view = row_texts(
+        &mut client,
+        "SELECT context, vartype FROM cached_settings_view WHERE name = 'work_mem'",
+    );
+    assert_eq!(settings_view.len(), 1);
+    assert_eq!(settings_view[0][0], "user");
+    assert_eq!(settings_view[0][1], "integer");
+
+    run(&mut client, "PREPARE wrap_stmt AS SELECT 1");
+    run(
+        &mut client,
+        "CREATE VIEW cached_prepared_view AS \
+         SELECT count(*) AS n FROM pg_prepared_statements",
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT n FROM cached_prepared_view").as_deref(),
+        Some("1")
+    );
+    run(&mut client, "DEALLOCATE wrap_stmt");
+
+    run(&mut client, "DECLARE wrap_cur CURSOR FOR SELECT 1");
+    run(
+        &mut client,
+        "CREATE VIEW cached_cursors_view AS \
+         SELECT count(*) AS n FROM pg_cursors",
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT n FROM cached_cursors_view").as_deref(),
+        Some("1")
+    );
+    run(&mut client, "CLOSE wrap_cur");
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
