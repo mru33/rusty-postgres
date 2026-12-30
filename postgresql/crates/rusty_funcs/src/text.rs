@@ -953,9 +953,17 @@ fn chr(args: &[Datum]) -> Result<Datum, FuncError> {
         });
     }
     let code = code as u32;
-    let character = char::from_u32(code).ok_or_else(|| FuncError::Runtime {
-        sqlstate: "22021",
-        message: format!("requested character too large for encoding: {code}"),
+    let character = char::from_u32(code).ok_or_else(|| {
+        let message = if code > 0x0010_FFFF {
+            format!("requested character too large for encoding: {code}")
+        } else {
+            // Surrogate code points are not valid Unicode scalar values.
+            format!("requested character not valid for encoding: {code}")
+        };
+        FuncError::Runtime {
+            sqlstate: "22021",
+            message,
+        }
     })?;
     Ok(Datum::Text(character.to_string()))
 }
