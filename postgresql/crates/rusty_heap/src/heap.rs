@@ -32,6 +32,7 @@ use rusty_storage::{
     PAGE_SIZE, Page, RelationFile, StorageError,
 };
 use rusty_types::Datum;
+use rusty_types::numeric::Numeric;
 use rusty_wal::{Lsn, PAGE_IMAGE_RMID, PageImage, WalConfig, WalWriter};
 
 use crate::error::HeapError;
@@ -45,8 +46,9 @@ use crate::toast::{ToastRelation, ToastStats};
 use crate::tuple::{
     HINT_XMAX_ABORTED, HINT_XMAX_COMMITTED, HINT_XMIN_ABORTED, HINT_XMIN_COMMITTED,
     INVALID_CTID_BLOCK, decode_header, decode_header_and_count, decode_values_count,
-    decode_values_with_count, decode_values_projected_count, decode_values_projected_with_count, encode_tuple_with_checksums, external_ids, overwrite_ctid,
-    overwrite_header, set_hint_bits, tuple_ctid,
+    decode_values_into_count, decode_values_into_with_count, decode_values_projected_count,
+    decode_values_projected_with_count, decode_values_with_count, encode_tuple_with_checksums,
+    external_ids, overwrite_ctid, overwrite_header, set_hint_bits, tuple_ctid,
 };
 use crate::vm::{VisibilityMap, VisibilitySnapshot};
 use crate::wal::{HEAP_RMID, HeapRecord, apply_record_to_page};
@@ -1857,6 +1859,237 @@ impl HeapTable {
         Ok(tuples)
     }
 
+    /// Computes simple scalar aggregates over a sequential scan without
+    /// materializing a [`ScanTuple`] and a full `Vec<Datum>` per row.
+    ///
+    /// Each entry in `aggregates` produces one result datum, in order:
+    ///
+    /// * [`HeapAggregate::CountStar`] yields an `int8` count of every visible
+    ///   tuple and decodes no columns at all.
+    /// * [`HeapAggregate::CountColumn`] yields an `int8` count of visible
+    ///   tuples where that physical attribute is not SQL `NULL`.
+    /// * [`HeapAggregate::Sum`] accumulates an `int2`/`int4` column as `int8`,
+    ///   an `int8`/`numeric` column as `numeric`, and `float4`/`float8`
+    ///   columns in `float8` (with a `float4` final result for a `float4`
+    ///   column), matching the SQL aggregate result types.
+    ///
+    /// Visibility, redirect/HOT chains, pruning, TOAST and compression are
+    /// handled by the same helpers as [`HeapTable::scan_with`]; only the
+    /// decoded columns differ. The attribute indexes are physical tuple
+    /// positions (zero based), so callers that hide dropped columns must map
+    /// their logical columns first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AggregateScanError::UnsupportedColumn`] when a summed value
+    /// is not in the numeric family, [`AggregateScanError::SumOverflow`] when
+    /// an integer sum leaves the `int8` range, and
+    /// [`AggregateScanError::Heap`] for page, visibility, toast or decode
+    /// failures.
+    pub fn scan_aggregate(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+        aggregates: &[HeapAggregate],
+    ) -> Result<Vec<Datum>, AggregateScanError> {
+        // Unique physical columns the aggregates need, in sorted order so the
+        // projection decoder walks the tuple deterministically.
+        let mut projection: Vec<usize> = aggregates
+            .iter()
+            .filter_map(|aggregate| aggregate.column())
+            .collect();
+        projection.sort_unstable();
+        projection.dedup();
+        let positions: Vec<Option<usize>> = aggregates
+            .iter()
+            .map(|aggregate| {
+                aggregate
+                    .column()
+                    .and_then(|column| projection.binary_search(&column).ok())
+            })
+            .collect();
+
+        let mut counts = vec![0i64; aggregates.len()];
+        let mut sums: Vec<DirectSum> = (0..aggregates.len()).map(|_| DirectSum::Empty).collect();
+        // Reused across every tuple so the hot path allocates no per-row
+        // result vector.
+        let mut slots = vec![None; projection.len()];
+
+        for block in 0..self.nblocks() {
+            self.aggregate_block(
+                block,
+                snapshot,
+                clog,
+                current_xid,
+                aggregates,
+                &projection,
+                &positions,
+                &mut counts,
+                &mut sums,
+                &mut slots,
+            )?;
+        }
+
+        let mut results = Vec::with_capacity(aggregates.len());
+        for (index, aggregate) in aggregates.iter().enumerate() {
+            match aggregate {
+                HeapAggregate::CountStar | HeapAggregate::CountColumn(_) => {
+                    results.push(Datum::Int8(counts[index]));
+                }
+                HeapAggregate::Sum(_) => {
+                    results.push(sums[index].finish());
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Scans one block for [`HeapTable::scan_aggregate`], folding visible
+    /// tuples directly into the aggregate accumulators.
+    #[allow(clippy::too_many_arguments)]
+    fn aggregate_block(
+        &self,
+        block: u32,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+        aggregates: &[HeapAggregate],
+        projection: &[usize],
+        positions: &[Option<usize>],
+        counts: &mut [i64],
+        sums: &mut [DirectSum],
+        slots: &mut [Option<Datum>],
+    ) -> Result<(), AggregateScanError> {
+        let page = self.read_main(block)?;
+        page.validate()?;
+        let meta = RedirectMeta::collect(&page)?;
+        let hidden = if meta.is_some() {
+            self.hidden_chain_versions(&page, block)?
+        } else {
+            BTreeSet::new()
+        };
+        let count = page.item_count();
+        let mut prune: Vec<(usize, Vec<u8>, u8)> = Vec::new();
+        let has_redirects = meta.is_some();
+
+        for index in 0..count {
+            let id = page.item_id(index)?;
+            if id.is_unused() {
+                continue;
+            }
+            if has_redirects
+                && (meta.as_ref().is_some_and(|m| m.history.contains(&index))
+                    || hidden.contains(&index))
+            {
+                continue;
+            }
+
+            // Resolve the visible tuple. Normal items expose their raw bytes
+            // for projection-only decoding; redirect/HOT chains reuse the
+            // existing chain walker and return a fully decoded older version,
+            // which is rare and stays correct.
+            let resolved: Option<ResolvedAggregateTuple> = match id.flags() {
+                LP_DEAD => None,
+                LP_REDIRECT => {
+                    let Some(meta) = meta.as_ref() else {
+                        continue;
+                    };
+                    if meta.targets.contains(&index) {
+                        continue;
+                    }
+                    let chain = redirect_chain(&page, index)?
+                        .ok_or_else(|| HeapError::Corrupt("redirect chain disappeared".into()))?;
+                    let start = chain.history.first().copied().unwrap_or(chain.final_index);
+                    let mut versions = self.version_chain(&page, block, start)?;
+                    if !versions.contains(&chain.final_index) {
+                        versions.push(chain.final_index);
+                    }
+                    let mut found = None;
+                    for &version in versions.iter().rev() {
+                        if let Some(tuple) = self.visible_tuple_at(
+                            &page,
+                            block,
+                            version,
+                            snapshot,
+                            clog,
+                            current_xid,
+                        )? {
+                            if version != chain.final_index {
+                                found = Some(ResolvedAggregateTuple::Decoded(tuple));
+                            }
+                            break;
+                        }
+                    }
+                    found
+                }
+                _ => {
+                    let start = usize::from(id.offset());
+                    let end = start + usize::from(id.length());
+                    let bytes = page.as_bytes().get(start..end).ok_or_else(|| {
+                        HeapError::Corrupt(format!("item {index} is outside the page"))
+                    })?;
+                    let (header, attr_count) = decode_header_and_count(bytes)?;
+                    if header.visibility(snapshot, clog, current_xid) == Visibility::Visible {
+                        self.decode_attributes_into(bytes, attr_count, projection, slots)?;
+                        Some(ResolvedAggregateTuple::Projected)
+                    } else {
+                        if safe_to_prune(&header, snapshot, clog) {
+                            let hints = hint_bits_for(&header, clog);
+                            prune.push((index, bytes.to_vec(), hints));
+                        }
+                        None
+                    }
+                }
+            };
+
+            match resolved {
+                None => continue,
+                Some(ResolvedAggregateTuple::Projected) => {
+                    fold_aggregate_row(aggregates, positions, slots, counts, sums)?;
+                }
+                Some(ResolvedAggregateTuple::Decoded(tuple)) => {
+                    for (slot, &column) in slots.iter_mut().zip(projection.iter()) {
+                        let value = tuple.values.get(column).cloned().ok_or_else(|| {
+                            HeapError::Corrupt(format!(
+                                "redirected tuple references column {column} but has {} columns",
+                                tuple.values.len()
+                            ))
+                        })?;
+                        *slot = Some(value);
+                    }
+                    fold_aggregate_row(aggregates, positions, slots, counts, sums)?;
+                }
+            }
+        }
+
+        if !prune.is_empty() {
+            self.mark_dead_candidates(block, &prune)?;
+        }
+        Ok(())
+    }
+
+    /// Decodes only `projection` attributes into reusable `slots`, applying
+    /// the TOAST fallback used by the full scan path.
+    fn decode_attributes_into(
+        &self,
+        bytes: &[u8],
+        attr_count: u16,
+        projection: &[usize],
+        slots: &mut [Option<Datum>],
+    ) -> Result<(), HeapError> {
+        match decode_values_into_count(bytes, attr_count, projection, slots) {
+            Ok(()) => Ok(()),
+            Err(HeapError::Corrupt(message))
+                if message.contains("external value but no toast relation was given") =>
+            {
+                let toast = lock(&self.toast);
+                decode_values_into_with_count(bytes, attr_count, projection, &*toast, slots)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Looks up one tuple by [`Tid`] the way an index scan does: redirects are
     /// followed and the newest version visible to the snapshot is returned.
     ///
@@ -2683,6 +2916,313 @@ impl HeapTable {
     }
 }
 
+/// One simple aggregate computed by [`HeapTable::scan_aggregate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeapAggregate {
+    /// `count(*)`: counts every visible tuple without decoding columns.
+    CountStar,
+    /// `count(column)`: counts visible tuples with a non-NULL column value.
+    CountColumn(usize),
+    /// `sum(column)` over an integer, floating-point or numeric column.
+    Sum(usize),
+}
+
+impl HeapAggregate {
+    /// Returns the physical attribute index this aggregate reads, if any.
+    #[must_use]
+    pub const fn column(self) -> Option<usize> {
+        match self {
+            Self::CountStar => None,
+            Self::CountColumn(column) | Self::Sum(column) => Some(column),
+        }
+    }
+}
+
+/// Failure from [`HeapTable::scan_aggregate`].
+#[derive(Debug)]
+pub enum AggregateScanError {
+    /// The underlying page, visibility, toast or decode operation failed.
+    Heap(HeapError),
+    /// A summed column holds a value outside the numeric family.
+    UnsupportedColumn {
+        /// Physical attribute index of the column.
+        column: usize,
+        /// OID of the offending value's type.
+        type_oid: u32,
+    },
+    /// An integer sum exceeded the `int8` result range.
+    SumOverflow {
+        /// Physical attribute index of the summed column.
+        column: usize,
+    },
+}
+
+impl fmt::Display for AggregateScanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Heap(error) => write!(f, "{error}"),
+            Self::UnsupportedColumn { column, type_oid } => write!(
+                f,
+                "aggregate scan cannot sum column {column} with type OID {type_oid}"
+            ),
+            Self::SumOverflow { column } => {
+                write!(f, "sum of column {column} overflows the int8 range")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AggregateScanError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Heap(error) => Some(error),
+            Self::UnsupportedColumn { .. } | Self::SumOverflow { .. } => None,
+        }
+    }
+}
+
+impl From<HeapError> for AggregateScanError {
+    fn from(error: HeapError) -> Self {
+        Self::Heap(error)
+    }
+}
+
+impl From<rusty_storage::StorageError> for AggregateScanError {
+    fn from(error: rusty_storage::StorageError) -> Self {
+        Self::Heap(HeapError::from(error))
+    }
+}
+
+/// The resolved visible tuple an aggregate block should fold.
+enum ResolvedAggregateTuple {
+    /// A normal item whose projected columns were decoded into the slot buffer.
+    Projected,
+    /// An older redirect/HOT-chain version, fully decoded by the chain walker.
+    Decoded(ScanTuple),
+}
+
+/// Running sum for one [`HeapAggregate::Sum`], mirroring the SQL aggregate
+/// state's widening rules.
+#[derive(Debug, Clone)]
+enum DirectSum {
+    /// No non-NULL value seen yet.
+    Empty,
+    /// `int2`/`int4` inputs accumulated in `int8`.
+    Integer(i64),
+    /// `int8`/`numeric` inputs (or an integer sum widened by one) in numeric.
+    Numeric(Numeric),
+    /// Floating-point inputs, remembering whether the column was `float4`.
+    Float {
+        /// Running total in `float8`.
+        total: f64,
+        /// `true` when the final result must be narrowed to `float4`.
+        single: bool,
+    },
+}
+
+impl DirectSum {
+    /// Folds one non-NULL datum into the sum.
+    fn add(&mut self, column: usize, value: &Datum) -> Result<(), AggregateScanError> {
+        if matches!(value, Datum::Null) {
+            return Ok(());
+        }
+        if matches!(self, Self::Empty) {
+            *self = match value {
+                Datum::Int2(_) | Datum::Int4(_) => Self::Integer(0),
+                Datum::Int8(_) | Datum::Numeric(_) => Self::Numeric(Numeric::zero()),
+                Datum::Float4(_) => Self::Float {
+                    total: 0.0,
+                    single: true,
+                },
+                Datum::Float8(_) => Self::Float {
+                    total: 0.0,
+                    single: false,
+                },
+                other => {
+                    return Err(AggregateScanError::UnsupportedColumn {
+                        column,
+                        type_oid: other.type_oid(),
+                    });
+                }
+            };
+        }
+        match self {
+            Self::Empty => unreachable!("sum state was just initialized"),
+            Self::Integer(total) => match value {
+                Datum::Int2(v) => {
+                    *total = total
+                        .checked_add(i64::from(*v))
+                        .ok_or(AggregateScanError::SumOverflow { column })?;
+                }
+                Datum::Int4(v) => {
+                    *total = total
+                        .checked_add(i64::from(*v))
+                        .ok_or(AggregateScanError::SumOverflow { column })?;
+                }
+                Datum::Int8(v) => {
+                    let widened = Numeric::from_i64(*total)
+                        .checked_add(&Numeric::from_i64(*v))
+                        .map_err(|_| AggregateScanError::SumOverflow { column })?;
+                    *self = Self::Numeric(widened);
+                }
+                Datum::Numeric(v) => {
+                    let widened = Numeric::from_i64(*total)
+                        .checked_add(v)
+                        .map_err(|_| AggregateScanError::SumOverflow { column })?;
+                    *self = Self::Numeric(widened);
+                }
+                Datum::Float4(v) => {
+                    *self = Self::Float {
+                        total: *total as f64 + f64::from(*v),
+                        single: true,
+                    };
+                }
+                Datum::Float8(v) => {
+                    *self = Self::Float {
+                        total: *total as f64 + *v,
+                        single: false,
+                    };
+                }
+                other => {
+                    return Err(AggregateScanError::UnsupportedColumn {
+                        column,
+                        type_oid: other.type_oid(),
+                    });
+                }
+            },
+            Self::Numeric(total) => match value {
+                Datum::Int2(v) => {
+                    *total = total
+                        .checked_add(&Numeric::from_i64(i64::from(*v)))
+                        .map_err(|_| AggregateScanError::SumOverflow { column })?;
+                }
+                Datum::Int4(v) => {
+                    *total = total
+                        .checked_add(&Numeric::from_i64(i64::from(*v)))
+                        .map_err(|_| AggregateScanError::SumOverflow { column })?;
+                }
+                Datum::Int8(v) => {
+                    *total = total
+                        .checked_add(&Numeric::from_i64(*v))
+                        .map_err(|_| AggregateScanError::SumOverflow { column })?;
+                }
+                Datum::Numeric(v) => {
+                    *total = total
+                        .checked_add(v)
+                        .map_err(|_| AggregateScanError::SumOverflow { column })?;
+                }
+                Datum::Float4(v) => {
+                    *self = Self::Float {
+                        total: numeric_to_f64(total) + f64::from(*v),
+                        single: false,
+                    };
+                }
+                Datum::Float8(v) => {
+                    *self = Self::Float {
+                        total: numeric_to_f64(total) + *v,
+                        single: false,
+                    };
+                }
+                other => {
+                    return Err(AggregateScanError::UnsupportedColumn {
+                        column,
+                        type_oid: other.type_oid(),
+                    });
+                }
+            },
+            Self::Float { total, single } => match value {
+                Datum::Int2(v) => *total += f64::from(*v),
+                Datum::Int4(v) => *total += f64::from(*v),
+                Datum::Int8(v) => *total += *v as f64,
+                Datum::Float4(v) => *total += f64::from(*v),
+                Datum::Float8(v) => *total += *v,
+                Datum::Numeric(v) => {
+                    *total += numeric_to_f64(v);
+                    *single = false;
+                }
+                other => {
+                    return Err(AggregateScanError::UnsupportedColumn {
+                        column,
+                        type_oid: other.type_oid(),
+                    });
+                }
+            },
+        }
+        Ok(())
+    }
+
+    /// Produces the final SQL datum for the sum.
+    fn finish(&self) -> Datum {
+        match self {
+            Self::Empty => Datum::Null,
+            Self::Integer(total) => Datum::Int8(*total),
+            Self::Numeric(total) => Datum::Numeric(total.clone()),
+            Self::Float { total, single } => {
+                if *single {
+                    Datum::Float4(*total as f32)
+                } else {
+                    Datum::Float8(*total)
+                }
+            }
+        }
+    }
+}
+
+/// Best-effort numeric to `f64` conversion for mixed numeric/float sums.
+fn numeric_to_f64(value: &Numeric) -> f64 {
+    value.to_string().parse().unwrap_or(f64::NAN)
+}
+
+/// Folds one decoded row's projection slots into every aggregate.
+fn fold_aggregate_row(
+    aggregates: &[HeapAggregate],
+    positions: &[Option<usize>],
+    slots: &[Option<Datum>],
+    counts: &mut [i64],
+    sums: &mut [DirectSum],
+) -> Result<(), AggregateScanError> {
+    for (index, aggregate) in aggregates.iter().enumerate() {
+        match aggregate {
+            HeapAggregate::CountStar => {
+                counts[index] = counts[index].saturating_add(1);
+            }
+            HeapAggregate::CountColumn(column) => {
+                let position = positions[index].ok_or_else(|| {
+                    AggregateScanError::Heap(HeapError::Corrupt(format!(
+                        "count column {column} was not projected"
+                    )))
+                })?;
+                match slots.get(position) {
+                    Some(Some(Datum::Null)) | Some(None) => {}
+                    Some(Some(_)) => counts[index] = counts[index].saturating_add(1),
+                    None => {
+                        return Err(AggregateScanError::Heap(HeapError::Corrupt(format!(
+                            "projection slot {position} is out of range"
+                        ))));
+                    }
+                }
+            }
+            HeapAggregate::Sum(column) => {
+                let position = positions[index].ok_or_else(|| {
+                    AggregateScanError::Heap(HeapError::Corrupt(format!(
+                        "sum column {column} was not projected"
+                    )))
+                })?;
+                match slots.get(position) {
+                    Some(Some(Datum::Null)) | Some(None) => {}
+                    Some(Some(value)) => sums[index].add(*column, value)?,
+                    None => {
+                        return Err(AggregateScanError::Heap(HeapError::Corrupt(format!(
+                            "projection slot {position} is out of range"
+                        ))));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default)]
 struct RedirectMeta {
     targets: BTreeSet<usize>,
@@ -2941,9 +3481,9 @@ impl ColumnAccumulator {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChainProblem, HeapStats, HeapTable, IndexHandle, IndexMaintenance, IndexSet, IndexStats,
-        IndexStatsSource, MCV_LIMIT, RelationSizes, ScanOptions, Tid, compare_datums,
-        render_space_report,
+        AggregateScanError, ChainProblem, HeapAggregate, HeapStats, HeapTable, IndexHandle,
+        IndexMaintenance, IndexSet, IndexStats, IndexStatsSource, MCV_LIMIT, RelationSizes,
+        ScanOptions, Tid, compare_datums, render_space_report,
     };
     use crate::error::HeapError;
     use crate::page::redirect_chain;
@@ -3535,6 +4075,361 @@ mod tests {
         assert!(matches!(
             table.scan_with(&visible_snapshot(), &clog, TransactionId::INVALID, &options),
             Err(HeapError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn aggregate_scan_empty_table_returns_zero_and_null() {
+        let dir = TempDir::new("heap_agg_empty");
+        let table = table(&dir);
+        let clog = Clog::in_memory();
+        let results = table
+            .scan_aggregate(
+                &visible_snapshot(),
+                &clog,
+                TransactionId::INVALID,
+                &[
+                    HeapAggregate::CountStar,
+                    HeapAggregate::CountColumn(0),
+                    HeapAggregate::Sum(0),
+                ],
+            )
+            .unwrap();
+        assert_eq!(results, vec![Datum::Int8(0), Datum::Int8(0), Datum::Null]);
+    }
+
+    #[test]
+    fn aggregate_scan_count_and_int_sum_with_nulls() {
+        let dir = TempDir::new("heap_agg_int");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        // Columns: id int4, v int4 (nullable).
+        let rows: &[Option<i32>] = &[Some(10), None, Some(20), Some(-5), None, Some(100)];
+        for (index, value) in rows.iter().enumerate() {
+            let v = match value {
+                Some(v) => Datum::Int4(*v),
+                None => Datum::Null,
+            };
+            insert(
+                &mut table,
+                &mut clog,
+                10 + index as u32,
+                &[Datum::Int4(index as i32), v],
+            );
+        }
+        let results = table
+            .scan_aggregate(
+                &visible_snapshot(),
+                &clog,
+                TransactionId::INVALID,
+                &[
+                    HeapAggregate::CountStar,
+                    HeapAggregate::CountColumn(1),
+                    HeapAggregate::Sum(1),
+                ],
+            )
+            .unwrap();
+        assert_eq!(results[0], Datum::Int8(6));
+        assert_eq!(results[1], Datum::Int8(4));
+        // 10 + 20 - 5 + 100 = 125
+        assert_eq!(results[2], Datum::Int8(125));
+    }
+
+    #[test]
+    fn aggregate_scan_supports_int8_float_and_numeric() {
+        {
+            let dir = TempDir::new("heap_agg_types");
+            let mut table = table(&dir);
+            let mut clog = Clog::in_memory();
+            for (index, value) in [1i64, 2, 3, -4].into_iter().enumerate() {
+                insert(
+                    &mut table,
+                    &mut clog,
+                    10 + index as u32,
+                    &[Datum::Int8(value)],
+                );
+            }
+            let results = table
+                .scan_aggregate(
+                    &visible_snapshot(),
+                    &clog,
+                    TransactionId::INVALID,
+                    &[HeapAggregate::Sum(0)],
+                )
+                .unwrap();
+            // sum(int8) widens to numeric, matching the SQL aggregate.
+            assert_eq!(results[0], Datum::Numeric(Numeric::from_i64(2)));
+        }
+
+        {
+            let dir = TempDir::new("heap_agg_float8");
+            let mut table = table(&dir);
+            let mut clog = Clog::in_memory();
+            for (index, value) in [1.5f64, 2.25, -0.75].into_iter().enumerate() {
+                insert(
+                    &mut table,
+                    &mut clog,
+                    20 + index as u32,
+                    &[Datum::Float8(value)],
+                );
+            }
+            let results = table
+                .scan_aggregate(
+                    &visible_snapshot(),
+                    &clog,
+                    TransactionId::INVALID,
+                    &[HeapAggregate::Sum(0)],
+                )
+                .unwrap();
+            assert_eq!(results[0], Datum::Float8(3.0));
+        }
+
+        {
+            let dir = TempDir::new("heap_agg_float4");
+            let mut table = table(&dir);
+            let mut clog = Clog::in_memory();
+            for (index, value) in [1.5f32, 2.5].into_iter().enumerate() {
+                insert(
+                    &mut table,
+                    &mut clog,
+                    30 + index as u32,
+                    &[Datum::Float4(value)],
+                );
+            }
+            let results = table
+                .scan_aggregate(
+                    &visible_snapshot(),
+                    &clog,
+                    TransactionId::INVALID,
+                    &[HeapAggregate::Sum(0)],
+                )
+                .unwrap();
+            assert_eq!(results[0], Datum::Float4(4.0));
+        }
+
+        {
+            let dir = TempDir::new("heap_agg_numeric");
+            let mut table = table(&dir);
+            let mut clog = Clog::in_memory();
+            for (index, value) in [
+                Numeric::new(100, 2).unwrap(),
+                Numeric::new(250, 2).unwrap(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                insert(
+                    &mut table,
+                    &mut clog,
+                    40 + index as u32,
+                    &[Datum::Numeric(value)],
+                );
+            }
+            let results = table
+                .scan_aggregate(
+                    &visible_snapshot(),
+                    &clog,
+                    TransactionId::INVALID,
+                    &[HeapAggregate::Sum(0)],
+                )
+                .unwrap();
+            assert_eq!(results[0], Datum::Numeric(Numeric::new(350, 2).unwrap()));
+        }
+    }
+
+    #[test]
+    fn aggregate_scan_matches_full_scan() {
+        let dir = TempDir::new("heap_agg_match");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let values = [3i32, 7, -2, 15, 0, 42, -9, 11];
+        for (index, value) in values.iter().enumerate() {
+            let v = if index == 3 {
+                Datum::Null
+            } else {
+                Datum::Int4(*value)
+            };
+            insert(
+                &mut table,
+                &mut clog,
+                10 + index as u32,
+                &[Datum::Int4(index as i32), v],
+            );
+        }
+        let snapshot = visible_snapshot();
+        let full = table
+            .scan(&snapshot, &clog, TransactionId::INVALID)
+            .unwrap();
+        let expected_count = full.len() as i64;
+        let expected_non_null = full
+            .iter()
+            .filter(|tuple| !tuple.values[1].is_null())
+            .count() as i64;
+        let expected_sum: i64 = full
+            .iter()
+            .filter_map(|tuple| match tuple.values[1] {
+                Datum::Int4(v) => Some(i64::from(v)),
+                _ => None,
+            })
+            .sum();
+
+        let results = table
+            .scan_aggregate(
+                &snapshot,
+                &clog,
+                TransactionId::INVALID,
+                &[
+                    HeapAggregate::CountStar,
+                    HeapAggregate::CountColumn(1),
+                    HeapAggregate::Sum(1),
+                ],
+            )
+            .unwrap();
+        assert_eq!(results[0], Datum::Int8(expected_count));
+        assert_eq!(results[1], Datum::Int8(expected_non_null));
+        assert_eq!(results[2], Datum::Int8(expected_sum));
+    }
+
+    #[test]
+    fn aggregate_scan_hides_uncommitted_and_aborted() {
+        let dir = TempDir::new("heap_agg_vis");
+        let table = table(&dir);
+        let clog = clog_with(&[
+            (10, TransactionStatus::Committed),
+            (12, TransactionStatus::Aborted),
+        ]);
+        for raw in [10u32, 11, 12] {
+            table
+                .insert(
+                    HeapTupleHeader::new(xid(raw), cid(0)),
+                    &[Datum::Int4(raw as i32)],
+                )
+                .unwrap();
+        }
+        let results = table
+            .scan_aggregate(
+                &snapshot(5, 100, &[], 0),
+                &clog,
+                TransactionId::INVALID,
+                &[HeapAggregate::CountStar, HeapAggregate::Sum(0)],
+            )
+            .unwrap();
+        assert_eq!(results[0], Datum::Int8(1));
+        assert_eq!(results[1], Datum::Int8(10));
+    }
+
+    #[test]
+    fn aggregate_scan_follows_hot_update_redirect() {
+        let dir = TempDir::new("heap_agg_hot");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let tid = insert(&mut table, &mut clog, 10, &[Datum::Int4(1), Datum::Int4(100)]);
+        let new_tid = table
+            .update(tid, xid(20), cid(1), &[Datum::Int4(1), Datum::Int4(250)])
+            .unwrap();
+        assert_eq!(new_tid.block(), tid.block());
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+
+        let results = table
+            .scan_aggregate(
+                &visible_snapshot(),
+                &clog,
+                TransactionId::INVALID,
+                &[
+                    HeapAggregate::CountStar,
+                    HeapAggregate::Sum(1),
+                    HeapAggregate::CountColumn(1),
+                ],
+            )
+            .unwrap();
+        assert_eq!(results[0], Datum::Int8(1));
+        assert_eq!(results[1], Datum::Int8(250));
+        assert_eq!(results[2], Datum::Int8(1));
+    }
+
+    #[test]
+    fn aggregate_scan_old_snapshot_reads_preserved_version() {
+        let dir = TempDir::new("heap_agg_old_snap");
+        let mut table = table(&dir);
+        let mut clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let tid = insert(&mut table, &mut clog, 10, &[Datum::Int4(7)]);
+        let old_snapshot = snapshot(5, 20, &[], 0);
+        table
+            .update(tid, xid(20), cid(1), &[Datum::Int4(99)])
+            .unwrap();
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+
+        let old = table
+            .scan_aggregate(
+                &old_snapshot,
+                &clog,
+                TransactionId::INVALID,
+                &[HeapAggregate::CountStar, HeapAggregate::Sum(0)],
+            )
+            .unwrap();
+        assert_eq!(old, vec![Datum::Int8(1), Datum::Int8(7)]);
+
+        let current = table
+            .scan_aggregate(
+                &visible_snapshot(),
+                &clog,
+                TransactionId::INVALID,
+                &[HeapAggregate::CountStar, HeapAggregate::Sum(0)],
+            )
+            .unwrap();
+        assert_eq!(current, vec![Datum::Int8(1), Datum::Int8(99)]);
+    }
+
+    #[test]
+    fn aggregate_scan_skips_unprojected_toast_column() {
+        let dir = TempDir::new("heap_agg_toast");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let payload = "x".repeat(4096);
+        for (index, value) in [10i32, 20, 30].into_iter().enumerate() {
+            insert(
+                &mut table,
+                &mut clog,
+                10 + index as u32,
+                &[Datum::Int4(value), Datum::Text(payload.clone())],
+            );
+        }
+        let results = table
+            .scan_aggregate(
+                &visible_snapshot(),
+                &clog,
+                TransactionId::INVALID,
+                &[HeapAggregate::CountStar, HeapAggregate::Sum(0)],
+            )
+            .unwrap();
+        assert_eq!(results[0], Datum::Int8(3));
+        assert_eq!(results[1], Datum::Int8(60));
+    }
+
+    #[test]
+    fn aggregate_scan_rejects_non_numeric_sum() {
+        let dir = TempDir::new("heap_agg_bad_type");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(
+            &mut table,
+            &mut clog,
+            10,
+            &[Datum::Text("not a number".into())],
+        );
+        let error = table
+            .scan_aggregate(
+                &visible_snapshot(),
+                &clog,
+                TransactionId::INVALID,
+                &[HeapAggregate::Sum(0)],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AggregateScanError::UnsupportedColumn { column: 0, .. }
         ));
     }
 

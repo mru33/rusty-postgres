@@ -8,12 +8,98 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use rusty_funcs::{AggregateKind, AggregateState};
 use rusty_planner::plan::PlanColumn;
 use rusty_types::datum::Datum;
 
 use crate::error::ExecError;
 use crate::index::Tid;
 use crate::vector::Batch;
+
+/// A simple scalar aggregate a [`TableProvider`] can evaluate while scanning.
+///
+/// Column indexes are zero-based positions in the provider's row schema, the
+/// same positions used by scan batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanAggregate {
+    /// `count(*)`: counts every row the scan yields, reading no columns.
+    CountStar,
+    /// `count(column)`: counts rows where `column` is not SQL `NULL`.
+    CountColumn(usize),
+    /// `sum(column)` over an integer, floating-point or numeric column.
+    Sum(usize),
+}
+
+/// Creates the canonical aggregate state for each requested aggregate.
+fn aggregate_states(aggregates: &[ScanAggregate]) -> Vec<AggregateState> {
+    aggregates
+        .iter()
+        .map(|aggregate| match aggregate {
+            ScanAggregate::CountStar => AggregateState::init(AggregateKind::CountStar),
+            ScanAggregate::CountColumn(_) => AggregateState::init(AggregateKind::Count),
+            ScanAggregate::Sum(_) => AggregateState::init(AggregateKind::Sum),
+        })
+        .collect()
+}
+
+/// Folds one columnar batch into the aggregate states.
+fn fold_aggregate_batch(
+    states: &mut [AggregateState],
+    aggregates: &[ScanAggregate],
+    batch: &Batch,
+) -> Result<(), ExecError> {
+    for (index, aggregate) in aggregates.iter().enumerate() {
+        match aggregate {
+            ScanAggregate::CountStar => {
+                for _ in 0..batch.len() {
+                    states[index].accumulate(&[]).map_err(ExecError::Function)?;
+                }
+            }
+            ScanAggregate::CountColumn(column) | ScanAggregate::Sum(column) => {
+                let vector = batch.column(*column).ok_or_else(|| {
+                    ExecError::InvalidBatch(format!(
+                        "aggregate references column {column} but the batch has {} columns",
+                        batch.width()
+                    ))
+                })?;
+                for row in 0..batch.len() {
+                    let value = vector.get(row).unwrap_or(Datum::Null);
+                    states[index]
+                        .accumulate(std::slice::from_ref(&value))
+                        .map_err(ExecError::Function)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Folds one materialized row into the aggregate states.
+fn fold_aggregate_row(
+    states: &mut [AggregateState],
+    aggregates: &[ScanAggregate],
+    row: &[Datum],
+) -> Result<(), ExecError> {
+    for (index, aggregate) in aggregates.iter().enumerate() {
+        let result = match aggregate {
+            ScanAggregate::CountStar => states[index].accumulate(&[]),
+            ScanAggregate::CountColumn(column) | ScanAggregate::Sum(column) => {
+                let value = row.get(*column).cloned().unwrap_or(Datum::Null);
+                states[index].accumulate(std::slice::from_ref(&value))
+            }
+        };
+        result.map_err(ExecError::Function)?;
+    }
+    Ok(())
+}
+
+/// Finalizes every aggregate state into its result datum.
+fn finalize_aggregate_states(states: Vec<AggregateState>) -> Result<Vec<Datum>, ExecError> {
+    states
+        .into_iter()
+        .map(|state| state.finalize().map_err(ExecError::Function))
+        .collect()
+}
 
 /// A cursor over the rows of a table, producing batches of a bounded size.
 pub trait TableCursor: Send {
@@ -56,6 +142,32 @@ pub trait TableProvider {
     ///
     /// Returns [`ExecError`] when the scan cannot be started.
     fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError>;
+
+    /// Computes simple scalar aggregates ([`ScanAggregate`]) directly over the
+    /// sequential scan, returning one finalized datum per request.
+    ///
+    /// The default implementation drains [`scan`](Self::scan) batches and
+    /// folds them with the same aggregate state the vectorized path uses, so
+    /// results are identical while skipping per-row expression and argument
+    /// vector construction. Providers that store rows themselves can override
+    /// this to avoid building batches (or full row vectors) for columns the
+    /// aggregates never read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when the scan, accumulation or finalization fails.
+    fn scan_aggregate(
+        &self,
+        aggregates: &[ScanAggregate],
+        batch_size: usize,
+    ) -> Result<Vec<Datum>, ExecError> {
+        let mut cursor = self.scan(batch_size)?;
+        let mut states = aggregate_states(aggregates);
+        while let Some(batch) = cursor.next_batch()? {
+            fold_aggregate_batch(&mut states, aggregates, &batch)?;
+        }
+        finalize_aggregate_states(states)
+    }
 
     /// Fetches heap rows by tuple location, in the given order.
     ///
@@ -307,6 +419,19 @@ impl TableProvider for InMemoryTable {
         }))
     }
 
+    fn scan_aggregate(
+        &self,
+        aggregates: &[ScanAggregate],
+        _batch_size: usize,
+    ) -> Result<Vec<Datum>, ExecError> {
+        let data = self.inner.borrow();
+        let mut states = aggregate_states(aggregates);
+        for row in &data.rows {
+            fold_aggregate_row(&mut states, aggregates, row)?;
+        }
+        finalize_aggregate_states(states)
+    }
+
     fn fetch(&self, tids: &[Tid]) -> Result<Vec<Option<Vec<Datum>>>, ExecError> {
         let data = self.inner.borrow();
         data.fetch_count.set(data.fetch_count.get() + tids.len());
@@ -417,7 +542,11 @@ impl TableSink for InMemoryTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{InMemoryTable, TableProvider, TableSink};
+    use super::{
+        InMemoryTable, ScanAggregate, TableProvider, TableSink, aggregate_states,
+        finalize_aggregate_states, fold_aggregate_batch,
+    };
+    use crate::Batch;
     use rusty_planner::plan::PlanColumn;
     use rusty_types::datum::Datum;
     use rusty_types::oid::{OID_INT4, OID_TEXT};
@@ -484,5 +613,60 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("columns"));
+    }
+
+    #[test]
+    fn scan_aggregate_counts_and_sums_without_batches() {
+        let table = InMemoryTable::from_rows(
+            vec![
+                PlanColumn::new("g", OID_INT4),
+                PlanColumn::new("v", OID_INT4),
+            ],
+            vec![
+                vec![Datum::Int4(1), Datum::Int4(10)],
+                vec![Datum::Int4(2), Datum::Null],
+                vec![Datum::Int4(1), Datum::Int4(30)],
+            ],
+        )
+        .unwrap();
+        let results = table
+            .scan_aggregate(
+                &[
+                    ScanAggregate::CountStar,
+                    ScanAggregate::CountColumn(1),
+                    ScanAggregate::Sum(1),
+                ],
+                1024,
+            )
+            .unwrap();
+        assert_eq!(
+            results,
+            vec![Datum::Int8(3), Datum::Int8(2), Datum::Int8(40)]
+        );
+    }
+
+    #[test]
+    fn default_batch_fold_matches_row_semantics() {
+        let batch = Batch::from_rows(
+            &[
+                vec![Datum::Int4(10)],
+                vec![Datum::Null],
+                vec![Datum::Int4(20)],
+            ],
+            &[OID_INT4],
+        )
+        .unwrap();
+        let operations = [
+            ScanAggregate::CountStar,
+            ScanAggregate::CountColumn(0),
+            ScanAggregate::Sum(0),
+        ];
+        let mut states = aggregate_states(&operations);
+        fold_aggregate_batch(&mut states, &operations, &batch).unwrap();
+        let output = finalize_aggregate_states(states).unwrap();
+        assert_eq!(
+            output,
+            vec![Datum::Int8(3), Datum::Int8(2), Datum::Int8(30)]
+        );
     }
 }
