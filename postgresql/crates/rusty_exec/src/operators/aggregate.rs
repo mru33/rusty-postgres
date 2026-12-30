@@ -122,6 +122,53 @@ pub(crate) struct Aggregator {
     registry: Rc<Registry>,
 }
 
+fn accumulate_slot(
+    slot: &mut AggregateSlot,
+    arg_vectors: &[Vector],
+    order_vectors: &[Vector],
+    row: usize,
+) -> Result<(), ExecError> {
+    if slot.seen.is_none() && slot.ordered.is_none() {
+        match arg_vectors.len() {
+            0 => return slot.state.accumulate(&[]).map_err(ExecError::Function),
+            1 => {
+                let arg = arg_vectors[0].get(row).unwrap_or(Datum::Null);
+                return slot
+                    .state
+                    .accumulate(std::slice::from_ref(&arg))
+                    .map_err(ExecError::Function);
+            }
+            _ => {
+                let args: Vec<Datum> = arg_vectors
+                    .iter()
+                    .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+                    .collect();
+                return slot.state.accumulate(&args).map_err(ExecError::Function);
+            }
+        }
+    }
+
+    let args: Vec<Datum> = arg_vectors
+        .iter()
+        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+        .collect();
+    if let Some(seen) = &mut slot.seen {
+        if !seen.insert(HashKey::from_row(&args)) {
+            return Ok(());
+        }
+    }
+    if let Some(ordered) = &mut slot.ordered {
+        let key = order_vectors
+            .iter()
+            .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+            .collect();
+        ordered.push(OrderedEntry { key, args });
+    } else {
+        slot.state.accumulate(&args).map_err(ExecError::Function)?;
+    }
+    Ok(())
+}
+
 impl Aggregator {
     /// Creates an aggregator over compiled grouping and aggregate expressions.
     pub fn new(
@@ -284,25 +331,13 @@ impl Aggregator {
                             _ => continue,
                         }
                     }
-                    let args: Vec<Datum> = argument_vectors[aggregate_index]
-                        .iter()
-                        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
-                        .collect();
                     let slot = &mut self.groups[group].aggregates[aggregate_index];
-                    if let Some(seen) = &mut slot.seen {
-                        if !seen.insert(HashKey::from_row(&args)) {
-                            continue;
-                        }
-                    }
-                    if let Some(ordered) = &mut slot.ordered {
-                        let key = order_vectors[aggregate_index]
-                            .iter()
-                            .map(|vector| vector.get(row).unwrap_or(Datum::Null))
-                            .collect();
-                        ordered.push(OrderedEntry { key, args });
-                    } else {
-                        slot.state.accumulate(&args).map_err(ExecError::Function)?;
-                    }
+                    accumulate_slot(
+                        slot,
+                        &argument_vectors[aggregate_index],
+                        &order_vectors[aggregate_index],
+                        row,
+                    )?;
                 }
             }
             return Ok(());
@@ -352,25 +387,13 @@ impl Aggregator {
                         _ => continue,
                     }
                 }
-                let args: Vec<Datum> = argument_vectors[aggregate_index]
-                    .iter()
-                    .map(|vector| vector.get(row).unwrap_or(Datum::Null))
-                    .collect();
                 let slot = &mut self.groups[group].aggregates[aggregate_index];
-                if let Some(seen) = &mut slot.seen {
-                    if !seen.insert(HashKey::from_row(&args)) {
-                        continue;
-                    }
-                }
-                if let Some(ordered) = &mut slot.ordered {
-                    let key = order_vectors[aggregate_index]
-                        .iter()
-                        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
-                        .collect();
-                    ordered.push(OrderedEntry { key, args });
-                } else {
-                    slot.state.accumulate(&args).map_err(ExecError::Function)?;
-                }
+                accumulate_slot(
+                    slot,
+                    &argument_vectors[aggregate_index],
+                    &order_vectors[aggregate_index],
+                    row,
+                )?;
             }
         }
         Ok(())

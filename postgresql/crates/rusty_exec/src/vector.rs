@@ -11,8 +11,7 @@ use rusty_types::oid::{
     OID_BIT, OID_BOOL, OID_BYTEA, OID_CHAR, OID_DATE, OID_DATEMULTIRANGE, OID_DATERANGE,
     OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT4MULTIRANGE, OID_INT4RANGE, OID_INT8,
     OID_INT8MULTIRANGE, OID_INT8RANGE, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_NAME,
-    OID_NUMERIC,
-    OID_NUMMULTIRANGE, OID_NUMRANGE, OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_NUMERIC, OID_NUMMULTIRANGE, OID_NUMRANGE, OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP,
     OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSMULTIRANGE, OID_TSQUERY, OID_TSRANGE, OID_TSTZMULTIRANGE,
     OID_TSTZRANGE, OID_TSVECTOR, OID_VARBIT, OID_XML,
 };
@@ -318,32 +317,12 @@ impl Vector {
                 Datum::Bytea(bytes) => Some(bytes.clone()),
                 _ => None,
             })?)),
-            OID_PG_LSN
-            | OID_BIT
-            | OID_VARBIT
-            | OID_DATE
-            | OID_TIME
-            | OID_TIMETZ
-            | OID_TIMESTAMP
-            | OID_TIMESTAMPTZ
-            | OID_INTERVAL
-            | OID_JSON
-            | OID_JSONB
-            | OID_INT4RANGE
-            | OID_INT8RANGE
-            | OID_NUMRANGE
-            | OID_DATERANGE
-            | OID_TSRANGE
-            | OID_TSTZRANGE
-            | OID_INT4MULTIRANGE
-            | OID_INT8MULTIRANGE
-            | OID_NUMMULTIRANGE
-            | OID_DATEMULTIRANGE
-            | OID_TSMULTIRANGE
-            | OID_TSTZMULTIRANGE
-            | OID_TSVECTOR
-            | OID_TSQUERY
-            | OID_XML => Ok(Self::Datum(
+            OID_PG_LSN | OID_BIT | OID_VARBIT | OID_DATE | OID_TIME | OID_TIMETZ
+            | OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_INTERVAL | OID_JSON | OID_JSONB
+            | OID_INT4RANGE | OID_INT8RANGE | OID_NUMRANGE | OID_DATERANGE | OID_TSRANGE
+            | OID_TSTZRANGE | OID_INT4MULTIRANGE | OID_INT8MULTIRANGE | OID_NUMMULTIRANGE
+            | OID_DATEMULTIRANGE | OID_TSMULTIRANGE | OID_TSTZMULTIRANGE | OID_TSVECTOR
+            | OID_TSQUERY | OID_XML => Ok(Self::Datum(
                 values
                     .iter()
                     .map(|value| {
@@ -392,16 +371,66 @@ impl Vector {
     pub fn take(&self, indices: &[usize]) -> Self {
         match self {
             Self::Null(_) => Self::Null(indices.len()),
-            Self::Bool(values) => Self::Bool(indices.iter().map(|&i| values.get(i).copied().unwrap_or(None)).collect()),
-            Self::Int2(values) => Self::Int2(indices.iter().map(|&i| values.get(i).copied().unwrap_or(None)).collect()),
-            Self::Int4(values) => Self::Int4(indices.iter().map(|&i| values.get(i).copied().unwrap_or(None)).collect()),
-            Self::Int8(values) => Self::Int8(indices.iter().map(|&i| values.get(i).copied().unwrap_or(None)).collect()),
-            Self::Float4(values) => Self::Float4(indices.iter().map(|&i| values.get(i).copied().unwrap_or(None)).collect()),
-            Self::Float8(values) => Self::Float8(indices.iter().map(|&i| values.get(i).copied().unwrap_or(None)).collect()),
-            Self::Numeric(values) => Self::Numeric(indices.iter().map(|&i| values.get(i).cloned().unwrap_or(None)).collect()),
-            Self::Text(values) => Self::Text(indices.iter().map(|&i| values.get(i).cloned().unwrap_or(None)).collect()),
-            Self::Bytes(values) => Self::Bytes(indices.iter().map(|&i| values.get(i).cloned().unwrap_or(None)).collect()),
-            Self::Datum(values) => Self::Datum(indices.iter().map(|&i| values.get(i).cloned().unwrap_or(None)).collect()),
+            Self::Bool(values) => Self::Bool(
+                indices
+                    .iter()
+                    .map(|&i| values.get(i).copied().unwrap_or(None))
+                    .collect(),
+            ),
+            Self::Int2(values) => Self::Int2(
+                indices
+                    .iter()
+                    .map(|&i| values.get(i).copied().unwrap_or(None))
+                    .collect(),
+            ),
+            Self::Int4(values) => Self::Int4(
+                indices
+                    .iter()
+                    .map(|&i| values.get(i).copied().unwrap_or(None))
+                    .collect(),
+            ),
+            Self::Int8(values) => Self::Int8(
+                indices
+                    .iter()
+                    .map(|&i| values.get(i).copied().unwrap_or(None))
+                    .collect(),
+            ),
+            Self::Float4(values) => Self::Float4(
+                indices
+                    .iter()
+                    .map(|&i| values.get(i).copied().unwrap_or(None))
+                    .collect(),
+            ),
+            Self::Float8(values) => Self::Float8(
+                indices
+                    .iter()
+                    .map(|&i| values.get(i).copied().unwrap_or(None))
+                    .collect(),
+            ),
+            Self::Numeric(values) => Self::Numeric(
+                indices
+                    .iter()
+                    .map(|&i| values.get(i).cloned().unwrap_or(None))
+                    .collect(),
+            ),
+            Self::Text(values) => Self::Text(
+                indices
+                    .iter()
+                    .map(|&i| values.get(i).cloned().unwrap_or(None))
+                    .collect(),
+            ),
+            Self::Bytes(values) => Self::Bytes(
+                indices
+                    .iter()
+                    .map(|&i| values.get(i).cloned().unwrap_or(None))
+                    .collect(),
+            ),
+            Self::Datum(values) => Self::Datum(
+                indices
+                    .iter()
+                    .map(|&i| values.get(i).cloned().unwrap_or(None))
+                    .collect(),
+            ),
             Self::Dictionary { .. } => {
                 let datums: Vec<Datum> = indices
                     .iter()
@@ -467,7 +496,6 @@ impl Vector {
             },
         }
     }
-
 }
 
 /// Counts `true` entries in `mask` up to `len`.
@@ -777,6 +805,13 @@ impl Batch {
     #[must_use]
     pub fn filter(&self, mask: &[bool]) -> Self {
         let kept = count_mask(mask, self.len);
+        self.filter_with_kept(mask, kept)
+    }
+
+    /// Keeps only the rows whose mask entry is `true`, using a precomputed
+    /// number of kept rows to avoid recounting the mask.
+    #[must_use]
+    pub(crate) fn filter_with_kept(&self, mask: &[bool], kept: usize) -> Self {
         let tids = self.tids.as_ref().map(|tids| {
             let limit = self.len.min(mask.len()).min(tids.len());
             let mut out = Vec::with_capacity(kept);

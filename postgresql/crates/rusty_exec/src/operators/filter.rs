@@ -41,7 +41,7 @@ impl ExecNode for FilterNode {
             if mask.all_false {
                 continue;
             }
-            let filtered = batch.filter(&mask.bits);
+            let filtered = batch.filter_with_kept(&mask.bits, mask.kept);
             if !filtered.is_empty() {
                 return Some(Ok(filtered));
             }
