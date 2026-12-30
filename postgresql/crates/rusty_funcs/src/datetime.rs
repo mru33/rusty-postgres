@@ -2111,10 +2111,10 @@ fn checked_time(hour: i32, minute: i32, second: f64) -> Result<Time, FuncError> 
             "time field value out of range: {hour}:{minute:02}:{sec}"
         )));
     }
-    let micros = (second * 1_000_000.0).round() as i64;
-    let whole = (micros / 1_000_000) as u32;
-    let fraction = (micros % 1_000_000) as u32;
-    Time::from_hms_micro(hour as u32, minute as u32, whole, fraction).map_err(|_| {
+    let total_micros = i64::from(hour) * 3_600_000_000
+        + i64::from(minute) * 60_000_000
+        + (second * 1_000_000.0).round() as i64;
+    Time::from_micros(total_micros).map_err(|_| {
         let sec = format_time_seconds(second);
         FuncError::DateTimeFieldOutOfRange(format!(
             "time field value out of range: {hour}:{minute:02}:{sec}"
