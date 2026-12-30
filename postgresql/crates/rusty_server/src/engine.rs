@@ -27600,7 +27600,13 @@ impl EngineInner {
             user,
             &plan_oids,
         )));
-        let plan = rewrite_index_only(plan.clone());
+        let rewritten;
+        let plan = if plan_contains_index_only_scan(plan) {
+            rewritten = rewrite_index_only(plan.clone());
+            &rewritten
+        } else {
+            plan
+        };
         let has_sequences = !self.ddl.sequences.is_empty()
             || self
                 .catalog
@@ -28673,6 +28679,29 @@ impl EngineInner {
         let checksum = rusty_storage::crc32c(&bytes);
         put_u32(&mut bytes, checksum);
         write_atomic(&self.relations_path, &bytes)
+    }
+}
+
+fn plan_contains_index_only_scan(plan: &Plan) -> bool {
+    match plan {
+        Plan::IndexOnlyScan(_) => true,
+        Plan::Filter(node) => plan_contains_index_only_scan(&node.input),
+        Plan::Project(node) => plan_contains_index_only_scan(&node.input),
+        Plan::Sort(node) => plan_contains_index_only_scan(&node.input),
+        Plan::Limit(node) => plan_contains_index_only_scan(&node.input),
+        Plan::HashAggregate(node) => plan_contains_index_only_scan(&node.input),
+        Plan::NestedLoopJoin(node) => {
+            plan_contains_index_only_scan(&node.left)
+                || plan_contains_index_only_scan(&node.right)
+        }
+        Plan::HashJoin(node) => {
+            plan_contains_index_only_scan(&node.build)
+                || plan_contains_index_only_scan(&node.probe)
+        }
+        Plan::Insert(node) => plan_contains_index_only_scan(&node.source),
+        Plan::Update(node) => plan_contains_index_only_scan(&node.input),
+        Plan::Delete(node) => plan_contains_index_only_scan(&node.input),
+        _ => false,
     }
 }
 
