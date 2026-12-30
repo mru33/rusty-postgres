@@ -669,7 +669,7 @@ fn array_fill_builds_arrays() {
 }
 
 #[test]
-fn array_search_functions_use_sql_null_semantics() {
+fn array_search_functions_match_null_elements() {
     let registry = Registry::bootstrap();
     let array = Datum::Array(vec![
         Datum::Int4(1),
@@ -678,10 +678,11 @@ fn array_search_functions_use_sql_null_semantics() {
         Datum::Null,
     ]);
 
-    // NULL is never equal to NULL in SQL comparisons.
+    // A NULL search argument locates NULL elements in the array search
+    // functions (unlike ordinary SQL equality).
     assert_eq!(
         call(&registry, "array_position", &[array.clone(), Datum::Null]),
-        Datum::Null
+        Datum::Int4(2)
     );
     assert_eq!(
         call(
@@ -689,24 +690,81 @@ fn array_search_functions_use_sql_null_semantics() {
             "array_position",
             &[array.clone(), Datum::Null, Datum::Int4(1)]
         ),
+        Datum::Int4(2)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "array_position",
+            &[array.clone(), Datum::Null, Datum::Int4(3)]
+        ),
+        Datum::Int4(4)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "array_position",
+            &[array.clone(), Datum::Null, Datum::Int4(5)]
+        ),
         Datum::Null
     );
     assert_eq!(
         call(&registry, "array_positions", &[array.clone(), Datum::Null]),
-        Datum::Array(vec![])
+        Datum::Array(vec![Datum::Int4(2), Datum::Int4(4)])
     );
     assert_eq!(
         call(&registry, "array_remove", &[array.clone(), Datum::Null]),
-        array
+        Datum::Array(vec![Datum::Int4(1), Datum::Int4(2)])
     );
     let replaced = Datum::Array(vec![Datum::Int4(1), Datum::Null, Datum::Int4(2)]);
     assert_eq!(
         call(
             &registry,
             "array_replace",
-            &[replaced.clone(), Datum::Null, Datum::Int4(9)]
+            &[replaced, Datum::Null, Datum::Int4(9)]
         ),
-        replaced
+        Datum::Array(vec![Datum::Int4(1), Datum::Int4(9), Datum::Int4(2)])
+    );
+}
+
+#[test]
+fn array_position_start_clamps_to_first_element() {
+    let registry = Registry::bootstrap();
+    let array = Datum::Array(vec![
+        Datum::Int4(1),
+        Datum::Int4(2),
+        Datum::Int4(1),
+        Datum::Int4(3),
+    ]);
+
+    // PostgreSQL starts at the first element for any start at or below 1 and
+    // reports the element's absolute position.
+    for start in [i32::MIN, -9, -1, 0, 1] {
+        assert_eq!(
+            call(
+                &registry,
+                "array_position",
+                &[array.clone(), Datum::Int4(1), Datum::Int4(start)]
+            ),
+            Datum::Int4(1),
+            "start {start}"
+        );
+    }
+    assert_eq!(
+        call(
+            &registry,
+            "array_position",
+            &[array.clone(), Datum::Int4(1), Datum::Int4(2)]
+        ),
+        Datum::Int4(3)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "array_position",
+            &[array, Datum::Int4(1), Datum::Int4(4)]
+        ),
+        Datum::Null
     );
 }
 
@@ -1095,25 +1153,25 @@ fn chr_and_ascii() {
     assert_eq!(call(&registry, "ascii", &[text("")]), Datum::Int4(0));
 
     let null_err = call_err(&registry, "chr", &[Datum::Int4(0)]);
-    assert_eq!(null_err.sqlstate(), "22021");
+    assert_eq!(null_err.sqlstate(), "54000");
     assert_eq!(null_err.to_string(), "null character not permitted");
 
     let negative_err = call_err(&registry, "chr", &[Datum::Int4(-1)]);
-    assert_eq!(negative_err.sqlstate(), "22021");
+    assert_eq!(negative_err.sqlstate(), "22023");
     assert_eq!(
         negative_err.to_string(),
-        "requested character too large for encoding: -1"
+        "character number must be positive"
     );
 
     let too_large_err = call_err(&registry, "chr", &[Datum::Int4(1_114_112)]);
-    assert_eq!(too_large_err.sqlstate(), "22021");
+    assert_eq!(too_large_err.sqlstate(), "54000");
     assert_eq!(
         too_large_err.to_string(),
         "requested character too large for encoding: 1114112"
     );
 
     let surrogate_err = call_err(&registry, "chr", &[Datum::Int4(55_296)]);
-    assert_eq!(surrogate_err.sqlstate(), "22021");
+    assert_eq!(surrogate_err.sqlstate(), "54000");
     assert_eq!(
         surrogate_err.to_string(),
         "requested character not valid for encoding: 55296"

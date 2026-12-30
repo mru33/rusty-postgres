@@ -506,11 +506,24 @@ fn array_cat(args: &[Datum]) -> Result<Datum, FuncError> {
     })
 }
 
-/// Returns true when two datums are considered equal by array search functions.
-///
-/// PostgreSQL uses SQL equality semantics, so `NULL` never matches `NULL`.
+/// Returns true when two datums are considered equal by array containment
+/// operators. Ordinary SQL equality applies, so `NULL` never matches `NULL`.
 fn array_element_eq(left: &Datum, right: &Datum) -> bool {
     !left.is_null() && !right.is_null() && left == right
+}
+
+/// Returns true when an array element matches the search element of
+/// `array_position`, `array_remove` and related functions.
+///
+/// These functions treat a `NULL` search argument as a request to locate
+/// `NULL` elements, so two `NULL` values match even though ordinary SQL
+/// equality would yield `NULL`.
+fn array_search_match(element: &Datum, target: &Datum) -> bool {
+    match (element, target) {
+        (Datum::Null, Datum::Null) => true,
+        (Datum::Null, _) | (_, Datum::Null) => false,
+        (left, right) => left == right,
+    }
 }
 
 /// `array_position(array, element)`.
@@ -520,7 +533,10 @@ fn array_position(args: &[Datum]) -> Result<Datum, FuncError> {
     }
     let items = array_arg(args, 0)?;
     let target = args.get(1).cloned().unwrap_or(Datum::Null);
-    match items.iter().position(|item| array_element_eq(item, &target)) {
+    match items
+        .iter()
+        .position(|item| array_search_match(item, &target))
+    {
         Some(index) => count(index + 1),
         None => Ok(Datum::Null),
     }
@@ -533,18 +549,24 @@ fn array_position_start(args: &[Datum]) -> Result<Datum, FuncError> {
     }
     let items = array_arg(args, 0)?;
     let target = args.get(1).cloned().unwrap_or(Datum::Null);
-    let start = int_arg(args, 2)?;
-    if start < 1 {
-        return Err(FuncError::InvalidArgument(
-            "array_position start must be positive".into(),
-        ));
-    }
-    let skip = usize::try_from(start - 1).unwrap_or(usize::MAX);
+    let start = match args.get(2) {
+        Some(Datum::Null) => {
+            return Err(FuncError::Runtime {
+                sqlstate: "22004",
+                message: "initial position must not be null".into(),
+            });
+        }
+        Some(Datum::Int4(value)) => *value,
+        Some(other) => return Err(wrong_type("integer", Some(other))),
+        None => return Err(wrong_type("integer", None)),
+    };
+    // A start at or before the first element begins the search at the head.
+    let skip = if start <= 1 { 0 } else { (start - 1) as usize };
     match items
         .iter()
         .enumerate()
         .skip(skip)
-        .find(|(_, item)| array_element_eq(item, &target))
+        .find(|(_, item)| array_search_match(item, &target))
     {
         Some((index, _)) => count(index + 1),
         None => Ok(Datum::Null),
@@ -561,7 +583,7 @@ fn array_remove(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Array(
         items
             .iter()
-            .filter(|item| !array_element_eq(item, &target))
+            .filter(|item| !array_search_match(item, &target))
             .cloned()
             .collect(),
     ))
@@ -579,7 +601,7 @@ fn array_replace(args: &[Datum]) -> Result<Datum, FuncError> {
         items
             .iter()
             .map(|item| {
-                if array_element_eq(item, &from) {
+                if array_search_match(item, &from) {
                     to.clone()
                 } else {
                     item.clone()
@@ -962,7 +984,7 @@ fn array_positions(args: &[Datum]) -> Result<Datum, FuncError> {
     let positions: Vec<Datum> = items
         .iter()
         .enumerate()
-        .filter(|(_, item)| array_element_eq(item, &target))
+        .filter(|(_, item)| array_search_match(item, &target))
         .map(|(index, _)| Datum::Int4(index as i32 + 1))
         .collect();
     Ok(Datum::Array(positions))

@@ -166,3 +166,44 @@ fn repeat_and_pad_report_program_limit_exceeded_sqlstate() {
     assert_eq!(err.sqlstate(), "54000");
     assert_eq!(err.to_string(), "requested length too large");
 }
+
+#[test]
+fn chr_error_sqlstates_match_postgresql() {
+    let registry = Registry::bootstrap();
+
+    let err = call_err(&registry, "chr", &[Datum::Int4(0)]);
+    assert_eq!(err.sqlstate(), "54000");
+    assert_eq!(err.to_string(), "null character not permitted");
+
+    let err = call_err(&registry, "chr", &[Datum::Int4(-1)]);
+    assert_eq!(err.sqlstate(), "22023");
+    assert_eq!(err.to_string(), "character number must be positive");
+
+    let err = call_err(&registry, "chr", &[Datum::Int4(1_114_112)]);
+    assert_eq!(err.sqlstate(), "54000");
+    assert_eq!(
+        err.to_string(),
+        "requested character too large for encoding: 1114112"
+    );
+
+    let err = call_err(&registry, "chr", &[Datum::Int4(55_296)]);
+    assert_eq!(err.sqlstate(), "54000");
+    assert_eq!(
+        err.to_string(),
+        "requested character not valid for encoding: 55296"
+    );
+}
+
+#[test]
+fn array_position_null_start_reports_null_value_not_allowed() {
+    let registry = Registry::bootstrap();
+    let array = Datum::Array(vec![Datum::Int4(1), Datum::Int4(2)]);
+
+    let err = call_err(
+        &registry,
+        "array_position",
+        &[array, Datum::Int4(1), Datum::Null],
+    );
+    assert_eq!(err.sqlstate(), "22004");
+    assert_eq!(err.to_string(), "initial position must not be null");
+}
