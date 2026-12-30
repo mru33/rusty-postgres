@@ -3130,6 +3130,29 @@ impl IndexStorage {
         Ok(())
     }
 
+    /// Removes the entry matching `key` whose tuple identifier belongs to
+    /// `candidate_tids`, falling back to `fallback_tid` when no anchored
+    /// entry is found.
+    ///
+    /// A HOT update can leave an index entry pointing at an older line
+    /// pointer that now redirects to the current version, so index removal
+    /// must accept any identifier in the tuple's redirect chain rather than
+    /// only the newest tuple identifier.
+    fn delete_anchored(
+        &mut self,
+        key: &[Datum],
+        candidate_tids: &[u64],
+        fallback_tid: u64,
+    ) -> Result<(), DbError> {
+        let anchored_tid = self
+            .rows
+            .iter()
+            .find(|row| row.key == key && candidate_tids.contains(&row.tid))
+            .map(|row| row.tid)
+            .unwrap_or(fallback_tid);
+        self.delete(key, anchored_tid)
+    }
+
     /// Returns candidate tuple identifiers from the GIN posting lists.
     ///
     /// Returns `None` when the range carries no GIN-searchable condition or
@@ -4291,15 +4314,22 @@ impl HeapStore {
                     None => self.find_heap_tid_in(oid, old, true)?,
                 };
                 let old_tid = encode_heap_tid(tid);
-                let (new_tid, old_version) = {
+                let (new_tid, old_version, hot, anchor_tids) = {
                     let table =
                         ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
                     let TableStorage::Heap(table) = table else {
                         return Err(wrong_storage());
                     };
-                    table
-                        .update_with_history(tid, xid, command_id, new)
+                    let anchors = table
+                        .index_anchor_tids(tid)
                         .map_err(heap_error)?
+                        .into_iter()
+                        .map(encode_heap_tid)
+                        .collect::<Vec<_>>();
+                    let (new_tid, old_version, hot) = table
+                        .update_with_history(tid, xid, command_id, new)
+                        .map_err(heap_error)?;
+                    (new_tid, old_version, hot, anchors)
                 };
                 let new_tid = encode_heap_tid(new_tid);
                 let history_tid = encode_heap_tid(old_version);
@@ -4323,8 +4353,16 @@ impl HeapStore {
                         },
                     );
                 }
-                self.index_remove(oid, old, old_tid)?;
-                self.index_add(oid, new, new_tid, xid)?;
+                self.index_update_maintain(
+                    oid,
+                    old,
+                    new,
+                    &anchor_tids,
+                    old_tid,
+                    new_tid,
+                    xid,
+                    hot,
+                )?;
                 self.logical_changes.push(CapturedDmlChange {
                     relation_oid: oid.value(),
                     old_tid: Some(old_tid),
@@ -4404,6 +4442,7 @@ impl HeapStore {
     ) -> Result<u64, DbError> {
         let xid = self.xid;
         let command_id = self.command_id;
+        let mut heap_anchors: Vec<u64> = Vec::new();
         let raw_tid = match method {
             AccessMethod::Heap => {
                 let tid = match raw_tid {
@@ -4415,6 +4454,12 @@ impl HeapStore {
                 let TableStorage::Heap(table) = table else {
                     return Err(wrong_storage());
                 };
+                heap_anchors = table
+                    .index_anchor_tids(tid)
+                    .map_err(heap_error)?
+                    .into_iter()
+                    .map(encode_heap_tid)
+                    .collect();
                 table.delete(tid, xid, command_id).map_err(heap_error)?;
                 encode_heap_tid(tid)
             }
@@ -4447,7 +4492,11 @@ impl HeapStore {
                 },
             );
         }
-        self.index_remove(oid, row, raw_tid)?;
+        if method == AccessMethod::Heap {
+            self.index_remove_anchored(oid, row, &heap_anchors, raw_tid)?;
+        } else {
+            self.index_remove(oid, row, raw_tid)?;
+        }
         self.logical_changes.push(CapturedDmlChange {
             relation_oid: oid.value(),
             old_tid: Some(raw_tid),
@@ -4524,7 +4573,7 @@ impl HeapStore {
         self.compute_virtual_generated_columns(oid, &mut row)?;
         self.check_rls_with_check(oid, &row, RlsCommand::Insert)?;
         self.check_row_constraints(oid, &row)?;
-        self.check_unique(oid, &row, None)?;
+        self.check_unique(oid, &row, &[])?;
         self.check_row_foreign_keys(oid, &row)?;
         let mut stored = row.clone();
         self.clear_virtual_generated_columns(oid, &mut stored);
@@ -4565,7 +4614,8 @@ impl HeapStore {
         self.compute_virtual_generated_columns(oid, &mut new)?;
         self.check_rls_with_check(oid, &new, RlsCommand::Update)?;
         self.check_row_constraints(oid, &new)?;
-        self.check_unique(oid, &new, raw_tid)?;
+        let exclude_tids = self.unique_exclude_tids(oid, method, row_key)?;
+        self.check_unique(oid, &new, &exclude_tids)?;
         self.check_row_foreign_keys(oid, &new)?;
         let mut stored_new = new.clone();
         self.clear_virtual_generated_columns(oid, &mut stored_new);
@@ -4692,7 +4742,7 @@ impl HeapStore {
         &self,
         relation: Oid,
         values: &[Datum],
-        exclude: Option<u64>,
+        exclude_tids: &[u64],
     ) -> Result<(), DbError> {
         for index in self.indexes.values() {
             if index.entry.relation != relation || !index.entry.unique {
@@ -4702,16 +4752,39 @@ impl HeapStore {
                 continue;
             }
             let key = index_key(index, values)?;
-            for row in &index.rows {
-                if Some(row.tid) == exclude {
-                    continue;
-                }
-                if row.key == key && self.clog.get_status(row.xmin) != TransactionStatus::Aborted {
-                    return Err(unique_violation(&index.entry.name));
-                }
+            if unique_key_conflict(index, &key, exclude_tids, &self.clog) {
+                return Err(unique_violation(&index.entry.name));
             }
         }
         Ok(())
+    }
+
+    /// Tuple identifiers that may own the index entry of the heap tuple at
+    /// `row_key`: the current identifier plus every redirect-chain anchor.
+    fn unique_exclude_tids(
+        &mut self,
+        relation: Oid,
+        method: AccessMethod,
+        row_key: u64,
+    ) -> Result<Vec<u64>, DbError> {
+        if method != AccessMethod::Heap {
+            return Ok(vec![row_key]);
+        }
+        let tid = Tid::new((row_key >> 16) as u32, (row_key & 0xffff) as u16);
+        let table = ensure_storage(&mut self.relations, &self.data_dir, relation, method)?;
+        let TableStorage::Heap(heap) = table else {
+            return Ok(vec![row_key]);
+        };
+        let mut tids: Vec<u64> = heap
+            .index_anchor_tids(tid)
+            .map_err(heap_error)?
+            .into_iter()
+            .map(encode_heap_tid)
+            .collect();
+        if !tids.contains(&row_key) {
+            tids.push(row_key);
+        }
+        Ok(tids)
     }
 
     fn index_add(
@@ -4741,6 +4814,77 @@ impl HeapStore {
                 }
                 let key = index_key(index, values)?;
                 index.delete(&key, tid)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Maintains every index of `relation` after a heap update.
+    ///
+    /// When the update is HOT and an index's key and partial predicate are
+    /// unchanged, its existing entry stays valid: the referenced line pointer
+    /// redirects to the new version, so remove/add work is skipped. Every
+    /// other index has its old entry removed and a new one inserted. Removal
+    /// accepts any redirect-chain anchor because a skipped index can still be
+    /// anchored at an older line pointer.
+    #[allow(clippy::too_many_arguments)]
+    fn index_update_maintain(
+        &mut self,
+        relation: Oid,
+        old: &[Datum],
+        new: &[Datum],
+        anchor_tids: &[u64],
+        old_tid: u64,
+        new_tid: u64,
+        xmin: TransactionId,
+        hot: bool,
+    ) -> Result<(), DbError> {
+        for index in self.indexes.values_mut() {
+            if index.entry.relation != relation {
+                continue;
+            }
+            let old_matches = index_row_matches(index, old)?;
+            let new_matches = index_row_matches(index, new)?;
+            if !old_matches && !new_matches {
+                continue;
+            }
+            if old_matches && !new_matches {
+                let old_key = index_key(index, old)?;
+                index.delete_anchored(&old_key, anchor_tids, old_tid)?;
+                continue;
+            }
+            if !old_matches && new_matches {
+                let new_key = index_key(index, new)?;
+                index.insert(new_key, new_tid, xmin)?;
+                continue;
+            }
+            let old_key = index_key(index, old)?;
+            let new_key = index_key(index, new)?;
+            if hot && old_key == new_key {
+                continue;
+            }
+            index.delete_anchored(&old_key, anchor_tids, old_tid)?;
+            index.insert(new_key, new_tid, xmin)?;
+        }
+        Ok(())
+    }
+
+    /// Removes the index entries of a deleted heap row, accepting any
+    /// redirect-chain anchor as the entry identifier.
+    fn index_remove_anchored(
+        &mut self,
+        relation: Oid,
+        values: &[Datum],
+        anchor_tids: &[u64],
+        fallback_tid: u64,
+    ) -> Result<(), DbError> {
+        for index in self.indexes.values_mut() {
+            if index.entry.relation == relation {
+                if !index_row_matches(index, values)? {
+                    continue;
+                }
+                let key = index_key(index, values)?;
+                index.delete_anchored(&key, anchor_tids, fallback_tid)?;
             }
         }
         Ok(())
@@ -25250,6 +25394,16 @@ impl EngineInner {
                 });
             }
             index.rows = rebuilt;
+            index.eq_lookup.clear();
+            index.tid_xmin.clear();
+            for row in &index.rows {
+                index
+                    .eq_lookup
+                    .entry(IndexStorage::key_bytes(&row.key))
+                    .or_default()
+                    .push((row.tid, row.xmin));
+                index.tid_xmin.insert(row.tid, row.xmin);
+            }
             if matches!(index.backing, IndexBacking::Brin(_)) {
                 let mut brin_entries: Vec<(u32, Option<Vec<u8>>)> = index
                     .rows
@@ -28336,7 +28490,7 @@ impl EngineInner {
         &self,
         relation: Oid,
         values: &[Datum],
-        exclude: Option<u64>,
+        exclude_tids: &[u64],
     ) -> Result<(), DbError> {
         for index in self.indexes.values() {
             if index.entry.relation != relation || !index.entry.unique {
@@ -28346,13 +28500,8 @@ impl EngineInner {
                 continue;
             }
             let key = index_key(index, values)?;
-            for row in &index.rows {
-                if Some(row.tid) == exclude {
-                    continue;
-                }
-                if row.key == key && self.clog.get_status(row.xmin) != TransactionStatus::Aborted {
-                    return Err(unique_violation(&index.entry.name));
-                }
+            if unique_key_conflict(index, &key, exclude_tids, &self.clog) {
+                return Err(unique_violation(&index.entry.name));
             }
         }
         Ok(())
@@ -28691,7 +28840,7 @@ impl EngineInner {
             check_rls_with_check_row(&rls, relation_oid, &full, RlsCommand::Insert)?;
             self.check_row_check_constraints(relation_oid, &full)?;
             self.check_row_domain_constraints(relation_oid, &full)?;
-            self.check_unique_direct(relation_oid, &full, None)?;
+            self.check_unique_direct(relation_oid, &full, &[])?;
             self.check_copy_row_foreign_keys(
                 &foreign_keys,
                 relation_oid,
@@ -32200,6 +32349,27 @@ fn index_row_matches(index: &IndexStorage, values: &[Datum]) -> Result<bool, DbE
         }
         None => Ok(true),
     }
+}
+
+/// Reports whether a unique index already holds a live entry for `key`
+/// outside the tuple identifiers being updated.
+///
+/// The probe uses the maintained encoded-key hash map so uniqueness checks
+/// are constant time per index. Entries from aborted transactions are
+/// ignored, matching the sequential index scan.
+fn unique_key_conflict(
+    index: &IndexStorage,
+    key: &[Datum],
+    exclude_tids: &[u64],
+    clog: &Clog,
+) -> bool {
+    let key_bytes = IndexStorage::key_bytes(key);
+    let Some(entries) = index.eq_lookup.get(&key_bytes) else {
+        return false;
+    };
+    entries.iter().any(|(tid, xmin)| {
+        !exclude_tids.contains(tid) && clog.get_status(*xmin) != TransactionStatus::Aborted
+    })
 }
 
 /// Returns the `DROP` keyword name for a relation kind.

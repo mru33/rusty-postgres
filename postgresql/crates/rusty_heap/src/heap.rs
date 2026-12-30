@@ -1224,15 +1224,18 @@ impl HeapTable {
         values: &[Datum],
     ) -> Result<Tid, HeapError> {
         self.update_with_history(tid, xmax, cid, values)
-            .map(|(new, _)| new)
+            .map(|(new, _, _)| new)
     }
 
     /// Updates the tuple at `tid` like [`update`](Self::update) and also
-    /// returns the physical location of the superseded version.
+    /// returns the physical location of the superseded version and whether
+    /// the update was HOT.
     ///
     /// The second value identifies the line pointer holding the old tuple
     /// payload: the history item for a HOT update, or the old line pointer
-    /// itself otherwise.
+    /// itself otherwise. The third value is `true` when the new version was
+    /// placed on the same page and the old line pointer became a redirect, so
+    /// index entries that still reference it remain valid.
     ///
     /// # Errors
     ///
@@ -1243,7 +1246,7 @@ impl HeapTable {
         xmax: TransactionId,
         cid: CommandId,
         values: &[Datum],
-    ) -> Result<(Tid, Tid), HeapError> {
+    ) -> Result<(Tid, Tid, bool), HeapError> {
         let new_header = HeapTupleHeader::new(xmax, cid);
         let encoded = self.encode_values(&new_header, values)?;
         if encoded.len() > MAX_ITEM_SIZE {
@@ -1349,7 +1352,7 @@ impl HeapTable {
                 u16::try_from(history_index).map_err(|_| HeapError::TooLarge)?,
             );
             self.notify_index(|maintenance| maintenance.on_update(tid, new, &columns, true));
-            return Ok((new, old));
+            return Ok((new, old, true));
         }
 
         let (was_visible, old_index) = self.modify_main(tid.block, |page| {
@@ -1387,7 +1390,49 @@ impl HeapTable {
             u16::try_from(old_index).map_err(|_| HeapError::TooLarge)?,
         );
         self.notify_index(|maintenance| maintenance.on_update(tid, new, &columns, false));
-        Ok((new, old))
+        Ok((new, old, false))
+    }
+
+    /// Returns the line-pointer identifiers an index entry for the tuple at
+    /// `tid` may currently reference.
+    ///
+    /// Index entries normally point at the newest version's line pointer, but
+    /// a HOT update turns that pointer into a redirect while the entry can be
+    /// left in place. Later index maintenance may therefore need to remove an
+    /// entry anchored at any redirect hop of the same chain. The result contains
+    /// the supplied identifier, the resolved final version and every redirect
+    /// item whose chain ends at that version, all on the same block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError::Corrupt`] when the page or a redirect chain is
+    /// malformed, and storage errors when the page cannot be read.
+    pub fn index_anchor_tids(&self, tid: Tid) -> Result<Vec<Tid>, HeapError> {
+        let page = self.read_main(tid.block)?;
+        page.validate()?;
+        let count = page.item_count();
+        let target = resolve_item(&page, usize::from(tid.offset))?;
+        let mut anchors = Vec::new();
+        let mut push = |index: usize, anchors: &mut Vec<Tid>| {
+            let anchor = Tid::new(tid.block, u16::try_from(index).unwrap_or(u16::MAX));
+            if !anchors.contains(&anchor) {
+                anchors.push(anchor);
+            }
+        };
+        push(usize::from(tid.offset), &mut anchors);
+        push(target, &mut anchors);
+        for index in 0..count {
+            if page.item_id(index)?.flags() != LP_REDIRECT {
+                continue;
+            }
+            let Some(chain) = redirect_chain(&page, index)? else {
+                continue;
+            };
+            if chain.final_index == target {
+                push(index, &mut anchors);
+            }
+        }
+        Ok(anchors)
     }
 
     /// Marks every version in the update lineage starting at `tid` as aborted.
