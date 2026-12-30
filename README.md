@@ -14,7 +14,7 @@ A PostgreSQL-compatible database server written from scratch in Rust (`std` only
 | Wire protocol | libpq v3 | Simple + extended protocol; `psql` works for covered flows | Partial/working for covered cases |
 | Behavioral compatibility (curated harness) | Reference behavior | 23/23 pass, 0 fail, 0 skip (`scripts/behavioral_parity.py`) | Small curated smoke set |
 | Performance (release build, local microbench) | Reference baseline | PK point selects ~1.5x PostgreSQL after a direct index→heap fast path; scan/join/write paths still ~9-20x slower (see numbers below) | **Not performance-parity** |
-| Server e2e tests | PG regression suite (not count-comparable) | 782 Rust e2e tests + 72 utility tests | Project test coverage indicator |
+| Server e2e tests | PG regression suite (not count-comparable) | 787 Rust e2e tests (including 72 utility/DDL tests) | Project test coverage indicator |
 
 **Important:** name-surface parity is not semantic parity. Many internal/support/opclass/handler functions are registered with correct signatures and safe behavior; user-visible behavior is only proven where covered by tests.
 
