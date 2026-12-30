@@ -1077,32 +1077,69 @@ where
     let right = right_rows.max(1.0);
     let mut result = 1.0;
     for qual in quals {
-        result *= match qual {
-            Expr::Op {
-                op: OpKind::Eq,
-                left: expr_left,
-                right: expr_right,
-                ..
-            } if is_cross_equality(expr_left, expr_right) => {
-                let left_stats = column_stats_for_expr(expr_left, lookup);
-                let right_stats = column_stats_for_expr(expr_right, lookup);
-                match (left_stats, right_stats) {
-                    (Some(left_stats), Some(right_stats))
-                        if left_stats.distinct_count > 0.0 && right_stats.distinct_count > 0.0 =>
-                    {
-                        let ndistinct = left_stats
-                            .distinct_count
-                            .max(right_stats.distinct_count)
-                            .max(1.0);
-                        1.0 / ndistinct
-                    }
-                    _ => 1.0 / left.max(right),
-                }
-            }
-            _ => DEFAULT_INEQ_SEL,
-        };
+        result *= join_qual_selectivity(qual, left, right, lookup);
     }
     clamp_selectivity(result)
+}
+
+/// Reference-slice form of [`join_selectivity_with_stats`], allowing callers
+/// that hold borrowed predicates to avoid cloning them.
+pub fn join_selectivity_refs<'a, F>(
+    quals: &[&Expr],
+    left_rows: f64,
+    right_rows: f64,
+    lookup: &F,
+) -> f64
+where
+    F: Fn(&Var) -> Option<&'a ColumnStatistics>,
+{
+    if quals.is_empty() {
+        return 1.0;
+    }
+    let left = left_rows.max(1.0);
+    let right = right_rows.max(1.0);
+    let mut result = 1.0;
+    for qual in quals {
+        result *= join_qual_selectivity(qual, left, right, lookup);
+    }
+    clamp_selectivity(result)
+}
+
+/// Selectivity of one join condition, shared by the owned and borrowed entry
+/// points.
+fn join_qual_selectivity<'a, F>(
+    qual: &Expr,
+    left: f64,
+    right: f64,
+    lookup: &F,
+) -> f64
+where
+    F: Fn(&Var) -> Option<&'a ColumnStatistics>,
+{
+    match qual {
+        Expr::Op {
+            op: OpKind::Eq,
+            left: expr_left,
+            right: expr_right,
+            ..
+        } if is_cross_equality(expr_left, expr_right) => {
+            let left_stats = column_stats_for_expr(expr_left, lookup);
+            let right_stats = column_stats_for_expr(expr_right, lookup);
+            match (left_stats, right_stats) {
+                (Some(left_stats), Some(right_stats))
+                    if left_stats.distinct_count > 0.0 && right_stats.distinct_count > 0.0 =>
+                {
+                    let ndistinct = left_stats
+                        .distinct_count
+                        .max(right_stats.distinct_count)
+                        .max(1.0);
+                    1.0 / ndistinct
+                }
+                _ => 1.0 / left.max(right),
+            }
+        }
+        _ => DEFAULT_INEQ_SEL,
+    }
 }
 
 fn no_column_statistics<'a>(_var: &Var) -> Option<&'a ColumnStatistics> {

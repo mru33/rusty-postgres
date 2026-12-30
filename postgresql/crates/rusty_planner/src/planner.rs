@@ -184,26 +184,30 @@ impl<'a> Planner<'a> {
             return self.wrap_subplans(plan, query, &None);
         }
         let needed = needed_columns(query);
-        let (where_clause, semi_joins) = extract_semi_joins(&query.where_clause);
+        let semi_joins = find_semi_joins(&query.where_clause);
+        let stripped_where;
+        let where_clause: &Option<Expr> = if semi_joins.is_empty() {
+            &query.where_clause
+        } else {
+            stripped_where = strip_semi_joins(&query.where_clause);
+            &stripped_where
+        };
         let distinct_sort = if query.distinct_on.is_empty() {
             Vec::new()
         } else {
             distinct_sort_keys(query)
         };
-        let ordering: Vec<SortGroupClause> = if distinct_sort.is_empty() {
-            query.sort_clause.clone()
+        let required_sort: Option<&[SortGroupClause]> = if !distinct_sort.is_empty() {
+            Some(distinct_sort.as_slice())
+        } else if !query.sort_clause.is_empty() {
+            Some(query.sort_clause.as_slice())
         } else {
-            distinct_sort.clone()
-        };
-        let required_sort = if ordering.is_empty() {
             None
-        } else {
-            Some(ordering.as_slice())
         };
         let mut plan = self.plan_from_where(
             &query.rtable,
             &query.jointree,
-            &where_clause,
+            where_clause,
             Some(&needed),
             required_sort,
         )?;
@@ -245,7 +249,7 @@ impl<'a> Planner<'a> {
             plan = self.plan_limit(plan, query.limit, query.offset.unwrap_or(0));
         }
 
-        self.wrap_subplans(plan, query, &where_clause)
+        self.wrap_subplans(plan, query, where_clause)
     }
 
     /// Builds the scan/join/filter part shared by `SELECT`, `UPDATE` and
@@ -258,8 +262,7 @@ impl<'a> Planner<'a> {
         needed: Option<&std::collections::BTreeSet<(usize, i16)>>,
         required_sort: Option<&[SortGroupClause]>,
     ) -> Result<Plan, PlannerError> {
-        let parts = self.classify(rtable, jointree, where_clause);
-        let scans = self.build_scans(rtable, &parts.scan_filters, needed, required_sort)?;
+        let mut parts = self.classify(rtable, jointree, where_clause);
 
         if rtable.is_empty() {
             let filter = combine_conjuncts(parts.top_filters);
@@ -273,12 +276,26 @@ impl<'a> Planner<'a> {
             }));
         }
 
+        // A single relation without outer/correlated joining needs no join
+        // assembly or scan map: build its access path directly.
+        if rtable.len() == 1 && !parts.has_outer {
+            let rte = &rtable[0];
+            let filters = parts
+                .scan_filters
+                .remove(&rte.rte_index)
+                .unwrap_or_default();
+            let scan = self.best_scan(rte, filters, needed, required_sort, rtable)?;
+            return Ok(apply_filters(scan, parts.top_filters, &self.model));
+        }
+
+        let mut scans = self.build_scans(rtable, parts.scan_filters, needed, required_sort)?;
+
         if parts.has_outer {
-            let base = self.plan_direct_tree(jointree, &scans, rtable);
+            let base = self.plan_direct_tree(jointree, &mut scans, rtable);
             return Ok(apply_filters(base, parts.top_filters, &self.model));
         }
 
-        let base = self.plan_inner_joins(&scans, &parts.join_predicates, rtable);
+        let base = self.plan_inner_joins(scans, &parts.join_predicates, rtable);
         Ok(apply_filters(base, parts.top_filters, &self.model))
     }
 
@@ -300,41 +317,50 @@ impl<'a> Planner<'a> {
             top_filters: Vec::new(),
             has_outer: preserve_tree,
         };
+        let mut refs_buffer = Vec::new();
 
         if let Some(where_clause) = where_clause {
-            for conjunct in split_conjuncts(where_clause.clone()) {
-                let refs = conjunct.referenced_rtes();
-                if refs.is_empty() {
-                    parts.top_filters.push(conjunct);
+            for_each_conjunct(where_clause, &mut |conjunct| {
+                conjunct_rte_refs(conjunct, &mut refs_buffer);
+                if refs_buffer.is_empty() {
+                    parts.top_filters.push(conjunct.clone());
                 } else if preserve_tree {
                     // WHERE runs after outer joins and correlated joins;
                     // pushing it below one would change which rows are
                     // preserved or lose the outer reference.
-                    parts.top_filters.push(conjunct);
-                } else if refs.len() == 1 {
+                    parts.top_filters.push(conjunct.clone());
+                } else if refs_buffer.len() == 1 {
+                    let rte_index = refs_buffer[0];
                     parts
                         .scan_filters
-                        .entry(refs[0])
+                        .entry(rte_index)
                         .or_default()
-                        .push(conjunct);
+                        .push(conjunct.clone());
                 } else {
+                    let rels = refs_buffer.iter().copied().collect();
                     parts.join_predicates.push(JoinPredicate {
-                        rels: refs.into_iter().collect(),
-                        expr: conjunct,
+                        rels,
+                        expr: conjunct.clone(),
                     });
                 }
-            }
+            });
         }
 
         if !preserve_tree {
             collect_inner_quals(jointree, &mut |qual| {
-                let refs = qual.referenced_rtes();
-                if refs.len() == 1 {
-                    parts.scan_filters.entry(refs[0]).or_default().push(qual);
+                conjunct_rte_refs(qual, &mut refs_buffer);
+                if refs_buffer.len() == 1 {
+                    let rte_index = refs_buffer[0];
+                    parts
+                        .scan_filters
+                        .entry(rte_index)
+                        .or_default()
+                        .push(qual.clone());
                 } else {
+                    let rels = refs_buffer.iter().copied().collect();
                     parts.join_predicates.push(JoinPredicate {
-                        rels: refs.into_iter().collect(),
-                        expr: qual,
+                        rels,
+                        expr: qual.clone(),
                     });
                 }
             });
@@ -350,19 +376,20 @@ impl<'a> Planner<'a> {
     fn build_scans(
         &self,
         rtable: &[RangeTblEntry],
-        scan_filters: &BTreeMap<usize, Vec<Expr>>,
+        mut scan_filters: BTreeMap<usize, Vec<Expr>>,
         needed: Option<&std::collections::BTreeSet<(usize, i16)>>,
         required_sort: Option<&[SortGroupClause]>,
-    ) -> Result<BTreeMap<usize, Plan>, PlannerError> {
-        let mut scans = BTreeMap::new();
+    ) -> Result<ScanMap, PlannerError> {
+        let mut scans = Vec::with_capacity(rtable.len());
         for rte in rtable {
             let filters = scan_filters
-                .get(&rte.rte_index)
-                .cloned()
+                .remove(&rte.rte_index)
                 .unwrap_or_default();
             let plan = self.best_scan(rte, filters, needed, required_sort, rtable)?;
-            scans.insert(rte.rte_index, plan);
+            scans.push((rte.rte_index, Some(plan)));
         }
+        // Match the previous BTreeMap iteration order (ascending RTE index).
+        scans.sort_by_key(|(index, _)| *index);
         Ok(scans)
     }
 
@@ -392,10 +419,13 @@ impl<'a> Planner<'a> {
             .iter()
             .map(|column| PlanColumn::new(&column.name, column.type_oid))
             .collect();
-        let seq_filter = combine_conjuncts(filters.clone());
-        let seq_select = seq_filter
-            .as_ref()
-            .map_or(1.0, |expr| self.selectivity_for(expr, rtable));
+        // A conjunction's selectivity is the product of its conjuncts, so the
+        // combined filter expression does not need to be built before the
+        // index paths are evaluated.
+        let seq_select: f64 = filters
+            .iter()
+            .map(|expr| self.selectivity_for(expr, rtable))
+            .product();
         let mut seq_cost = self.model.seq_scan(relation_stats, seq_select);
         if !self.model.enable_seqscan {
             seq_cost.total += DISABLE_PATH_COST;
@@ -410,23 +440,12 @@ impl<'a> Planner<'a> {
             required_sort,
         );
         let mut best_effective = seq_effective;
-        let mut best_plan = Plan::SeqScan(SeqScan {
-            rte_index: rte.rte_index,
-            alias: rte.alias.clone(),
-            relation_name: rte.relation_name.clone(),
-            relation_oid: rte.relation_oid,
-            filter: seq_filter.clone(),
-            parallel_aware: false,
-            schema: schema.clone(),
-            stats: NodeStats::new(
-                seq_cost,
-                relation_stats.tuples * seq_select,
-                relation_stats.width,
-            ),
-        });
 
+        // Parallel sequential scan, if cheaper. The plan itself is built only
+        // after the index paths have been compared, so the filter is moved
+        // into exactly one node.
         let workers = self.model.parallel_workers(relation_stats.pages);
-        if workers > 0 && self.model.enable_seqscan {
+        let gather = if workers > 0 && self.model.enable_seqscan {
             let gather_cost = self.model.gather(seq_cost, seq_rows, workers);
             let gather_effective = effective_cost(
                 &self.model,
@@ -438,25 +457,15 @@ impl<'a> Planner<'a> {
             );
             if gather_effective < best_effective {
                 best_effective = gather_effective;
-                let parallel_scan = Plan::SeqScan(SeqScan {
-                    rte_index: rte.rte_index,
-                    alias: rte.alias.clone(),
-                    relation_name: rte.relation_name.clone(),
-                    relation_oid: rte.relation_oid,
-                    filter: seq_filter,
-                    parallel_aware: true,
-                    schema: schema.clone(),
-                    stats: NodeStats::new(seq_cost, seq_rows, relation_stats.width),
-                });
-                best_plan = Plan::Gather(Gather {
-                    input: Box::new(parallel_scan),
-                    workers,
-                    single_copy: false,
-                    schema: schema.clone(),
-                    stats: NodeStats::new(gather_cost, seq_rows, relation_stats.width),
-                });
+                Some((gather_cost, gather_effective, workers))
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
+
+        let mut best_index: Option<Plan> = None;
 
         for index in self.indexes_for(rte.relation_oid) {
             let Some(resolved) = self.resolve_index(rte, &index) else {
@@ -538,7 +547,7 @@ impl<'a> Planner<'a> {
                 let candidate = effective(cost);
                 if candidate < best_effective {
                     best_effective = candidate;
-                    best_plan = Plan::IndexScan(IndexScan {
+                    best_index = Some(Plan::IndexScan(IndexScan {
                         rte_index: rte.rte_index,
                         alias: rte.alias.clone(),
                         relation_name: rte.relation_name.clone(),
@@ -550,7 +559,7 @@ impl<'a> Planner<'a> {
                         pathkeys: pathkeys.clone(),
                         schema: schema.clone(),
                         stats: NodeStats::new(cost, output_rows, relation_stats.width),
-                    });
+                    }));
                 }
 
                 if index.supports_index_only()
@@ -567,7 +576,7 @@ impl<'a> Planner<'a> {
                     let candidate = effective(cost);
                     if candidate < best_effective {
                         best_effective = candidate;
-                        best_plan = Plan::IndexOnlyScan(IndexOnlyScan {
+                        best_index = Some(Plan::IndexOnlyScan(IndexOnlyScan {
                             rte_index: rte.rte_index,
                             alias: rte.alias.clone(),
                             relation_name: rte.relation_name.clone(),
@@ -580,7 +589,7 @@ impl<'a> Planner<'a> {
                             heap_fetches: heap_rows * (1.0 - index.all_visible_fraction),
                             schema: schema.clone(),
                             stats: NodeStats::new(cost, output_rows, relation_stats.width),
-                        });
+                        }));
                     }
                 }
             }
@@ -605,7 +614,7 @@ impl<'a> Planner<'a> {
                         index_cond: matched.conditions.clone(),
                         stats: NodeStats::new(bitmap_cost, index_rows, 0),
                     });
-                    best_plan = Plan::BitmapHeapScan(BitmapHeapScan {
+                    best_index = Some(Plan::BitmapHeapScan(BitmapHeapScan {
                         input: Box::new(index_plan),
                         alias: rte.alias.clone(),
                         relation_name: rte.relation_name.clone(),
@@ -614,11 +623,52 @@ impl<'a> Planner<'a> {
                         filter: residual,
                         schema: schema.clone(),
                         stats: NodeStats::new(heap_cost, output_rows, relation_stats.width),
-                    });
+                    }));
                 }
             }
         }
-        Ok(best_plan)
+
+        if let Some(index_plan) = best_index {
+            return Ok(index_plan);
+        }
+
+        // No index path beat the sequential scan; build it now, consuming the
+        // filter expressions instead of cloning them.
+        let seq_filter = combine_conjuncts(filters);
+        if let Some((gather_cost, _gather_effective, workers)) = gather {
+            let parallel_scan = Plan::SeqScan(SeqScan {
+                rte_index: rte.rte_index,
+                alias: rte.alias.clone(),
+                relation_name: rte.relation_name.clone(),
+                relation_oid: rte.relation_oid,
+                filter: seq_filter,
+                parallel_aware: true,
+                schema: schema.clone(),
+                stats: NodeStats::new(seq_cost, seq_rows, relation_stats.width),
+            });
+            Ok(Plan::Gather(Gather {
+                input: Box::new(parallel_scan),
+                workers,
+                single_copy: false,
+                schema,
+                stats: NodeStats::new(gather_cost, seq_rows, relation_stats.width),
+            }))
+        } else {
+            Ok(Plan::SeqScan(SeqScan {
+                rte_index: rte.rte_index,
+                alias: rte.alias.clone(),
+                relation_name: rte.relation_name.clone(),
+                relation_oid: rte.relation_oid,
+                filter: seq_filter,
+                parallel_aware: false,
+                schema,
+                stats: NodeStats::new(
+                    seq_cost,
+                    relation_stats.tuples * seq_select,
+                    relation_stats.width,
+                ),
+            }))
+        }
     }
 
     /// Plans a range-table entry that scans a common table expression.
@@ -999,21 +1049,26 @@ impl<'a> Planner<'a> {
         join_selectivity_with_stats(quals, left_rows, right_rows, &lookup)
     }
 
+    /// Borrowed-predicate form of [`Self::join_selectivity_for`].
+    fn join_selectivity_for_refs(
+        &self,
+        quals: &[&Expr],
+        left_rows: f64,
+        right_rows: f64,
+        rtable: &[RangeTblEntry],
+    ) -> f64 {
+        let lookup = |var: &Var| self.column_statistics(rtable, var);
+        crate::cost::join_selectivity_refs(quals, left_rows, right_rows, &lookup)
+    }
+
     /// Builds the join tree for a query whose joins are all inner or cross.
     fn plan_inner_joins(
         &self,
-        scans: &BTreeMap<usize, Plan>,
+        mut scans: ScanMap,
         predicates: &[JoinPredicate],
         rtable: &[RangeTblEntry],
     ) -> Plan {
-        let relations: Vec<Relation> = scans
-            .iter()
-            .map(|(index, plan)| Relation {
-                rte_index: *index,
-                plan: plan.clone(),
-            })
-            .collect();
-        if relations.is_empty() {
+        if scans.is_empty() {
             return Plan::Result(ResultPlan {
                 one_row: true,
                 filter: None,
@@ -1022,20 +1077,34 @@ impl<'a> Planner<'a> {
                 stats: NodeStats::new(Cost::new(0.0, 0.0), 1.0, 0),
             });
         }
-        if relations.len() == 1 {
-            return relations[0].plan.clone();
+        if scans.len() == 1 {
+            return scans
+                .into_iter()
+                .next()
+                .and_then(|(_, plan)| plan)
+                .expect("scan map has one entry");
         }
+        let relations: Vec<Relation<'_>> = scans
+            .iter()
+            .filter_map(|(index, plan)| {
+                plan.as_ref().map(|plan| Relation {
+                    rte_index: *index,
+                    plan,
+                })
+            })
+            .collect();
         let tree = if relations.len() <= 8 {
             self.dynamic_programming_join(&relations, predicates, rtable)
         } else {
             self.greedy_join(&relations, predicates, rtable)
         };
-        self.build_join_plan(&tree, scans, predicates, rtable)
+        drop(relations);
+        self.build_join_plan(&tree, &mut scans, predicates, rtable)
     }
 
     fn dynamic_programming_join(
         &self,
-        relations: &[Relation],
+        relations: &[Relation<'_>],
         predicates: &[JoinPredicate],
         rtable: &[RangeTblEntry],
     ) -> JoinTreePlan {
@@ -1096,7 +1165,7 @@ impl<'a> Planner<'a> {
 
     fn greedy_join(
         &self,
-        relations: &[Relation],
+        relations: &[Relation<'_>],
         predicates: &[JoinPredicate],
         rtable: &[RangeTblEntry],
     ) -> JoinTreePlan {
@@ -1170,11 +1239,11 @@ impl<'a> Planner<'a> {
         available: &[usize],
         rtable: &[RangeTblEntry],
     ) -> DpEntry {
-        let exprs: Vec<Expr> = available
+        let expr_refs: Vec<&Expr> = available
             .iter()
-            .map(|index| predicates[*index].expr.clone())
+            .map(|index| &predicates[*index].expr)
             .collect();
-        let select = self.join_selectivity_for(&exprs, left.rows, right.rows, rtable);
+        let select = self.join_selectivity_for_refs(&expr_refs, left.rows, right.rows, rtable);
         let mut rows = left.rows * right.rows * select;
         if left.rows > 0.0 && right.rows > 0.0 {
             rows = rows.max(1.0);
@@ -1290,12 +1359,12 @@ impl<'a> Planner<'a> {
     fn build_join_plan(
         &self,
         tree: &JoinTreePlan,
-        scans: &BTreeMap<usize, Plan>,
+        scans: &mut ScanMap,
         predicates: &[JoinPredicate],
         rtable: &[RangeTblEntry],
     ) -> Plan {
         match tree {
-            JoinTreePlan::Leaf(index) => scans.get(index).cloned().unwrap_or_else(|| {
+            JoinTreePlan::Leaf(index) => take_scan(scans, *index).unwrap_or_else(|| {
                 Plan::Result(ResultPlan {
                     one_row: true,
                     filter: None,
@@ -1312,8 +1381,8 @@ impl<'a> Planner<'a> {
                 rows,
                 cost,
             } => {
-                let left_plan = self.build_join_plan(left, scans, predicates, rtable);
-                let right_plan = self.build_join_plan(right, scans, predicates, rtable);
+                let left_plan = self.build_join_plan(left, &mut *scans, predicates, rtable);
+                let right_plan = self.build_join_plan(right, &mut *scans, predicates, rtable);
                 let schema = concat_schema(left_plan.schema(), right_plan.schema());
                 let width = schema_width(&schema);
                 let stats = NodeStats::new(*cost, *rows, width.max(1));
@@ -1333,11 +1402,11 @@ impl<'a> Planner<'a> {
                         };
                         let mut hash_condition = Vec::new();
                         let mut join_filter = Vec::new();
-                        for expr in exprs.clone() {
-                            if let Some(pair) = split_hash_operand(&expr, &probe_rtes) {
+                        for expr in &exprs {
+                            if let Some(pair) = split_hash_operand(expr, &probe_rtes) {
                                 hash_condition.push(pair);
                             } else {
-                                join_filter.push(expr);
+                                join_filter.push(expr.clone());
                             }
                         }
                         let select = self.join_selectivity_for(
@@ -1455,7 +1524,7 @@ impl<'a> Planner<'a> {
     fn plan_direct_tree(
         &self,
         tree: &JoinTree,
-        scans: &BTreeMap<usize, Plan>,
+        scans: &mut ScanMap,
         rtable: &[RangeTblEntry],
     ) -> Plan {
         match tree {
@@ -1466,7 +1535,7 @@ impl<'a> Planner<'a> {
                 schema: Vec::new(),
                 stats: NodeStats::new(Cost::new(0.0, 0.0), 1.0, 0),
             }),
-            JoinTree::RangeTblRef(index) => scans.get(index).cloned().unwrap_or_else(|| {
+            JoinTree::RangeTblRef(index) => take_scan(scans, *index).unwrap_or_else(|| {
                 Plan::Result(ResultPlan {
                     one_row: true,
                     filter: None,
@@ -1476,8 +1545,8 @@ impl<'a> Planner<'a> {
                 })
             }),
             JoinTree::Join(node) => {
-                let left = self.plan_direct_tree(&node.left, scans, rtable);
-                let right = self.plan_direct_tree(&node.right, scans, rtable);
+                let left = self.plan_direct_tree(&node.left, &mut *scans, rtable);
+                let right = self.plan_direct_tree(&node.right, &mut *scans, rtable);
                 let schema = concat_schema(left.schema(), right.schema());
                 let width = schema_width(&schema).max(1);
                 let select =
@@ -2359,9 +2428,22 @@ struct JoinPredicate {
     expr: Expr,
 }
 
-struct Relation {
+/// Access paths keyed by RTE index. Each plan is taken exactly once while the
+/// join tree is assembled. A compact vector avoids the large inline nodes a
+/// `BTreeMap<usize, Plan>` would allocate for the oversized [`Plan`] values.
+type ScanMap = Vec<(usize, Option<Plan>)>;
+
+/// Removes and returns the scan for `rte_index`, if still present.
+fn take_scan(scans: &mut ScanMap, rte_index: usize) -> Option<Plan> {
+    scans
+        .iter_mut()
+        .find(|(index, _)| *index == rte_index)
+        .and_then(|(_, plan)| plan.take())
+}
+
+struct Relation<'a> {
     rte_index: usize,
-    plan: Plan,
+    plan: &'a Plan,
 }
 
 #[derive(Clone)]
@@ -2532,7 +2614,7 @@ fn is_better(candidate: &DpEntry, current: Option<&DpEntry>) -> bool {
     }
 }
 
-fn mask_rtes(mask: usize, relations: &[Relation]) -> BTreeSet<usize> {
+fn mask_rtes(mask: usize, relations: &[Relation<'_>]) -> BTreeSet<usize> {
     relations
         .iter()
         .enumerate()
@@ -2827,35 +2909,33 @@ fn plan_has_correlated_subquery(plan: &Plan) -> bool {
 }
 
 fn needed_columns(query: &SelectQuery) -> BTreeSet<(usize, i16)> {
-    let mut vars = Vec::new();
+    let mut keys = Vec::new();
     for entry in &query.target_list {
-        entry.expr.collect_vars(&mut vars);
+        entry.expr.collect_column_keys(&mut keys);
     }
     if let Some(where_clause) = &query.where_clause {
-        where_clause.collect_vars(&mut vars);
+        where_clause.collect_column_keys(&mut keys);
     }
     for expr in &query.group_by {
-        expr.collect_vars(&mut vars);
+        expr.collect_column_keys(&mut keys);
     }
     if let Some(having) = &query.having {
-        having.collect_vars(&mut vars);
+        having.collect_column_keys(&mut keys);
     }
     for clause in &query.sort_clause {
-        clause.expr.collect_vars(&mut vars);
+        clause.expr.collect_column_keys(&mut keys);
     }
     for expr in &query.distinct_on {
-        expr.collect_vars(&mut vars);
+        expr.collect_column_keys(&mut keys);
     }
     if let Some(rows) = &query.values {
         for row in rows {
             for expr in row {
-                expr.collect_vars(&mut vars);
+                expr.collect_column_keys(&mut keys);
             }
         }
     }
-    vars.into_iter()
-        .map(|var| (var.varno, var.varattno))
-        .collect()
+    keys.into_iter().collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3414,53 +3494,68 @@ struct SemiJoin {
 
 /// Splits `IN (SELECT ...)` conjuncts that can become semi/anti joins out of
 /// the `WHERE` clause.
-fn extract_semi_joins(where_clause: &Option<Expr>) -> (Option<Expr>, Vec<SemiJoin>) {
-    let Some(where_clause) = where_clause else {
-        return (None, Vec::new());
-    };
-    let mut kept = Vec::new();
+/// Finds uncorrelated `IN`/`ANY`/`ALL` subquery conjuncts that can be planned
+/// as semi/anti joins. Only the matched subqueries are cloned.
+fn find_semi_joins(where_clause: &Option<Expr>) -> Vec<SemiJoin> {
     let mut joins = Vec::new();
-    for conjunct in split_conjuncts(where_clause.clone()) {
-        match &conjunct {
-            Expr::InSubquery {
-                expr,
-                subquery,
-                negated,
-            } if semi_joinable(subquery) && !subquery_correlation(subquery).0 => {
-                joins.push(SemiJoin {
-                    left: (**expr).clone(),
-                    subquery: (**subquery).clone(),
-                    negated: *negated,
-                });
-            }
-            Expr::AnyAllSubquery {
-                op: OpKind::Eq,
-                quantifier: AnyAllQuantifier::Any,
-                left,
-                subquery,
-            } if semi_joinable(subquery) && !subquery_correlation(subquery).0 => {
-                joins.push(SemiJoin {
-                    left: (**left).clone(),
-                    subquery: (**subquery).clone(),
-                    negated: false,
-                });
-            }
-            Expr::AnyAllSubquery {
-                op: OpKind::NotEq,
-                quantifier: AnyAllQuantifier::All,
-                left,
-                subquery,
-            } if semi_joinable(subquery) && !subquery_correlation(subquery).0 => {
-                joins.push(SemiJoin {
-                    left: (**left).clone(),
-                    subquery: (**subquery).clone(),
-                    negated: true,
-                });
-            }
-            _ => kept.push(conjunct),
+    let Some(where_clause) = where_clause else {
+        return joins;
+    };
+    for_each_conjunct(where_clause, &mut |conjunct| {
+        if let Some(semi_join) = semi_join_from_conjunct(conjunct) {
+            joins.push(semi_join);
         }
+    });
+    joins
+}
+
+/// Rebuilds the `WHERE` clause without the conjuncts turned into semi joins.
+/// Only called when at least one semi join was found.
+fn strip_semi_joins(where_clause: &Option<Expr>) -> Option<Expr> {
+    let where_clause = where_clause.as_ref()?;
+    let mut kept = Vec::new();
+    for_each_conjunct(where_clause, &mut |conjunct| {
+        if semi_join_from_conjunct(conjunct).is_none() {
+            kept.push(conjunct.clone());
+        }
+    });
+    combine_conjuncts(kept)
+}
+
+/// Returns the semi/anti join described by one `WHERE` conjunct, if any.
+fn semi_join_from_conjunct(conjunct: &Expr) -> Option<SemiJoin> {
+    match conjunct {
+        Expr::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } if semi_joinable(subquery) && !subquery_correlation(subquery).0 => Some(SemiJoin {
+            left: (**expr).clone(),
+            subquery: (**subquery).clone(),
+            negated: *negated,
+        }),
+        Expr::AnyAllSubquery {
+            op: OpKind::Eq,
+            quantifier: AnyAllQuantifier::Any,
+            left,
+            subquery,
+        } if semi_joinable(subquery) && !subquery_correlation(subquery).0 => Some(SemiJoin {
+            left: (**left).clone(),
+            subquery: (**subquery).clone(),
+            negated: false,
+        }),
+        Expr::AnyAllSubquery {
+            op: OpKind::NotEq,
+            quantifier: AnyAllQuantifier::All,
+            left,
+            subquery,
+        } if semi_joinable(subquery) && !subquery_correlation(subquery).0 => Some(SemiJoin {
+            left: (**left).clone(),
+            subquery: (**subquery).clone(),
+            negated: true,
+        }),
+        _ => None,
     }
-    (combine_conjuncts(kept), joins)
 }
 
 /// Returns `true` when an `IN` subquery is a single-relation, single-column,
@@ -3617,16 +3712,6 @@ fn var_replacement(expr: &Expr, rte_index: usize, target_list: &[TargetEntry]) -
         .map(|entry| entry.expr.clone())
 }
 
-fn split_conjuncts(expr: Expr) -> Vec<Expr> {
-    match expr {
-        Expr::Bool {
-            op: crate::query::BoolOp::And,
-            args,
-        } => args.into_iter().flat_map(split_conjuncts).collect(),
-        other => vec![other],
-    }
-}
-
 fn combine_conjuncts(exprs: Vec<Expr>) -> Option<Expr> {
     let mut iter = exprs.into_iter();
     let first = iter.next()?;
@@ -3652,7 +3737,7 @@ fn has_outer_join(tree: &JoinTree) -> bool {
     }
 }
 
-fn collect_inner_quals(tree: &JoinTree, f: &mut impl FnMut(Expr)) {
+fn collect_inner_quals<'a>(tree: &'a JoinTree, f: &mut impl FnMut(&'a Expr)) {
     match tree {
         JoinTree::Empty | JoinTree::RangeTblRef(_) => {}
         JoinTree::Join(node) => {
@@ -3660,11 +3745,36 @@ fn collect_inner_quals(tree: &JoinTree, f: &mut impl FnMut(Expr)) {
             collect_inner_quals(&node.right, f);
             if !node.join_type.is_outer() {
                 for qual in &node.quals {
-                    f(qual.clone());
+                    f(qual);
                 }
             }
         }
     }
+}
+
+/// Splits a conjunctive predicate into its leaf conjuncts by reference,
+/// flattening nested `AND` nodes without cloning the expression tree.
+fn for_each_conjunct<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
+    if let Expr::Bool {
+        op: crate::query::BoolOp::And,
+        args,
+    } = expr
+    {
+        for arg in args {
+            for_each_conjunct(arg, f);
+        }
+    } else {
+        f(expr);
+    }
+}
+
+/// Fills `buffer` with the sorted, deduplicated level-0 RTE indexes
+/// referenced by `expr`, reusing the caller's allocation.
+fn conjunct_rte_refs(expr: &Expr, buffer: &mut Vec<usize>) {
+    buffer.clear();
+    expr.collect_rte_refs(buffer);
+    buffer.sort_unstable();
+    buffer.dedup();
 }
 
 fn apply_filters(plan: Plan, filters: Vec<Expr>, model: &CostModel) -> Plan {
@@ -3700,7 +3810,7 @@ fn expr_label(expr: &Expr) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Planner, combine_conjuncts, split_conjuncts};
+    use super::{Planner, combine_conjuncts, for_each_conjunct};
     use crate::cost::CostModel;
     use crate::query::Expr;
     use rusty_catalog::{BOOTSTRAP_SUPERUSER, Catalog, PUBLIC_NAMESPACE, RelKind};
@@ -3743,7 +3853,9 @@ mod tests {
         let crate::query::Query::Select(select) = query else {
             panic!("expected select");
         };
-        let conjuncts = split_conjuncts(select.where_clause.unwrap());
+        let clause = select.where_clause.unwrap();
+        let mut conjuncts = Vec::new();
+        for_each_conjunct(&clause, &mut |conjunct| conjuncts.push(conjunct.clone()));
         assert_eq!(conjuncts.len(), 2);
         let combined = combine_conjuncts(conjuncts).unwrap();
         assert!(matches!(combined, Expr::Bool { .. }));
