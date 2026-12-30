@@ -17,14 +17,13 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use rusty_planner::plan::PlanColumn;
-use rusty_types::datum::Datum;
 
 use crate::error::ExecError;
 use crate::exec::ExecNode;
 use crate::expr::CompiledExpr;
-use crate::operators::aggregate::Aggregator;
+use crate::operators::aggregate::{Aggregator, take_output_batch};
 use crate::operators::predicate_mask;
-use crate::vector::{Batch, Vector};
+use crate::vector::Batch;
 
 /// Receives batches pushed by a [`Pipeline`].
 pub trait PushSink {
@@ -94,7 +93,7 @@ impl Stage {
     pub(crate) fn apply(&mut self, batch: Batch) -> Result<Option<Batch>, ExecError> {
         match self {
             Self::Filter(predicate) => {
-                let predicate = predicate.eval(&batch)?;
+                let predicate = predicate.eval_ref(&batch)?;
                 let mask = predicate_mask(&predicate)?;
                 let filtered = batch.filter(&mask);
                 if filtered.is_empty() {
@@ -201,18 +200,11 @@ impl PushSink for AggregateSink {
     }
 
     fn finish(&mut self) -> Result<(), ExecError> {
-        let rows = self.aggregator.finish()?;
-        for chunk in rows.chunks(self.batch_size.max(1)) {
-            let columns = self
-                .types
-                .iter()
-                .enumerate()
-                .map(|(column, type_oid)| {
-                    let values: Vec<Datum> = chunk.iter().map(|row| row[column].clone()).collect();
-                    Vector::try_from_datums(&values, *type_oid)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let batch = Batch::try_new_with_len(columns, chunk.len())?;
+        let mut rows = self.aggregator.finish()?;
+        let mut position = 0;
+        while let Some(batch) =
+            take_output_batch(&mut rows, &mut position, self.batch_size, &self.types)?
+        {
             self.downstream.push(batch)?;
         }
         self.downstream.finish()

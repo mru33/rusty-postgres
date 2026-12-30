@@ -25,6 +25,7 @@
 //! order across partitions is unspecified. Scalar aggregates keep a single
 //! group and never spill.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -123,50 +124,98 @@ pub(crate) struct Aggregator {
     registry: Rc<Registry>,
 }
 
+/// Returns whether an aggregate's `FILTER` accepts row `row`.
+///
+/// This matches `filter.get(row).unwrap_or(Datum::Null) == Datum::Bool(true)`,
+/// reading the common boolean vector directly without building a [`Datum`].
+fn filter_passes(filter: &Vector, row: usize) -> bool {
+    match filter {
+        Vector::Bool(values) => matches!(values.get(row), Some(Some(true))),
+        _ => matches!(filter.get(row), Some(Datum::Bool(true))),
+    }
+}
+
+/// Collects one row of aggregate arguments into `target`, reusing its buffer.
+fn collect_args(target: &mut Vec<Datum>, arg_vectors: &[Cow<'_, Vector>], row: usize) {
+    target.clear();
+    target.extend(
+        arg_vectors
+            .iter()
+            .map(|vector| vector.get(row).unwrap_or(Datum::Null)),
+    );
+}
+
+/// Builds the canonical DISTINCT key of one argument row into `target`,
+/// reusing its buffer.
+fn collect_distinct_key(target: &mut Vec<HashKey>, arg_vectors: &[Cow<'_, Vector>], row: usize) {
+    target.clear();
+    target.extend(
+        arg_vectors
+            .iter()
+            .map(|vector| HashKey::from_vector(vector, row)),
+    );
+}
+
 fn accumulate_slot(
     slot: &mut AggregateSlot,
-    arg_vectors: &[Vector],
-    order_vectors: &[Vector],
+    arg_vectors: &[Cow<'_, Vector>],
+    order_vectors: &[Cow<'_, Vector>],
     row: usize,
+    args_scratch: &mut Vec<Datum>,
+    key_scratch: &mut Vec<HashKey>,
 ) -> Result<(), ExecError> {
+    // Plain aggregate: no DISTINCT and no ORDER BY. Multi-argument calls use
+    // the reusable scratch buffer; zero/one argument calls need no vector.
     if slot.seen.is_none() && slot.ordered.is_none() {
-        match arg_vectors.len() {
-            0 => return slot.state.accumulate(&[]).map_err(ExecError::Function),
+        return match arg_vectors.len() {
+            0 => slot.state.accumulate(&[]).map_err(ExecError::Function),
             1 => {
                 let arg = arg_vectors[0].get(row).unwrap_or(Datum::Null);
-                return slot
-                    .state
+                slot.state
                     .accumulate(std::slice::from_ref(&arg))
-                    .map_err(ExecError::Function);
+                    .map_err(ExecError::Function)
             }
             _ => {
-                let args: Vec<Datum> = arg_vectors
-                    .iter()
-                    .map(|vector| vector.get(row).unwrap_or(Datum::Null))
-                    .collect();
-                return slot.state.accumulate(&args).map_err(ExecError::Function);
+                collect_args(args_scratch, arg_vectors, row);
+                slot.state
+                    .accumulate(args_scratch)
+                    .map_err(ExecError::Function)
             }
-        }
+        };
     }
 
-    let args: Vec<Datum> = arg_vectors
-        .iter()
-        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
-        .collect();
+    // DISTINCT check. The scratch key is borrowed for the lookup; only a newly
+    // seen key moves into the set, taking the scratch buffer with it. Rows that
+    // duplicate an existing key keep the scratch allocation for the next row.
     if let Some(seen) = &mut slot.seen {
-        if !seen.insert(HashKey::from_row(&args)) {
+        collect_distinct_key(key_scratch, arg_vectors, row);
+        if seen.contains(key_scratch.as_slice()) {
             return Ok(());
         }
+        let owned_key = std::mem::take(key_scratch);
+        seen.insert(owned_key);
     }
+
+    // ORDER BY aggregates retain every row's arguments and ordering keys until
+    // finalization, so those vectors must be owned and cannot use scratch.
     if let Some(ordered) = &mut slot.ordered {
+        let args: Vec<Datum> = arg_vectors
+            .iter()
+            .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+            .collect();
         let key = order_vectors
             .iter()
             .map(|vector| vector.get(row).unwrap_or(Datum::Null))
             .collect();
         ordered.push(OrderedEntry { key, args });
-    } else {
-        slot.state.accumulate(&args).map_err(ExecError::Function)?;
+        return Ok(());
     }
+
+    // DISTINCT without ORDER BY: accumulate through the reusable args buffer.
+    collect_args(args_scratch, arg_vectors, row);
+    slot.state
+        .accumulate(args_scratch)
+        .map_err(ExecError::Function)?;
     Ok(())
 }
 
@@ -259,10 +308,12 @@ impl Aggregator {
 
     /// Aggregates one batch into the group table.
     fn aggregate_batch(&mut self, batch: &Batch) -> Result<(), ExecError> {
+        // Plain column references borrow the batch columns instead of cloning
+        // their whole vector; computed expressions still materialize a vector.
         let group_vectors = self
             .group_expressions
             .iter()
-            .map(|expression| expression.eval(batch))
+            .map(|expression| expression.eval_ref(batch))
             .collect::<Result<Vec<_>, _>>()?;
         let argument_vectors = self
             .aggregates
@@ -271,7 +322,7 @@ impl Aggregator {
                 aggregate
                     .args
                     .iter()
-                    .map(|arg| arg.eval(batch))
+                    .map(|arg| arg.eval_ref(batch))
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -282,7 +333,7 @@ impl Aggregator {
                 aggregate
                     .filter
                     .as_ref()
-                    .map(|filter| filter.eval(batch))
+                    .map(|filter| filter.eval_ref(batch))
                     .transpose()
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -293,10 +344,15 @@ impl Aggregator {
                 aggregate
                     .order_by
                     .iter()
-                    .map(|key| key.expr.eval(batch))
+                    .map(|key| key.expr.eval_ref(batch))
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect::<Result<Vec<_>, _>>()?;
+
+        // Reused across every row of this batch. The group key buffer moves
+        // into the group index only when a new group is created.
+        let mut key_scratch: Vec<HashKey> = Vec::new();
+        let mut args_scratch: Vec<Datum> = Vec::new();
 
         // Scalar aggregate fast path: one group, no key hashing.
         if self.group_expressions.is_empty() {
@@ -327,9 +383,8 @@ impl Aggregator {
             for row in 0..batch.len() {
                 for aggregate_index in 0..self.aggregates.len() {
                     if let Some(filter) = &filter_vectors[aggregate_index] {
-                        match filter.get(row).unwrap_or(Datum::Null) {
-                            Datum::Bool(true) => {}
-                            _ => continue,
+                        if !filter_passes(filter, row) {
+                            continue;
                         }
                     }
                     let slot = &mut self.groups[group].aggregates[aggregate_index];
@@ -338,6 +393,8 @@ impl Aggregator {
                         &argument_vectors[aggregate_index],
                         &order_vectors[aggregate_index],
                         row,
+                        &mut args_scratch,
+                        &mut key_scratch,
                     )?;
                 }
             }
@@ -345,12 +402,13 @@ impl Aggregator {
         }
 
         for row in 0..batch.len() {
-            let key: Vec<HashKey> = group_vectors
-                .iter()
-                .map(|vector| HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null)))
-                .collect();
-            let existing = self.index.get(&key).copied();
-            let group = match existing {
+            key_scratch.clear();
+            key_scratch.extend(
+                group_vectors
+                    .iter()
+                    .map(|vector| HashKey::from_vector(vector, row)),
+            );
+            let group = match self.index.get(key_scratch.as_slice()).copied() {
                 Some(group) => group,
                 None => {
                     let values: Vec<Datum> = group_vectors
@@ -376,16 +434,18 @@ impl Aggregator {
                         .collect();
                     self.groups.push(GroupState { values, aggregates });
                     let group = self.groups.len() - 1;
-                    self.index.insert(key, group);
+                    // The new group owns the key buffer; leave a fresh scratch
+                    // for subsequent rows.
+                    let owned_key = std::mem::take(&mut key_scratch);
+                    self.index.insert(owned_key, group);
                     group
                 }
             };
 
             for aggregate_index in 0..self.aggregates.len() {
                 if let Some(filter) = &filter_vectors[aggregate_index] {
-                    match filter.get(row).unwrap_or(Datum::Null) {
-                        Datum::Bool(true) => {}
-                        _ => continue,
+                    if !filter_passes(filter, row) {
+                        continue;
                     }
                 }
                 let slot = &mut self.groups[group].aggregates[aggregate_index];
@@ -394,6 +454,8 @@ impl Aggregator {
                     &argument_vectors[aggregate_index],
                     &order_vectors[aggregate_index],
                     row,
+                    &mut args_scratch,
+                    &mut key_scratch,
                 )?;
             }
         }
@@ -435,10 +497,10 @@ impl Aggregator {
     }
 
     /// Evaluates the grouping expressions of a batch.
-    fn eval_group_keys(&self, batch: &Batch) -> Result<Vec<Vector>, ExecError> {
+    fn eval_group_keys<'a>(&'a self, batch: &'a Batch) -> Result<Vec<Cow<'a, Vector>>, ExecError> {
         self.group_expressions
             .iter()
-            .map(|expression| expression.eval(batch))
+            .map(|expression| expression.eval_ref(batch))
             .collect()
     }
 
@@ -446,17 +508,21 @@ impl Aggregator {
     fn write_rows(
         &self,
         rows: &[Vec<Datum>],
-        key_vectors: &[Vector],
+        key_vectors: &[Cow<'_, Vector>],
         paths: &[PathBuf],
         salt: u32,
     ) -> Result<(), ExecError> {
         let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); paths.len()];
+        let mut key_scratch: Vec<HashKey> = Vec::new();
         for row in 0..rows.len() {
-            let key: Vec<HashKey> = key_vectors
-                .iter()
-                .map(|vector| HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null)))
-                .collect();
-            buckets[partition_of(&key, paths.len(), salt)].push(row);
+            key_scratch.clear();
+            key_scratch.extend(
+                key_vectors
+                    .iter()
+                    .map(|vector| HashKey::from_vector(vector, row)),
+            );
+            let partition = partition_of(&key_scratch, paths.len(), salt);
+            buckets[partition].push(row);
         }
         for (partition, indices) in buckets.iter().enumerate() {
             if indices.is_empty() {
@@ -600,6 +666,32 @@ impl Aggregator {
 /// Returns the length of a file in bytes.
 fn file_len(path: &Path) -> Result<u64, ExecError> {
     Ok(std::fs::metadata(path)?.len())
+}
+
+/// Builds the next output batch by moving up to `batch_size` rows out of the
+/// prefix starting at `position`, advancing `position`.
+///
+/// Each row is moved with [`std::mem::take`] rather than cloned, so
+/// text/bytea/numeric values are not copied on the way out of an aggregate,
+/// and the row slice is never shifted. Consumed positions keep an empty row
+/// shell until the output vector is dropped. Returns `Ok(None)` once
+/// `position` reaches the end.
+pub(crate) fn take_output_batch(
+    rows: &mut [Vec<Datum>],
+    position: &mut usize,
+    batch_size: usize,
+    types: &[u32],
+) -> Result<Option<Batch>, ExecError> {
+    if *position >= rows.len() {
+        return Ok(None);
+    }
+    let end = position.saturating_add(batch_size.max(1)).min(rows.len());
+    let chunk: Vec<Vec<Datum>> = rows[*position..end]
+        .iter_mut()
+        .map(std::mem::take)
+        .collect();
+    *position = end;
+    Batch::from_owned_rows(chunk, types).map(Some)
 }
 
 /// Hashes a group key into a partition.
@@ -966,10 +1058,13 @@ fn float_of(value: &Datum) -> Option<f64> {
 type WorkerMessage = Result<(usize, Vec<Datum>), ExecError>;
 
 /// One row pre-evaluated for parallel aggregation.
+///
+/// Parallel aggregates accept at most one argument per call, so `args` stores
+/// one optional datum per aggregate rather than a nested vector.
 struct PreparedRow {
     group: Vec<HashKey>,
     group_values: Vec<Datum>,
-    args: Vec<Vec<Datum>>,
+    args: Vec<Option<Datum>>,
     passes: Vec<bool>,
     index: usize,
 }
@@ -1038,7 +1133,7 @@ impl ParallelAggregateNode {
         let group_vectors = self
             .group_expressions
             .iter()
-            .map(|expression| expression.eval(&batch))
+            .map(|expression| expression.eval_ref(&batch))
             .collect::<Result<Vec<_>, _>>()?;
         let argument_vectors = self
             .aggregates
@@ -1047,7 +1142,7 @@ impl ParallelAggregateNode {
                 aggregate
                     .args
                     .iter()
-                    .map(|arg| arg.eval(&batch))
+                    .map(|arg| arg.eval_ref(&batch))
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1058,7 +1153,7 @@ impl ParallelAggregateNode {
                 aggregate
                     .filter
                     .as_ref()
-                    .map(|filter| filter.eval(&batch))
+                    .map(|filter| filter.eval_ref(&batch))
                     .transpose()
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1066,26 +1161,26 @@ impl ParallelAggregateNode {
         for row in 0..rows.len() {
             let group: Vec<HashKey> = group_vectors
                 .iter()
-                .map(|vector| HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null)))
+                .map(|vector| HashKey::from_vector(vector, row))
                 .collect();
             let group_values: Vec<Datum> = group_vectors
                 .iter()
                 .map(|vector| vector.get(row).unwrap_or(Datum::Null))
                 .collect();
-            let args: Vec<Vec<Datum>> = argument_vectors
+            // Parallel-supported aggregates have at most one argument.
+            let args: Vec<Option<Datum>> = argument_vectors
                 .iter()
                 .map(|vectors| {
                     vectors
-                        .iter()
+                        .first()
                         .map(|vector| vector.get(row).unwrap_or(Datum::Null))
-                        .collect()
                 })
                 .collect();
             let passes: Vec<bool> = filter_vectors
                 .iter()
                 .map(|filter| match filter {
                     None => true,
-                    Some(vector) => matches!(vector.get(row), Some(Datum::Bool(true))),
+                    Some(vector) => filter_passes(vector, row),
                 })
                 .collect();
             prepared.push(PreparedRow {
@@ -1130,29 +1225,41 @@ impl ParallelAggregateNode {
                 let registry = registry.clone();
                 let sender = sender.clone();
                 scope.spawn(move || {
-                    let mut groups: HashMap<Vec<HashKey>, LocalGroup> = HashMap::new();
+                    // Keys map to positions in `groups`; lookups borrow the
+                    // prepared key slice so existing groups do not clone it.
+                    let mut group_index: HashMap<Vec<HashKey>, usize> = HashMap::new();
+                    let mut groups: Vec<LocalGroup> = Vec::new();
                     while let Some(partition) = queue.take(worker) {
                         for &index in &partitions[partition] {
                             let row = &prepared[index];
-                            let group =
-                                groups
-                                    .entry(row.group.clone())
-                                    .or_insert_with(|| LocalGroup {
-                                        values: row.group_values.clone(),
-                                        accumulators: descriptors
-                                            .iter()
-                                            .map(LocalAccumulator::new)
-                                            .collect::<Option<Vec<_>>>()
-                                            .expect("supported aggregate"),
-                                        sequence: row.index,
-                                    });
+                            let group_position =
+                                match group_index.get(row.group.as_slice()).copied() {
+                                    Some(position) => position,
+                                    None => {
+                                        let position = groups.len();
+                                        groups.push(LocalGroup {
+                                            values: row.group_values.clone(),
+                                            accumulators: descriptors
+                                                .iter()
+                                                .map(LocalAccumulator::new)
+                                                .collect::<Option<Vec<_>>>()
+                                                .expect("supported aggregate"),
+                                            sequence: row.index,
+                                        });
+                                        group_index.insert(row.group.clone(), position);
+                                        position
+                                    }
+                                };
+                            let group = &mut groups[group_position];
                             group.sequence = group.sequence.min(row.index);
                             for (aggregate_index, descriptor) in descriptors.iter().enumerate() {
                                 if !row.passes.get(aggregate_index).copied().unwrap_or(true) {
                                     continue;
                                 }
-                                let value =
-                                    row.args.get(aggregate_index).and_then(|args| args.first());
+                                let value = row
+                                    .args
+                                    .get(aggregate_index)
+                                    .and_then(|value| value.as_ref());
                                 if let Err(error) = group.accumulators[aggregate_index]
                                     .add(descriptor, value, &registry)
                                 {
@@ -1162,7 +1269,7 @@ impl ParallelAggregateNode {
                             }
                         }
                     }
-                    for (_, group) in groups {
+                    for group in groups {
                         let mut row = group.values;
                         for (accumulator, descriptor) in
                             group.accumulators.into_iter().zip(descriptors.iter())
@@ -1228,27 +1335,10 @@ impl ExecNode for ParallelAggregateNode {
                 return Some(Err(error));
             }
         }
-        let rows = self.output.as_ref()?;
-        if self.position >= rows.len() {
-            return None;
-        }
-        let end = self
-            .position
-            .saturating_add(self.batch_size)
-            .min(rows.len());
-        let chunk = &rows[self.position..end];
-        self.position = end;
-        let columns = self
-            .types
-            .iter()
-            .enumerate()
-            .map(|(column, type_oid)| {
-                let values: Vec<Datum> = chunk.iter().map(|row| row[column].clone()).collect();
-                Vector::try_from_datums(&values, *type_oid)
-            })
-            .collect::<Result<Vec<_>, _>>();
-        match columns.and_then(|columns| Batch::try_new_with_len(columns, chunk.len())) {
-            Ok(batch) => Some(Ok(batch)),
+        let rows = self.output.as_mut()?;
+        match take_output_batch(rows, &mut self.position, self.batch_size, &self.types) {
+            Ok(Some(batch)) => Some(Ok(batch)),
+            Ok(None) => None,
             Err(error) => Some(Err(error)),
         }
     }
@@ -1288,27 +1378,10 @@ impl ExecNode for AggregateNode {
                 Err(error) => return Some(Err(error)),
             }
         }
-        let rows = self.output.as_ref()?;
-        if self.position >= rows.len() {
-            return None;
-        }
-        let end = self
-            .position
-            .saturating_add(self.batch_size)
-            .min(rows.len());
-        let chunk = &rows[self.position..end];
-        self.position = end;
-        let columns = self
-            .types
-            .iter()
-            .enumerate()
-            .map(|(column, type_oid)| {
-                let values: Vec<Datum> = chunk.iter().map(|row| row[column].clone()).collect();
-                Vector::try_from_datums(&values, *type_oid)
-            })
-            .collect::<Result<Vec<_>, _>>();
-        match columns.and_then(|columns| Batch::try_new_with_len(columns, chunk.len())) {
-            Ok(batch) => Some(Ok(batch)),
+        let rows = self.output.as_mut()?;
+        match take_output_batch(rows, &mut self.position, self.batch_size, &self.types) {
+            Ok(Some(batch)) => Some(Ok(batch)),
+            Ok(None) => None,
             Err(error) => Some(Err(error)),
         }
     }
@@ -1799,5 +1872,44 @@ mod direct_scan_tests {
         let rows = run(&executor, &plan);
         assert_eq!(rows, vec![vec![Datum::Int8(2)]]);
         assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn output_batch_helper_moves_rows_in_order() {
+        let mut rows = vec![
+            vec![Datum::Int4(1), Datum::Text("a".into())],
+            vec![Datum::Int4(2), Datum::Text("b".into())],
+            vec![Datum::Int4(3), Datum::Text("c".into())],
+        ];
+        let types = vec![OID_INT4, OID_TEXT];
+        let mut position = 0;
+
+        let first = super::take_output_batch(&mut rows, &mut position, 2, &types)
+            .unwrap()
+            .expect("first batch");
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            first.rows(),
+            vec![
+                vec![Datum::Int4(1), Datum::Text("a".into())],
+                vec![Datum::Int4(2), Datum::Text("b".into())],
+            ]
+        );
+        assert_eq!(position, 2);
+        assert!(rows[0].is_empty() && rows[1].is_empty());
+
+        let second = super::take_output_batch(&mut rows, &mut position, 2, &types)
+            .unwrap()
+            .expect("second batch");
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            second.rows(),
+            vec![vec![Datum::Int4(3), Datum::Text("c".into())]]
+        );
+        assert_eq!(position, 3);
+        assert!(rows[2].is_empty());
+
+        let done = super::take_output_batch(&mut rows, &mut position, 2, &types).unwrap();
+        assert!(done.is_none());
     }
 }

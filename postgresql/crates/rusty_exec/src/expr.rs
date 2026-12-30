@@ -13,8 +13,9 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use rusty_funcs::{
-    AggregateKind, JsonBehaviorKind, JsonFuncKind, JsonRecordKind, RecordField, Registry,
-    ResolvedJsonOutcome, cast, eval_json_function, eval_json_record, resolve_json_outcome,
+    AggregateKind, FunctionKind, Implementation, JsonBehaviorKind, JsonFuncKind, JsonRecordKind,
+    RecordField, Registry, ResolvedJsonOutcome, ScalarFn, cast, eval_json_function,
+    eval_json_record, resolve_json_outcome,
 };
 use rusty_planner::plan::{GroupingPlan, PlanColumn, WindowAggPlan};
 use rusty_planner::query::{
@@ -513,6 +514,36 @@ impl std::fmt::Debug for UserFunctions {
     }
 }
 
+/// A scalar function resolved once at compile time for the fast path.
+///
+/// The cached pointer bypasses per-row name resolution, overload selection
+/// and argument cloning in [`Registry::call`]. It is only used for rows whose
+/// arguments are all non-NULL and whose runtime type OIDs exactly match the
+/// static argument types used for resolution; every other row goes through
+/// the full registry path.
+#[derive(Clone, Debug)]
+pub(crate) struct FastScalar {
+    /// The resolved scalar implementation.
+    func: ScalarFn,
+    /// The static argument type OIDs the function was resolved with.
+    arg_oids: Vec<u32>,
+}
+
+impl FastScalar {
+    /// Whether `datums` can call the cached implementation directly.
+    ///
+    /// NULL arguments are excluded: runtime overload resolution treats a
+    /// NULL's type as unknown, so the registry path remains authoritative for
+    /// rows containing NULLs.
+    fn matches(&self, datums: &[Datum]) -> bool {
+        datums.len() == self.arg_oids.len()
+            && datums
+                .iter()
+                .zip(self.arg_oids.iter())
+                .all(|(value, expected)| !value.is_null() && value.type_oid() == *expected)
+    }
+}
+
 /// An expression compiled against a [`Layout`], ready to evaluate over
 /// batches.
 #[derive(Clone, Debug)]
@@ -521,6 +552,7 @@ pub(crate) struct CompiledExpr {
     type_oid: u32,
     registry: Rc<Registry>,
     user_functions: Option<UserFunctions>,
+    fast_scalar: Option<FastScalar>,
 }
 
 impl CompiledExpr {
@@ -531,6 +563,7 @@ impl CompiledExpr {
             type_oid,
             registry,
             user_functions: None,
+            fast_scalar: None,
         }
     }
 
@@ -590,7 +623,7 @@ impl CompiledExpr {
             } => {
                 let arg_vectors = args
                     .iter()
-                    .map(|arg| arg.eval(batch))
+                    .map(|arg| arg.eval_ref(batch))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut out = Vec::with_capacity(batch.len());
                 let mut datums: Vec<Datum> = Vec::with_capacity(arg_vectors.len());
@@ -599,8 +632,12 @@ impl CompiledExpr {
                     for vector in &arg_vectors {
                         datums.push(vector.get(row).unwrap_or(Datum::Null));
                     }
-                    let value = if *user_defined {
-                        self.user_functions
+                    let value = match self.fast_scalar.as_ref() {
+                        Some(fast) if fast.matches(&datums) => {
+                            (fast.func)(&datums).map_err(ExecError::Function)?
+                        }
+                        _ if *user_defined => self
+                            .user_functions
                             .as_ref()
                             .ok_or_else(|| {
                                 ExecError::Function(rusty_funcs::FuncError::UndefinedFunction {
@@ -609,11 +646,11 @@ impl CompiledExpr {
                                 })
                             })?
                             .0
-                            .call(name, &datums)?
-                    } else {
-                        self.registry
+                            .call(name, &datums)?,
+                        _ => self
+                            .registry
                             .call(name, &datums)
-                            .map_err(ExecError::Function)?
+                            .map_err(ExecError::Function)?,
                     };
                     out.push(value);
                 }
@@ -624,7 +661,7 @@ impl CompiledExpr {
                 target,
                 typmod,
             } => {
-                let vector = arg.eval(batch)?;
+                let vector = arg.eval_ref(batch)?;
                 let datums: Vec<Datum> = (0..batch.len())
                     .map(|row| {
                         rusty_funcs::cast_with_typmod(
@@ -640,7 +677,7 @@ impl CompiledExpr {
             ExprKind::BoolAnd(args) => self.eval_bool(args, batch, true),
             ExprKind::BoolOr(args) => self.eval_bool(args, batch, false),
             ExprKind::Not(arg) => {
-                let vector = arg.eval(batch)?;
+                let vector = arg.eval_ref(batch)?;
                 let values = (0..batch.len())
                     .map(|row| match bool_at(&vector, row)? {
                         Some(value) => Ok(Some(!value)),
@@ -650,7 +687,7 @@ impl CompiledExpr {
                 Ok(Vector::Bool(values))
             }
             ExprKind::IsNull { arg, negated } => {
-                let vector = arg.eval(batch)?;
+                let vector = arg.eval_ref(batch)?;
                 let values = (0..batch.len())
                     .map(|row| Some(vector.is_null(row) != *negated))
                     .collect();
@@ -661,7 +698,7 @@ impl CompiledExpr {
                 value,
                 negated,
             } => {
-                let vector = arg.eval(batch)?;
+                let vector = arg.eval_ref(batch)?;
                 let mut values = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
                     let actual = match vector.get(row).unwrap_or(Datum::Null) {
@@ -687,8 +724,8 @@ impl CompiledExpr {
                 right,
                 negated,
             } => {
-                let left = left.eval(batch)?;
-                let right = right.eval(batch)?;
+                let left = left.eval_ref(batch)?;
+                let right = right.eval_ref(batch)?;
                 let mut values = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
                     let left = left.get(row).unwrap_or(Datum::Null);
@@ -709,9 +746,9 @@ impl CompiledExpr {
                 negated,
                 symmetric,
             } => {
-                let expr = expr.eval(batch)?;
-                let low = low.eval(batch)?;
-                let high = high.eval(batch)?;
+                let expr = expr.eval_ref(batch)?;
+                let low = low.eval_ref(batch)?;
+                let high = high.eval_ref(batch)?;
                 let mut values = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
                     let value = expr.get(row).unwrap_or(Datum::Null);
@@ -740,10 +777,10 @@ impl CompiledExpr {
                 list,
                 negated,
             } => {
-                let expr = expr.eval(batch)?;
+                let expr = expr.eval_ref(batch)?;
                 let lists = list
                     .iter()
-                    .map(|item| item.eval(batch))
+                    .map(|item| item.eval_ref(batch))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut values = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
@@ -769,11 +806,11 @@ impl CompiledExpr {
                 similar,
                 negated,
             } => {
-                let expr = expr.eval(batch)?;
-                let pattern = pattern.eval(batch)?;
+                let expr = expr.eval_ref(batch)?;
+                let pattern = pattern.eval_ref(batch)?;
                 let escape = escape
                     .as_ref()
-                    .map(|escape| escape.eval(batch))
+                    .map(|escape| escape.eval_ref(batch))
                     .transpose()?;
                 let name = match (*similar, *case_insensitive, escape.is_some()) {
                     (true, _, true) => "similar_to_escape",
@@ -822,9 +859,15 @@ impl CompiledExpr {
                 upper,
                 is_slice,
             } => {
-                let array = expr.eval(batch)?;
-                let lower = lower.as_ref().map(|item| item.eval(batch)).transpose()?;
-                let upper = upper.as_ref().map(|item| item.eval(batch)).transpose()?;
+                let array = expr.eval_ref(batch)?;
+                let lower = lower
+                    .as_ref()
+                    .map(|item| item.eval_ref(batch))
+                    .transpose()?;
+                let upper = upper
+                    .as_ref()
+                    .map(|item| item.eval_ref(batch))
+                    .transpose()?;
                 let mut out = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
                     let base = array.get(row).unwrap_or(Datum::Null);
@@ -893,7 +936,7 @@ impl CompiledExpr {
             ExprKind::Row(items) => {
                 let vectors = items
                     .iter()
-                    .map(|item| item.eval(batch))
+                    .map(|item| item.eval_ref(batch))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut out = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
@@ -908,7 +951,7 @@ impl CompiledExpr {
             ExprKind::Composite { fields } => {
                 let vectors = fields
                     .iter()
-                    .map(|field| field.eval(batch))
+                    .map(|field| field.eval_ref(batch))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut out = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
@@ -925,7 +968,7 @@ impl CompiledExpr {
                 index,
                 field_type,
             } => {
-                let vector = expr.eval(batch)?;
+                let vector = expr.eval_ref(batch)?;
                 let mut out = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
                     let value = vector.get(row).unwrap_or(Datum::Null);
@@ -949,9 +992,7 @@ impl CompiledExpr {
                                 }
                             }
                         }
-                        Datum::Array(values) => {
-                            values.get(*index).cloned().unwrap_or(Datum::Null)
-                        }
+                        Datum::Array(values) => values.get(*index).cloned().unwrap_or(Datum::Null),
                         other => {
                             return Err(ExecError::Type(format!(
                                 "cannot extract field from type {}",
@@ -964,8 +1005,8 @@ impl CompiledExpr {
                 Ok(Vector::Datum(out))
             }
             ExprKind::RowCompare { op, left, right } => {
-                let left = left.eval(batch)?;
-                let right = right.eval(batch)?;
+                let left = left.eval_ref(batch)?;
+                let right = right.eval_ref(batch)?;
                 let mut out = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
                     let left_value = left.get(row).unwrap_or(Datum::Null);
@@ -980,7 +1021,7 @@ impl CompiledExpr {
                 Ok(Vector::Bool(out))
             }
             ExprKind::RowIsNull { arg, negated } => {
-                let arg = arg.eval(batch)?;
+                let arg = arg.eval_ref(batch)?;
                 let mut out = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
                     let value = arg.get(row).unwrap_or(Datum::Null);
@@ -1100,8 +1141,8 @@ impl CompiledExpr {
                 Vector::try_from_datums(&out, self.type_oid)
             }
             ExprKind::NullIf { left, right } => {
-                let left = left.eval(batch)?;
-                let right = right.eval(batch)?;
+                let left = left.eval_ref(batch)?;
+                let right = right.eval_ref(batch)?;
                 let mut out = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
                     let left_value = left.get(row).unwrap_or(Datum::Null);
@@ -1117,7 +1158,7 @@ impl CompiledExpr {
                 let greatest = matches!(self.kind, ExprKind::Greatest(_));
                 let vectors = args
                     .iter()
-                    .map(|arg| arg.eval(batch))
+                    .map(|arg| arg.eval_ref(batch))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut out = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
@@ -1152,7 +1193,7 @@ impl CompiledExpr {
                 let _ = element_type;
                 let vectors = elements
                     .iter()
-                    .map(|element| element.eval(batch))
+                    .map(|element| element.eval_ref(batch))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut out = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
@@ -1170,8 +1211,8 @@ impl CompiledExpr {
                 left,
                 array,
             } => {
-                let left = left.eval(batch)?;
-                let array = array.eval(batch)?;
+                let left = left.eval_ref(batch)?;
+                let array = array.eval_ref(batch)?;
                 let mut out = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
                     let tested = left.get(row).unwrap_or(Datum::Null);
@@ -1796,6 +1837,65 @@ impl HashKey {
     /// Builds a composite key from a row.
     pub fn from_row(row: &[Datum]) -> Vec<Self> {
         row.iter().map(Self::from_datum).collect()
+    }
+
+    /// Builds a key directly from one row of a vector.
+    ///
+    /// This matches [`Self::from_datum`] applied to
+    /// `vector.get(row).unwrap_or(Datum::Null)`, but reads the typed vector
+    /// storage in place, avoiding the intermediate owned [`Datum`] (and its
+    /// text/bytea clones) that [`Vector::get`] would allocate.
+    pub(crate) fn from_vector(vector: &Vector, row: usize) -> Self {
+        if row >= vector.len() {
+            return Self::Null;
+        }
+        match vector {
+            Vector::Null(_) => Self::Null,
+            Vector::Bool(values) => match values[row] {
+                Some(value) => Self::Bool(value),
+                None => Self::Null,
+            },
+            Vector::Int2(values) => match values[row] {
+                Some(value) => Self::Int(i128::from(value)),
+                None => Self::Null,
+            },
+            Vector::Int4(values) => match values[row] {
+                Some(value) => Self::Int(i128::from(value)),
+                None => Self::Null,
+            },
+            Vector::Int8(values) => match values[row] {
+                Some(value) => Self::Int(i128::from(value)),
+                None => Self::Null,
+            },
+            Vector::Float4(values) => match values[row] {
+                Some(value) => Self::Float(normalized_bits(f64::from(value))),
+                None => Self::Null,
+            },
+            Vector::Float8(values) => match values[row] {
+                Some(value) => Self::Float(normalized_bits(value)),
+                None => Self::Null,
+            },
+            Vector::Numeric(values) => match &values[row] {
+                Some(value) => numeric_key(value),
+                None => Self::Null,
+            },
+            Vector::Text(values) => match &values[row] {
+                Some(value) => Self::Text(value.clone()),
+                None => Self::Null,
+            },
+            Vector::Bytes(values) => match &values[row] {
+                Some(value) => Self::Bytes(value.clone()),
+                None => Self::Null,
+            },
+            Vector::Datum(values) => match &values[row] {
+                Some(value) => Self::from_datum(value),
+                None => Self::Null,
+            },
+            Vector::Dictionary { codes, values } => match codes[row] {
+                None => Self::Null,
+                Some(code) => Self::from_vector(values, code as usize),
+            },
+        }
     }
 }
 
@@ -2460,7 +2560,9 @@ impl<'a> ExprCompiler<'a> {
 
     /// Builds a scalar function call.
     fn function(&self, name: String, args: Vec<CompiledExpr>, result_type: u32) -> CompiledExpr {
-        CompiledExpr::new(
+        let arg_oids: Vec<u32> = args.iter().map(CompiledExpr::type_oid).collect();
+        let fast_scalar = Self::resolve_fast_scalar(&self.registry, &name, &arg_oids);
+        let mut compiled = CompiledExpr::new(
             ExprKind::Function {
                 name,
                 args,
@@ -2468,7 +2570,60 @@ impl<'a> ExprCompiler<'a> {
             },
             result_type,
             self.registry(),
-        )
+        );
+        compiled.fast_scalar = fast_scalar;
+        compiled
+    }
+
+    /// Resolves the scalar implementation used by the per-row fast path.
+    ///
+    /// The cached call is valid only when resolution needs no real argument
+    /// cast: every declared parameter is either `any` (an identity pass-through
+    /// in the registry) or exactly the static argument type. Unknown/`any`
+    /// static types, variadic mismatches, implicit-cast signatures and
+    /// non-scalar implementations return `None`; those calls keep using
+    /// [`Registry::call`].
+    fn resolve_fast_scalar(
+        registry: &Registry,
+        name: &str,
+        arg_oids: &[u32],
+    ) -> Option<FastScalar> {
+        if arg_oids
+            .iter()
+            .any(|oid| *oid == OID_INVALID || *oid == OID_UNKNOWN || *oid == rusty_funcs::OID_ANY)
+        {
+            return None;
+        }
+        let definition = registry.lookup(name, arg_oids).ok()?;
+        if definition.kind != FunctionKind::Scalar {
+            return None;
+        }
+        let Implementation::Scalar(func) = definition.implementation else {
+            return None;
+        };
+        let params = definition.args;
+        let variadic = params.last() == Some(&rusty_funcs::OID_ANY);
+        if variadic {
+            if arg_oids.len() + 1 < params.len() {
+                return None;
+            }
+        } else if params.len() != arg_oids.len() {
+            return None;
+        }
+        for (index, actual) in arg_oids.iter().enumerate() {
+            let parameter = if variadic {
+                params[index.min(params.len() - 1)]
+            } else {
+                params[index]
+            };
+            if parameter != rusty_funcs::OID_ANY && parameter != *actual {
+                return None;
+            }
+        }
+        Some(FastScalar {
+            func,
+            arg_oids: arg_oids.to_vec(),
+        })
     }
 
     /// Builds `NOT arg`.
@@ -3199,5 +3354,67 @@ mod tests {
         };
         assert!(clause.ascending);
         assert!(!clause.nulls_first);
+    }
+
+    #[test]
+    fn exact_operator_resolves_a_fast_scalar() {
+        let registry = Rc::new(Registry::bootstrap());
+        let layout = scan_layout();
+        let compiler = compiler(&layout, &registry);
+        let predicate = Expr::Op {
+            op: OpKind::Gt,
+            left: Box::new(var(1, "id", OID_INT4)),
+            right: Box::new(int_const(1)),
+            result_type: OID_BOOL,
+        };
+        let compiled = compiler.compile(&predicate).unwrap();
+        assert!(
+            compiled.fast_scalar.is_some(),
+            "exact (int4,int4) operator should resolve to a cached scalar"
+        );
+        let result = compiled.eval(&batch()).unwrap();
+        assert_eq!(
+            result,
+            crate::vector::Vector::Bool(vec![Some(false), Some(true), Some(true)])
+        );
+    }
+
+    #[test]
+    fn hash_key_from_vector_matches_datum_path() {
+        use crate::vector::Vector;
+        use rusty_types::numeric::Numeric;
+
+        let vectors: Vec<Vector> = vec![
+            Vector::Null(3),
+            Vector::Bool(vec![Some(true), None, Some(false)]),
+            Vector::Int2(vec![Some(1), None, Some(-2)]),
+            Vector::Int4(vec![Some(1), None, Some(-2)]),
+            Vector::Int8(vec![Some(1), None, Some(-2)]),
+            Vector::Float4(vec![Some(1.5), None, Some(-0.0)]),
+            Vector::Float8(vec![Some(1.5), None, Some(f64::NAN)]),
+            Vector::Numeric(vec![
+                Some(Numeric::parse("1.00").unwrap()),
+                None,
+                Some(Numeric::parse("2.5").unwrap()),
+            ]),
+            Vector::Text(vec![Some("abc".into()), None, Some(String::new())]),
+            Vector::Bytes(vec![Some(vec![1, 2]), None, Some(Vec::new())]),
+            Vector::Datum(vec![
+                Some(Datum::Int4(7)),
+                None,
+                Some(Datum::Text("x".into())),
+            ]),
+            Vector::Dictionary {
+                codes: vec![Some(0), None, Some(1), Some(99)],
+                values: Box::new(Vector::Text(vec![Some("a".into()), Some("b".into())])),
+            },
+        ];
+        for vector in &vectors {
+            for row in 0..=vector.len() {
+                let expected = HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null));
+                let actual = HashKey::from_vector(vector, row);
+                assert_eq!(actual, expected, "row {row} of {vector:?}");
+            }
+        }
     }
 }

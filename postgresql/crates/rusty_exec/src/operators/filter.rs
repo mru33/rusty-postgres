@@ -26,7 +26,7 @@ impl ExecNode for FilterNode {
                 Ok(batch) => batch,
                 Err(error) => return Some(Err(error)),
             };
-            let predicate = match self.predicate.eval(&batch) {
+            let predicate = match self.predicate.eval_ref(&batch) {
                 Ok(predicate) => predicate,
                 Err(error) => return Some(Err(error)),
             };
