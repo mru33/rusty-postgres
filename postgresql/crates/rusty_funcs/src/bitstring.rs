@@ -353,9 +353,10 @@ fn substring_length(args: &[Datum]) -> Result<Datum, FuncError> {
     let start = int_arg(args, 1)?;
     let length = int_arg(args, 2)?;
     if length < 0 {
-        return Err(FuncError::InvalidArgument(
-            "negative substring length not allowed".into(),
-        ));
+        return Err(FuncError::Runtime {
+            sqlstate: "22011",
+            message: "negative substring length not allowed".into(),
+        });
     }
     Ok(same_variant(&args[0], bits.substring(start, Some(length))))
 }
@@ -385,9 +386,10 @@ fn overlay_impl(args: &[Datum], length: Option<i32>) -> Result<Datum, FuncError>
     let source_chars: Vec<char> = source_text.chars().collect();
     let replace_len = match length {
         Some(length) if length < 0 => {
-            return Err(FuncError::InvalidArgument(
-                "negative substring length not allowed".into(),
-            ));
+            return Err(FuncError::Runtime {
+                sqlstate: "22011",
+                message: "negative substring length not allowed".into(),
+            });
         }
         Some(length) => length as usize,
         None => replacement_text.chars().count(),

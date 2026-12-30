@@ -1029,3 +1029,73 @@ fn null_propagation_for_new_functions() {
         assert_eq!(call(&registry, name, &args), Datum::Null, "{name}");
     }
 }
+
+#[test]
+fn bytea_substring_negative_length_reports_substring_sqlstate() {
+    let registry = Registry::bootstrap();
+    let err = call_err(
+        &registry,
+        "substring",
+        &[Datum::Bytea(b"hello".to_vec()), Datum::Int4(2), Datum::Int4(-1)],
+    );
+    assert_eq!(err.sqlstate(), "22011");
+    assert_eq!(err.to_string(), "negative substring length not allowed");
+}
+
+#[test]
+fn bytea_get_and_set_byte_out_of_range_report_array_subscript_sqlstate() {
+    let registry = Registry::bootstrap();
+    let get_err = call_err(&registry, "get_byte", &[Datum::Bytea(vec![0x12, 0x34]), Datum::Int4(4)]);
+    assert_eq!(get_err.sqlstate(), "2202E");
+    assert_eq!(get_err.to_string(), "index 4 out of valid range, 0..1");
+
+    let set_err = call_err(
+        &registry,
+        "set_byte",
+        &[Datum::Bytea(vec![0x12, 0x34]), Datum::Int4(-1), Datum::Int4(0)],
+    );
+    assert_eq!(set_err.sqlstate(), "2202E");
+    assert_eq!(set_err.to_string(), "index -1 out of valid range, 0..1");
+}
+
+#[test]
+fn bytea_get_and_set_bit_out_of_range_report_array_subscript_sqlstate() {
+    let registry = Registry::bootstrap();
+    let get_err = call_err(&registry, "get_bit", &[Datum::Bytea(vec![0x00]), Datum::Int4(8)]);
+    assert_eq!(get_err.sqlstate(), "2202E");
+    assert_eq!(get_err.to_string(), "index 8 out of valid range, 0..7");
+
+    let set_err = call_err(
+        &registry,
+        "set_bit",
+        &[Datum::Bytea(vec![0x00]), Datum::Int4(8), Datum::Int4(1)],
+    );
+    assert_eq!(set_err.sqlstate(), "2202E");
+    assert_eq!(set_err.to_string(), "index 8 out of valid range, 0..7");
+}
+
+#[test]
+fn bit_substring_negative_length_reports_substring_sqlstate() {
+    let registry = Registry::bootstrap();
+    let bit = Datum::Bit("101".parse().unwrap());
+    let err = call_err(&registry, "substring", &[bit, Datum::Int4(1), Datum::Int4(-1)]);
+    assert_eq!(err.sqlstate(), "22011");
+    assert_eq!(err.to_string(), "negative substring length not allowed");
+}
+
+#[test]
+fn bit_overlay_negative_length_reports_substring_sqlstate() {
+    let registry = Registry::bootstrap();
+    let err = call_err(
+        &registry,
+        "overlay",
+        &[
+            Datum::Bit("101".parse().unwrap()),
+            Datum::Bit("0".parse().unwrap()),
+            Datum::Int4(2),
+            Datum::Int4(-1),
+        ],
+    );
+    assert_eq!(err.sqlstate(), "22011");
+    assert_eq!(err.to_string(), "negative substring length not allowed");
+}
