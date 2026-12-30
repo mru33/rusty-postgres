@@ -921,7 +921,7 @@ struct PlanCacheKey {
 
 /// A bounded cache of plans for repeated read statements.
 struct PlanCache {
-    entries: Vec<(PlanCacheKey, CachedPlan)>,
+    entries: Vec<(PlanCacheKey, Arc<CachedPlan>)>,
     hits: u64,
     misses: u64,
 }
@@ -943,13 +943,13 @@ impl PlanCache {
         }
     }
 
-    /// Looks up `key`, moving a hit to the most-recently-used position.
-    fn get(&mut self, key: &PlanCacheKey) -> Option<CachedPlan> {
-        let position = self.entries.iter().position(|(entry, _)| entry == key)?;
+    /// Looks up `key`.
+    fn get(&mut self, key: &PlanCacheKey) -> Option<Arc<CachedPlan>> {
+        let cached = self
+            .entries
+            .iter()
+            .find_map(|(entry, cached)| (entry == key).then(|| Arc::clone(cached)))?;
         self.hits += 1;
-        let entry = self.entries.remove(position);
-        let cached = entry.1.clone();
-        self.entries.push(entry);
         Some(cached)
     }
 
@@ -960,7 +960,7 @@ impl PlanCache {
         } else if self.entries.len() >= PLAN_CACHE_MAX_ENTRIES {
             self.entries.remove(0);
         }
-        self.entries.push((key, plan));
+        self.entries.push((key, Arc::new(plan)));
     }
 
     fn record_miss(&mut self) {
@@ -5969,8 +5969,13 @@ impl EngineInner {
             rusty_funcs::catalog_extras::set_index_maintenance_provider(None);
             return;
         }
+        let catalog = Arc::new(self.catalog.clone());
+        self.install_index_maintenance_provider(catalog);
+    }
+
+    /// Installs the index-maintenance provider using the given catalog snapshot.
+    fn install_index_maintenance_provider(&mut self, catalog: Arc<Catalog>) {
         let data_dir = self.data_dir.clone();
-        let catalog = self.catalog.clone();
         let next_xid = self.next_xid;
         let active: Vec<TransactionId> = self.active.iter().copied().map(TransactionId::from_u32).collect();
         let clog = Arc::clone(&self.clog);
@@ -6124,6 +6129,7 @@ impl EngineInner {
     }
 
     fn install_stat_helper_provider(&mut self, catalog: Arc<Catalog>, ddl: Arc<DdlState>) {
+        let index_catalog = Arc::clone(&catalog);
         let state = crate::stat_helpers::StatHelperState {
             stats: Arc::clone(&self.stats),
             catalog,
@@ -6134,8 +6140,10 @@ impl EngineInner {
         rusty_funcs::set_stat_helper_provider(Some(Arc::new(move |request| {
             state.evaluate(request)
         })));
-        let text_search = ddl.text_search.clone();
-        rusty_funcs::set_text_search_provider(Some(Arc::new(move || text_search.clone())));
+        let text_search_ddl = Arc::clone(&ddl);
+        rusty_funcs::set_text_search_provider(Some(Arc::new(move || {
+            text_search_ddl.text_search.clone()
+        })));
         let clog = Arc::clone(&self.clog);
         let next_xid = self.next_xid;
         rusty_funcs::set_txid_status_provider(Some(Arc::new(move |xid| {
@@ -6151,7 +6159,7 @@ impl EngineInner {
                 }
             }
         })));
-        self.set_index_maintenance_provider_installed(true);
+        self.install_index_maintenance_provider(index_catalog);
     }
 
     /// Returns the statement-cancelled error when the current request's
@@ -11874,10 +11882,10 @@ impl EngineInner {
                         }
                         // Substitution failed; fall through to a fresh plan.
                     } else {
-                        return Ok(cached.plan);
+                        return Ok(cached.plan.clone());
                     }
                 } else {
-                    return Ok(cached.plan);
+                    return Ok(cached.plan.clone());
                 }
             } else {
                 self.plan_cache.borrow_mut().record_miss();
