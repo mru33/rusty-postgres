@@ -23,47 +23,118 @@ use rusty_types::datum::Datum;
 use crate::error::ExecError;
 use crate::vector::Vector;
 
+/// A boolean predicate mask with precomputed uniformity.
+pub(crate) struct PredicateMask {
+    pub bits: Vec<bool>,
+    pub all_true: bool,
+    pub all_false: bool,
+}
+
+impl PredicateMask {
+    fn from_bits(bits: Vec<bool>) -> Self {
+        let mut all_true = true;
+        let mut all_false = true;
+        for &keep in &bits {
+            all_true &= keep;
+            all_false &= !keep;
+            if !all_true && !all_false {
+                break;
+            }
+        }
+        Self {
+            bits,
+            all_true,
+            all_false,
+        }
+    }
+
+    fn all_false_len(len: usize) -> Self {
+        Self {
+            bits: vec![false; len],
+            all_true: len == 0,
+            all_false: true,
+        }
+    }
+}
+
 /// Converts a predicate result into a row mask.
 ///
 /// SQL `NULL` is not true, so it drops the row.
 pub(crate) fn predicate_mask(vector: &Vector) -> Result<Vec<bool>, ExecError> {
+    Ok(predicate_mask_ex(vector)?.bits)
+}
+
+/// Converts a predicate result into a row mask with uniformity metadata.
+///
+/// SQL `NULL` is not true, so it drops the row.
+pub(crate) fn predicate_mask_ex(vector: &Vector) -> Result<PredicateMask, ExecError> {
     match vector {
-        Vector::Bool(values) => Ok(values
-            .iter()
-            .map(|value| matches!(value, Some(true)))
-            .collect()),
-        Vector::Null(len) => Ok(vec![false; *len]),
+        Vector::Bool(values) => {
+            let mut all_true = true;
+            let mut all_false = true;
+            let mut bits = Vec::with_capacity(values.len());
+            for value in values {
+                let keep = matches!(value, Some(true));
+                all_true &= keep;
+                all_false &= !keep;
+                bits.push(keep);
+            }
+            Ok(PredicateMask {
+                bits,
+                all_true,
+                all_false,
+            })
+        }
+        Vector::Null(len) => Ok(PredicateMask::all_false_len(*len)),
         Vector::Dictionary { .. } => {
-            let mut mask = Vec::with_capacity(vector.len());
+            let mut all_true = true;
+            let mut all_false = true;
+            let mut bits = Vec::with_capacity(vector.len());
             for row in 0..vector.len() {
-                match vector.get(row).unwrap_or(Datum::Null) {
-                    Datum::Bool(value) => mask.push(value),
-                    Datum::Null => mask.push(false),
+                let keep = match vector.get(row).unwrap_or(Datum::Null) {
+                    Datum::Bool(value) => value,
+                    Datum::Null => false,
                     other => {
                         return Err(ExecError::Type(format!(
                             "filter predicate must be boolean, got {}",
                             other.type_name()
                         )));
                     }
-                }
+                };
+                all_true &= keep;
+                all_false &= !keep;
+                bits.push(keep);
             }
-            Ok(mask)
+            Ok(PredicateMask {
+                bits,
+                all_true,
+                all_false,
+            })
         }
         _ => {
-            let mut mask = Vec::with_capacity(vector.len());
+            let mut all_true = true;
+            let mut all_false = true;
+            let mut bits = Vec::with_capacity(vector.len());
             for row in 0..vector.len() {
-                match vector.get(row).unwrap_or(Datum::Null) {
-                    Datum::Bool(value) => mask.push(value),
-                    Datum::Null => mask.push(false),
+                let keep = match vector.get(row).unwrap_or(Datum::Null) {
+                    Datum::Bool(value) => value,
+                    Datum::Null => false,
                     other => {
                         return Err(ExecError::Type(format!(
                             "filter predicate must be boolean, got {}",
                             other.type_name()
                         )));
                     }
-                }
+                };
+                all_true &= keep;
+                all_false &= !keep;
+                bits.push(keep);
             }
-            Ok(mask)
+            Ok(PredicateMask {
+                bits,
+                all_true,
+                all_false,
+            })
         }
     }
 }

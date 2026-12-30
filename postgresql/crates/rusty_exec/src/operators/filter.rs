@@ -5,7 +5,7 @@ use rusty_planner::plan::{Filter, PlanColumn};
 use crate::error::ExecError;
 use crate::exec::{Compiler, ExecNode};
 use crate::expr::CompiledExpr;
-use crate::operators::predicate_mask;
+use crate::operators::predicate_mask_ex;
 use crate::vector::Batch;
 
 /// Drops rows whose predicate is not true.
@@ -30,15 +30,18 @@ impl ExecNode for FilterNode {
                 Ok(predicate) => predicate,
                 Err(error) => return Some(Err(error)),
             };
-            let mask = match predicate_mask(&predicate) {
+            let mask = match predicate_mask_ex(&predicate) {
                 Ok(mask) => mask,
                 Err(error) => return Some(Err(error)),
             };
             // Fast path: keep the original batch when every row matches.
-            if mask.len() == batch.len() && mask.iter().all(|&keep| keep) {
+            if mask.all_true {
                 return Some(Ok(batch));
             }
-            let filtered = batch.filter(&mask);
+            if mask.all_false {
+                continue;
+            }
+            let filtered = batch.filter(&mask.bits);
             if !filtered.is_empty() {
                 return Some(Ok(filtered));
             }

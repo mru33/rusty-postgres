@@ -653,6 +653,12 @@ impl Batch {
         &self.columns
     }
 
+    /// Consumes the batch and returns its columns.
+    #[must_use]
+    pub fn into_columns(self) -> Vec<Vector> {
+        self.columns
+    }
+
     /// Returns row `index` as datums, or `None` when out of range.
     #[must_use]
     pub fn row(&self, index: usize) -> Option<Vec<Datum>> {
