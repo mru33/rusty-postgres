@@ -4,9 +4,9 @@
 use rusty_types::datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_BIT, OID_CIDR, OID_DATE, OID_INET, OID_INTERVAL, OID_MACADDR, OID_MONEY, OID_NAME,
-    OID_NUMERIC, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TIMETZ_ARRAY, OID_UUID,
-    OID_VARBIT,
+    OID_BIT, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INTERVAL, OID_MACADDR,
+    OID_MONEY, OID_NAME, OID_NUMERIC, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ,
+    OID_TIMETZ_ARRAY, OID_UUID, OID_VARBIT,
 };
 use rusty_types::typeio::TypeIo;
 
@@ -273,6 +273,42 @@ fn type_input_errors_match_postgres_sqlstates() {
             "2",
             "22P02",
             "invalid input syntax for type bit varying: \"2\"",
+        ),
+        (
+            OID_FLOAT4,
+            "1e39",
+            "22003",
+            "\"1e39\" is out of range for type real",
+        ),
+        (
+            OID_FLOAT4,
+            "-1e39",
+            "22003",
+            "\"-1e39\" is out of range for type real",
+        ),
+        (
+            OID_FLOAT4,
+            "1e-60",
+            "22003",
+            "\"1e-60\" is out of range for type real",
+        ),
+        (
+            OID_FLOAT8,
+            "1e309",
+            "22003",
+            "\"1e309\" is out of range for type double precision",
+        ),
+        (
+            OID_FLOAT8,
+            "-1e309",
+            "22003",
+            "\"-1e309\" is out of range for type double precision",
+        ),
+        (
+            OID_FLOAT8,
+            "1e-400",
+            "22003",
+            "\"1e-400\" is out of range for type double precision",
         ),
     ];
     for (oid, input, sqlstate, message) in cases {
