@@ -344,6 +344,20 @@ fn money_division_by_zero() {
 }
 
 #[test]
+fn money_out_of_range_uses_22003() {
+    let err = cast(&Datum::Int8(i64::MAX), OID_MONEY).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(err.to_string(), "money out of range");
+
+    let err = cast(&text("999999999999999999999999"), OID_MONEY).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        "value \"999999999999999999999999\" is out of range for type money"
+    );
+}
+
+#[test]
 fn cash_words_is_a_stub() {
     let registry = Registry::bootstrap();
     assert!(matches!(

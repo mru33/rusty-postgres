@@ -33,34 +33,79 @@ fn bool_cast_rejects_ambiguous_o_prefix() {
 fn integer_text_out_of_range_uses_22003() {
     // A syntactically valid integer that does not fit the target type must
     // report numeric_value_out_of_range (22003), not invalid_text_representation.
+    // PostgreSQL includes the input value and target type in the message.
     let huge = "99999999999999999999999999999999999999";
     let err = cast(&text(huge), OID_INT4).unwrap_err();
-    assert_eq!(err, FuncError::Overflow);
     assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        format!("value \"{huge}\" is out of range for type integer")
+    );
 
     let err = cast(&text(huge), OID_INT2).unwrap_err();
-    assert_eq!(err, FuncError::SmallintOverflow);
     assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        format!("value \"{huge}\" is out of range for type smallint")
+    );
 
-    let err = cast(&text(&format!("-{huge}")), OID_INT8).unwrap_err();
-    assert_eq!(err, FuncError::BigintOverflow);
+    let neg = format!("-{huge}");
+    let err = cast(&text(&neg), OID_INT8).unwrap_err();
     assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        format!("value \"{neg}\" is out of range for type bigint")
+    );
 }
 
 #[test]
 fn integer_cast_range_error_is_type_specific() {
-    // Out-of-range cast must name the target type (PostgreSQL does this).
+    // Out-of-range text cast must name the target type (PostgreSQL does this).
     let err = cast(&text("32768"), OID_INT2).unwrap_err();
-    assert_eq!(err, FuncError::SmallintOverflow);
-    assert_eq!(err.to_string(), "smallint out of range");
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        "value \"32768\" is out of range for type smallint"
+    );
 
     let err = cast(&text("2147483648"), OID_INT4).unwrap_err();
-    assert_eq!(err, FuncError::Overflow);
-    assert_eq!(err.to_string(), "integer out of range");
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        "value \"2147483648\" is out of range for type integer"
+    );
 
+    let err = cast(&text("-2147483649"), OID_INT4).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        "value \"-2147483649\" is out of range for type integer"
+    );
+
+    // Non-text cast keeps PostgreSQL's short form.
     let err = cast(&Datum::Int4(i32::MAX), OID_INT2).unwrap_err();
     assert_eq!(err, FuncError::SmallintOverflow);
     assert_eq!(err.to_string(), "smallint out of range");
+}
+
+#[test]
+fn bytea_to_int_overflow_is_type_specific() {
+    // PostgreSQL: bytea->int2/int4/int8 reports target-specific out of range.
+    let err = cast(&Datum::Bytea(vec![0x01, 0x02, 0x03]), OID_INT2).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(err.to_string(), "smallint out of range");
+
+    let err = cast(
+        &Datum::Bytea(vec![0x01, 0x02, 0x03, 0x04, 0x05]),
+        OID_INT4,
+    )
+    .unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(err.to_string(), "integer out of range");
+
+    let err = cast(&Datum::Bytea(vec![0; 9]), OID_INT8).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(err.to_string(), "bigint out of range");
 }
 
 #[test]
