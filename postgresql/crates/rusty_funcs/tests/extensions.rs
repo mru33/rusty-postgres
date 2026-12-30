@@ -107,6 +107,38 @@ fn like_rejects_trailing_escape() {
         error.to_string(),
         "LIKE pattern must not end with escape character"
     );
+    assert_eq!(error.sqlstate(), "22025");
+}
+
+#[test]
+fn like_escape_reports_invalid_escape_sequence_sqlstate() {
+    let registry = Registry::bootstrap();
+    let error = call_err(
+        &registry,
+        "like_escape",
+        &[text("abc"), text("abc"), text("xy")],
+    );
+    assert_eq!(error.to_string(), "invalid escape string");
+    assert_eq!(error.sqlstate(), "22025");
+}
+
+#[test]
+fn similar_to_rejects_trailing_escape_with_sqlstate() {
+    let registry = Registry::bootstrap();
+    let error = call_err(&registry, "similar_to", &[text("abc"), text("abc\\")]);
+    assert_eq!(
+        error.to_string(),
+        "SIMILAR TO pattern must not end with escape character"
+    );
+    assert_eq!(error.sqlstate(), "22025");
+}
+
+#[test]
+fn invalid_regular_expression_reports_sqlstate_2201b() {
+    let registry = Registry::bootstrap();
+    let error = call_err(&registry, "textregexeq", &[text("a"), text("[")]);
+    assert!(error.to_string().starts_with("invalid regular expression"));
+    assert_eq!(error.sqlstate(), "2201B");
 }
 
 #[test]
@@ -192,8 +224,9 @@ fn regex_match_operators() {
 fn regex_invalid_pattern_is_reported() {
     let registry = Registry::bootstrap();
     let error = call_err(&registry, "textregexeq", &[text("abc"), text("[")]);
-    assert!(matches!(error, FuncError::InvalidArgument(_)));
+    assert!(matches!(error, FuncError::InvalidRegularExpression(_)));
     assert!(error.to_string().contains("invalid regular expression"));
+    assert_eq!(error.sqlstate(), "2201B");
 }
 
 #[test]

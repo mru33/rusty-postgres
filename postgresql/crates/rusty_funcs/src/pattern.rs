@@ -475,7 +475,9 @@ fn escape_arg(args: &[Datum], index: usize) -> Result<Option<char>, FuncError> {
     match (characters.next(), characters.next()) {
         (None, _) => Ok(None),
         (Some(escape), None) => Ok(Some(escape)),
-        _ => Err(FuncError::InvalidArgument("invalid escape string".into())),
+        _ => Err(FuncError::InvalidEscapeSequence(
+            "invalid escape string".into(),
+        )),
     }
 }
 
@@ -487,7 +489,7 @@ fn check_trailing_escape(pattern: &str, escape: Option<char>) -> Result<(), Func
     let mut characters = pattern.chars();
     while let Some(character) = characters.next() {
         if character == escape && characters.next().is_none() {
-            return Err(FuncError::InvalidArgument(
+            return Err(FuncError::InvalidEscapeSequence(
                 "LIKE pattern must not end with escape character".into(),
             ));
         }
@@ -661,10 +663,17 @@ fn similar_impl(args: &[Datum], explicit_escape: bool) -> Result<Datum, FuncErro
     } else {
         Some('\\')
     };
-    let source = similar_to_regex_with_escape(pattern, escape)
-        .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
-    let regex =
-        Regex::new(&source).map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    let source = similar_to_regex_with_escape(pattern, escape).map_err(|error| {
+        let message = error.to_string();
+        FuncError::InvalidEscapeSequence(
+            message
+                .strip_prefix("invalid regular expression: ")
+                .unwrap_or(&message)
+                .to_owned(),
+        )
+    })?;
+    let regex = Regex::new(&source)
+        .map_err(|error| FuncError::InvalidRegularExpression(error.to_string()))?;
     Ok(Datum::Bool(regex.is_match(text)))
 }
 
@@ -701,7 +710,7 @@ fn similar_escape(args: &[Datum]) -> Result<Datum, FuncError> {
                 None => None,
                 Some(character) if characters.next().is_none() => Some(character),
                 Some(_) => {
-                    return Err(FuncError::InvalidArgument(
+                    return Err(FuncError::InvalidEscapeSequence(
                         "invalid escape string".to_owned(),
                     ));
                 }
@@ -710,8 +719,15 @@ fn similar_escape(args: &[Datum]) -> Result<Datum, FuncError> {
         Some(Datum::Null) | None => Some('\\'),
         other => return Err(wrong_type("text", other)),
     };
-    let regex = similar_to_regex_with_escape(pattern, escape)
-        .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    let regex = similar_to_regex_with_escape(pattern, escape).map_err(|error| {
+        let message = error.to_string();
+        FuncError::InvalidEscapeSequence(
+            message
+                .strip_prefix("invalid regular expression: ")
+                .unwrap_or(&message)
+                .to_owned(),
+        )
+    })?;
     Ok(Datum::Text(regex))
 }
 
@@ -749,7 +765,7 @@ fn parse_flags(flags: &str) -> Result<RegexFlags, FuncError> {
 /// Compiles a pattern, mapping engine errors to function errors.
 fn compile(pattern: &str, ignore_case: bool) -> Result<Regex, FuncError> {
     Regex::new_with_flags(pattern, ignore_case)
-        .map_err(|error| FuncError::InvalidArgument(error.to_string()))
+        .map_err(|error| FuncError::InvalidRegularExpression(error.to_string()))
 }
 
 /// Matches `text` against `pattern` (`~`, `~*`, `!~`, `!~*`).

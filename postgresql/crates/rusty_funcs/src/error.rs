@@ -15,6 +15,8 @@
 //! | [`FuncError::InvalidArgumentForPowerFunction`] | `2201F` | `invalid_argument_for_power_function` |
 //! | [`FuncError::InvalidArgumentForLogarithm`] | `2201E` | `invalid_argument_for_logarithm` |
 //! | [`FuncError::InvalidArgumentForWidthBucket`] | `2201G` | `invalid_argument_for_width_bucket_function` |
+//! | [`FuncError::InvalidEscapeSequence`] | `22025` | `invalid_escape_sequence` |
+//! | [`FuncError::InvalidRegularExpression`] | `2201B` | `invalid_regular_expression` |
 //! | [`FuncError::OutOfRange`] | `22003` | `numeric_value_out_of_range` |
 //! | [`FuncError::NullValueNotAllowed`] | `23502` | `not_null_violation` |
 //! | [`FuncError::DuplicateJsonObjectKey`] | `22033` | `duplicate_json_object_key_value` |
@@ -56,6 +58,14 @@ pub enum FuncError {
     /// The string is the user-facing message, already in PostgreSQL's
     /// wording where one exists.
     InvalidArgument(String),
+    /// An escape string is invalid for `LIKE`/`SIMILAR TO` (`22025`).
+    ///
+    /// The string is the user-facing message.
+    InvalidEscapeSequence(String),
+    /// A regular expression is invalid (`2201B`).
+    ///
+    /// The string is the user-facing message.
+    InvalidRegularExpression(String),
     /// An argument to a power function is outside the accepted domain
     /// (`2201F`).
     ///
@@ -122,6 +132,8 @@ impl FuncError {
             Self::DivisionByZero => "22012",
             Self::Overflow | Self::SmallintOverflow | Self::BigintOverflow => "22003",
             Self::InvalidArgument(_) => "22023",
+            Self::InvalidEscapeSequence(_) => "22025",
+            Self::InvalidRegularExpression(_) => "2201B",
             Self::InvalidArgumentForPowerFunction(_) => "2201F",
             Self::InvalidArgumentForLogarithm(_) => "2201E",
             Self::InvalidArgumentForWidthBucket(_) => "2201G",
@@ -166,6 +178,8 @@ impl fmt::Display for FuncError {
             Self::SmallintOverflow => f.write_str("smallint out of range"),
             Self::BigintOverflow => f.write_str("bigint out of range"),
             Self::InvalidArgument(message)
+            | Self::InvalidEscapeSequence(message)
+            | Self::InvalidRegularExpression(message)
             | Self::InvalidArgumentForPowerFunction(message)
             | Self::InvalidArgumentForLogarithm(message)
             | Self::InvalidArgumentForWidthBucket(message)

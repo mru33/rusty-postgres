@@ -168,9 +168,9 @@ fn regex_backend_functions() {
     );
 
     let error = call_err(&registry, "bpcharregexeq", &[text("abc"), text("[")]);
-    assert_eq!(error.sqlstate(), "22023");
+    assert_eq!(error.sqlstate(), "2201B");
     let error = call_err(&registry, "nameregexeq", &[text("abc"), text("[")]);
-    assert_eq!(error.sqlstate(), "22023");
+    assert_eq!(error.sqlstate(), "2201B");
 
     assert_eq!(
         call(&registry, "textregexeq", &[Datum::Null, text("a.*")]),
