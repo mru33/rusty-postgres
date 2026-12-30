@@ -648,7 +648,9 @@ fn to_float4(value: &Datum) -> Result<Datum, FuncError> {
     };
     let narrowed = float as f32;
     if narrowed.is_infinite() && float.is_finite() {
-        return Err(FuncError::Overflow);
+        return Err(FuncError::OutOfRange(
+            "value out of range: overflow".into(),
+        ));
     }
     Ok(Datum::Float4(narrowed))
 }
@@ -701,7 +703,38 @@ fn parse_float_text(text: &str, type_name: &str) -> Result<f64, FuncError> {
         "-infinity" | "-inf" => return Ok(f64::NEG_INFINITY),
         _ => {}
     }
-    trimmed.parse().map_err(|_| invalid_text(type_name, text))
+    let value: f64 = trimmed
+        .parse()
+        .map_err(|_| invalid_text(type_name, text))?;
+    if value.is_infinite() || (value == 0.0 && has_nonzero_mantissa(trimmed)) {
+        return Err(float_out_of_range(type_name, trimmed));
+    }
+    if type_name == "real" {
+        let narrowed = value as f32;
+        if narrowed.is_infinite() && value.is_finite() {
+            return Err(float_out_of_range(type_name, trimmed));
+        }
+        if narrowed == 0.0 && has_nonzero_mantissa(trimmed) {
+            return Err(float_out_of_range(type_name, trimmed));
+        }
+    }
+    Ok(value)
+}
+
+/// Returns PostgreSQL's out-of-range error for a float text input.
+fn float_out_of_range(type_name: &str, text: &str) -> FuncError {
+    FuncError::OutOfRange(format!("\"{text}\" is out of range for type {type_name}"))
+}
+
+/// Returns whether a float literal has a non-zero mantissa.
+///
+/// Used to distinguish true zero from underflowed-to-zero results.
+fn has_nonzero_mantissa(text: &str) -> bool {
+    let without_sign = text.trim_start_matches(['+', '-']);
+    let mantissa = without_sign
+        .split_once(['e', 'E'])
+        .map_or(without_sign, |(mantissa, _)| mantissa);
+    mantissa.bytes().any(|byte| matches!(byte, b'1'..=b'9'))
 }
 
 /// Converts a value to `date`.
