@@ -1451,6 +1451,9 @@ fn convert_text_error(oid: u32, text: &str, error: TypeError) -> TypeIoError {
             TypeError::InvalidInput(_) => TypeIoError::invalid_input(format!(
                 "invalid input syntax for type {label}: {text:?}"
             )),
+            TypeError::OutOfRange(_) => {
+                TypeIoError::out_of_range("value overflows numeric format")
+            }
             other => convert_type_error(oid, other),
         },
         _ => convert_type_error(oid, error),

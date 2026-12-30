@@ -309,7 +309,11 @@ impl Numeric {
         if text.eq_ignore_ascii_case("nan") {
             return Ok(Self::nan());
         }
-        if text.eq_ignore_ascii_case("infinity") || text.eq_ignore_ascii_case("inf") {
+        if text.eq_ignore_ascii_case("infinity")
+            || text.eq_ignore_ascii_case("inf")
+            || text.eq_ignore_ascii_case("+infinity")
+            || text.eq_ignore_ascii_case("+inf")
+        {
             return Ok(Self::infinity());
         }
         if text.eq_ignore_ascii_case("-infinity") || text.eq_ignore_ascii_case("-inf") {

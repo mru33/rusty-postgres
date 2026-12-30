@@ -224,8 +224,12 @@ fn nan_and_infinity_parse_display() {
     assert_eq!(num("NaN").to_string(), "NaN");
     assert_eq!(num("Infinity").to_string(), "Infinity");
     assert_eq!(num("-Infinity").to_string(), "-Infinity");
+    assert_eq!(num("+Infinity").to_string(), "Infinity");
+    assert_eq!(num("+inf").to_string(), "Infinity");
+    assert_eq!(num("inf").to_string(), "Infinity");
     assert!(num("NaN").is_nan());
     assert!(num("Infinity").is_infinite());
+    assert!(num("+Infinity").is_infinite());
 }
 
 #[test]
