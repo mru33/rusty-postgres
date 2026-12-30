@@ -147,6 +147,102 @@ impl HashJoinNode {
             .map(|(probe, _)| probe.eval(&batch))
             .collect::<Result<Vec<_>, _>>()?;
         let (probe_is_left, preservation) = self.sides();
+        let preserve_build = if probe_is_left {
+            preservation.right
+        } else {
+            preservation.left
+        };
+        let preserve_probe = if probe_is_left {
+            preservation.left
+        } else {
+            preservation.right
+        };
+
+        // Fast path: no join filter. Avoid materializing candidate batches and
+        // emit matches directly.
+        if self.join_filter.is_none() {
+            if matches!(self.join_type, JoinType::Semi | JoinType::Anti) {
+                let anti = self.join_type == JoinType::Anti;
+                if anti && self.null_aware && self.build_has_null_key {
+                    return Ok(());
+                }
+                for row in 0..batch.len() {
+                    let key: Vec<HashKey> = key_vectors
+                        .iter()
+                        .map(|vector| {
+                            HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null))
+                        })
+                        .collect();
+                    if key.iter().any(|key| matches!(key, HashKey::Null)) {
+                        continue;
+                    }
+                    let has_match = self.hash.get(&key).is_some_and(|m| !m.is_empty());
+                    let keep = if anti { !has_match } else { has_match };
+                    if keep {
+                        self.output.push(batch.row(row).unwrap_or_default());
+                        self.output_tids
+                            .push(batch.tid(row).unwrap_or(Tid::INVALID));
+                    }
+                }
+                return Ok(());
+            }
+
+            for row in 0..batch.len() {
+                let key: Vec<HashKey> = key_vectors
+                    .iter()
+                    .map(|vector| HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null)))
+                    .collect();
+                if key.iter().any(|key| matches!(key, HashKey::Null)) {
+                    if preserve_probe {
+                        let probe_row = batch.row(row).unwrap_or_default();
+                        self.output.push(self.probe_only(probe_row));
+                        self.output_tids.push(batch.tid(row).unwrap_or(Tid::INVALID));
+                    }
+                    continue;
+                }
+                let Some(matches) = self.hash.get(&key) else {
+                    if preserve_probe {
+                        let probe_row = batch.row(row).unwrap_or_default();
+                        self.output.push(self.probe_only(probe_row));
+                        self.output_tids.push(batch.tid(row).unwrap_or(Tid::INVALID));
+                    }
+                    continue;
+                };
+                let probe_row = batch.row(row).unwrap_or_default();
+                let probe_tid = batch.tid(row).unwrap_or(Tid::INVALID);
+                let mut matched_any = false;
+                for &index in matches {
+                    matched_any = true;
+                    if preserve_build {
+                        self.matched_build[index] = true;
+                    }
+                    let build_tid = self.build_tids.get(index).copied().unwrap_or(Tid::INVALID);
+                    let combined = if self.build_first {
+                        let mut combined = self.build_rows[index].clone();
+                        combined.extend(probe_row.iter().cloned());
+                        combined
+                    } else {
+                        let mut combined = probe_row.clone();
+                        combined.extend(self.build_rows[index].iter().cloned());
+                        combined
+                    };
+                    let tid = if self.build_first {
+                        if build_tid != Tid::INVALID { build_tid } else { probe_tid }
+                    } else if probe_tid != Tid::INVALID {
+                        probe_tid
+                    } else {
+                        build_tid
+                    };
+                    self.output.push(combined);
+                    self.output_tids.push(tid);
+                }
+                if !matched_any && preserve_probe {
+                    self.output.push(self.probe_only(probe_row));
+                    self.output_tids.push(probe_tid);
+                }
+            }
+            return Ok(());
+        }
 
         let mut candidates: Vec<Vec<Datum>> = Vec::new();
         let mut candidate_tids: Vec<Tid> = Vec::new();
@@ -209,11 +305,6 @@ impl HashJoinNode {
         };
 
         let mut surviving: Vec<Vec<usize>> = vec![Vec::new(); batch.len()];
-        let preserve_build = if probe_is_left {
-            preservation.right
-        } else {
-            preservation.left
-        };
         for (candidate, row) in owner.iter().enumerate() {
             if !mask[candidate] {
                 continue;
@@ -251,12 +342,7 @@ impl HashJoinNode {
             let probe_row = batch.row(row).unwrap_or_default();
             let probe_tid = batch.tid(row).unwrap_or(Tid::INVALID);
             if matches.is_empty() {
-                let preserve = if probe_is_left {
-                    preservation.left
-                } else {
-                    preservation.right
-                };
-                if preserve {
+                if preserve_probe {
                     self.output.push(self.probe_only(probe_row));
                     self.output_tids.push(probe_tid);
                 }
@@ -308,7 +394,9 @@ impl ExecNode for HashJoinNode {
                 let take = self.batch_size.min(self.output.len());
                 let rows: Vec<Vec<Datum>> = self.output.drain(..take).collect();
                 let tids: Vec<Tid> = self.output_tids.drain(..take).collect();
-                return Some(Batch::from_rows(&rows, &self.types).map(|b| b.with_tids(tids)));
+                return Some(
+                    Batch::from_owned_rows(rows, &self.types).map(|b| b.with_tids(tids)),
+                );
             }
             if !self.built {
                 if let Err(error) = self.build_side() {
@@ -848,7 +936,9 @@ impl ExecNode for NestedLoopNode {
                 let take = self.batch_size.min(self.output.len());
                 let rows: Vec<Vec<Datum>> = self.output.drain(..take).collect();
                 let tids: Vec<Tid> = self.output_tids.drain(..take).collect();
-                return Some(Batch::from_rows(&rows, &self.types).map(|b| b.with_tids(tids)));
+                return Some(
+                    Batch::from_owned_rows(rows, &self.types).map(|b| b.with_tids(tids)),
+                );
             }
             if self.right_rows.is_none() {
                 if let Err(error) = self.load_right() {
