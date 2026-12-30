@@ -3,7 +3,8 @@
 use rusty_funcs::{FuncError, cast};
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_BOOL, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB, OID_NUMERIC, OID_OID,
+    OID_BOOL, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB,
+    OID_NUMERIC, OID_OID,
 };
 
 fn text(value: &str) -> Datum {
@@ -76,6 +77,34 @@ fn float_nan_and_infinity_to_int_are_out_of_range() {
     let err = cast(&inf, OID_INT8).unwrap_err();
     assert_eq!(err, FuncError::BigintOverflow);
     assert_eq!(err.sqlstate(), "22003");
+}
+
+#[test]
+fn signed_nan_text_casts_to_float() {
+    // PostgreSQL accepts +NaN/-NaN for float input and normalizes to NaN.
+    for input in ["+NaN", "-NaN", "+nan", "-nan", "  -NAN  "] {
+        match cast(&text(input), OID_FLOAT8).unwrap() {
+            Datum::Float8(value) => assert!(value.is_nan(), "float8 {input:?}"),
+            other => panic!("expected float8 for {input:?}, got {other:?}"),
+        }
+        match cast(&text(input), OID_FLOAT4).unwrap() {
+            Datum::Float4(value) => assert!(value.is_nan(), "float4 {input:?}"),
+            other => panic!("expected float4 for {input:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn signed_nan_text_casts_to_numeric() {
+    for input in ["+NaN", "-NaN", "+nan", "-nan", "  -NAN  "] {
+        match cast(&text(input), OID_NUMERIC).unwrap() {
+            Datum::Numeric(value) => {
+                assert!(value.is_nan(), "numeric {input:?}");
+                assert_eq!(value.to_string(), "NaN");
+            }
+            other => panic!("expected numeric for {input:?}, got {other:?}"),
+        }
+    }
 }
 
 #[test]

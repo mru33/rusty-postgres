@@ -306,7 +306,8 @@ impl Numeric {
         if text.is_empty() {
             return Err(invalid("empty numeric"));
         }
-        if text.eq_ignore_ascii_case("nan") {
+        let lower = text.to_ascii_lowercase();
+        if lower == "nan" || lower == "+nan" || lower == "-nan" {
             return Ok(Self::nan());
         }
         if text.eq_ignore_ascii_case("infinity")
