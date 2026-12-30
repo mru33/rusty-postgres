@@ -20,7 +20,7 @@ use crate::exec::{Compiler, ExecNode};
 use crate::expr::{CompiledExpr, Layout};
 use crate::index::Tid;
 use crate::memory::{MemoryAccount, row_width};
-use crate::operators::predicate_mask;
+use crate::operators::predicate_mask_ex;
 use crate::provider::TableCursor;
 use crate::vector::Batch;
 
@@ -230,12 +230,14 @@ impl ExecNode for ScanNode {
                     let filtered = match &self.filter {
                         None => batch.with_tids(tids),
                         Some(filter) => match filter.eval(&batch) {
-                            Ok(predicate) => match predicate_mask(&predicate) {
+                            Ok(predicate) => match predicate_mask_ex(&predicate) {
                                 Ok(mask) => {
-                                    if mask.len() == batch.len() && mask.iter().all(|&keep| keep) {
+                                    if mask.all_true {
                                         batch.with_tids(tids)
+                                    } else if mask.all_false {
+                                        continue;
                                     } else {
-                                        batch.with_tids(tids).filter(&mask)
+                                        batch.with_tids(tids).filter(&mask.bits)
                                     }
                                 }
                                 Err(error) => return Some(Err(error)),

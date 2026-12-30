@@ -544,6 +544,14 @@ impl CompiledExpr {
         self.type_oid
     }
 
+    /// Returns the source column index for a plain column reference.
+    pub(crate) fn column_index(&self) -> Option<usize> {
+        match &self.kind {
+            ExprKind::Column(index) => Some(*index),
+            _ => None,
+        }
+    }
+
     /// Evaluates the expression over every row of `batch`.
     ///
     /// # Errors
