@@ -791,3 +791,322 @@ fn publications_and_subscriptions_are_catalogued() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn hot_update_of_non_indexed_columns_keeps_index_scans_correct() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    run(&mut client, "SET default_table_access_method = 'heap'");
+
+    run(
+        &mut client,
+        "CREATE TABLE hot_items (id int primary key, grp int, v int)",
+    );
+    let values = (1..=12)
+        .map(|id| format!("({id}, {}, 0)", id % 4))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(
+        &mut client,
+        &format!("INSERT INTO hot_items VALUES {values}"),
+    );
+    run(&mut client, "CREATE INDEX hot_items_grp_idx ON hot_items (grp)");
+
+    for round in 1..=6 {
+        run(
+            &mut client,
+            "UPDATE hot_items SET v = v + 1 WHERE id <= 8",
+        );
+
+        let pk = run(&mut client, "SELECT v FROM hot_items WHERE id = 3");
+        let expected_v = round.to_string();
+        assert_eq!(
+            text(&pk[0], 0, 0).as_deref(),
+            Some(expected_v.as_str()),
+            "pk lookup after round {round}"
+        );
+
+        let grp = run(
+            &mut client,
+            "SELECT id FROM hot_items WHERE grp = 1 ORDER BY id",
+        );
+        let grp_ids: Vec<String> = grp[0]
+            .rows
+            .iter()
+            .map(|row| String::from_utf8(row[0].clone().unwrap_or_default()).unwrap())
+            .collect();
+        assert_eq!(grp_ids, vec!["1", "5", "9"], "grp scan round {round}");
+
+        let indexed = run(
+            &mut client,
+            "SELECT id, grp, v FROM hot_items WHERE id >= 1 AND id <= 12 ORDER BY id",
+        );
+        let sequential = run(
+            &mut client,
+            "SELECT id, grp, v FROM hot_items ORDER BY id",
+        );
+        assert_eq!(
+            indexed[0].rows, sequential[0].rows,
+            "index range and sequential scans agree after round {round}"
+        );
+
+        let count = run(&mut client, "SELECT count(*) FROM hot_items WHERE id <= 8");
+        assert_eq!(text(&count[0], 0, 0).as_deref(), Some("8"));
+    }
+
+    let plan = explain_text(&mut client, "SELECT v FROM hot_items WHERE id = 3");
+    assert!(plan.contains("hot_items_pkey") || plan.contains("Index"), "{plan}");
+    let grp_plan = explain_text(&mut client, "SELECT id FROM hot_items WHERE grp = 1");
+    assert!(grp_plan.contains("hot_items_grp_idx"), "{grp_plan}");
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn update_of_indexed_columns_moves_entries_and_enforces_uniqueness() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    run(&mut client, "SET default_table_access_method = 'heap'");
+
+    run(&mut client, "CREATE TABLE idx_move (id int primary key, code int, v int)");
+    run(
+        &mut client,
+        "INSERT INTO idx_move VALUES (1, 10, 0), (2, 20, 0), (3, 30, 0), \
+         (4, 40, 0), (5, 50, 0), (6, 60, 0)",
+    );
+    run(&mut client, "CREATE UNIQUE INDEX idx_move_code ON idx_move (code)");
+
+    // Build a HOT update chain on row 1 without touching indexed columns.
+    for _ in 0..4 {
+        run(&mut client, "UPDATE idx_move SET v = v + 1 WHERE id = 1");
+    }
+
+    // Move the primary key value: the old PK entry must disappear and the new
+    // one must resolve to the same row.
+    run(&mut client, "UPDATE idx_move SET id = 101 WHERE id = 1");
+    let old_pk = run(&mut client, "SELECT v FROM idx_move WHERE id = 1");
+    assert_eq!(old_pk[0].rows.len(), 0);
+    let new_pk = run(&mut client, "SELECT v FROM idx_move WHERE id = 101");
+    assert_eq!(text(&new_pk[0], 0, 0).as_deref(), Some("4"));
+
+    // The freed primary key can be reused, proving the old unique entry went.
+    run(&mut client, "INSERT INTO idx_move VALUES (1, 70, 0)");
+
+    let duplicate_pk = client
+        .simple_query("UPDATE idx_move SET id = 2 WHERE id = 101")
+        .expect_err("duplicate primary key update");
+    assert_eq!(duplicate_pk.sqlstate(), Some("23505"));
+
+    let duplicate_code = client
+        .simple_query("UPDATE idx_move SET code = 20 WHERE id = 101")
+        .expect_err("duplicate code update");
+    assert_eq!(duplicate_code.sqlstate(), Some("23505"));
+    assert!(
+        duplicate_code.to_string().contains("idx_move_code"),
+        "{}",
+        duplicate_code
+    );
+
+    // Move the secondary unique key after another non-indexed chain.
+    for _ in 0..3 {
+        run(&mut client, "UPDATE idx_move SET v = v + 1 WHERE id = 3");
+    }
+    run(&mut client, "UPDATE idx_move SET code = 300 WHERE id = 3");
+    let old_code = run(&mut client, "SELECT id FROM idx_move WHERE code = 30");
+    assert_eq!(old_code[0].rows.len(), 0);
+    let new_code = run(&mut client, "SELECT id FROM idx_move WHERE code = 300");
+    assert_eq!(text(&new_code[0], 0, 0).as_deref(), Some("3"));
+
+    // The freed secondary key can be reused.
+    run(&mut client, "INSERT INTO idx_move VALUES (7, 30, 0)");
+
+    let count = run(&mut client, "SELECT count(*) FROM idx_move");
+    assert_eq!(text(&count[0], 0, 0).as_deref(), Some("8"));
+    let ordered = run(&mut client, "SELECT id, code, v FROM idx_move ORDER BY id");
+    assert_eq!(ordered[0].rows.len(), 8);
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn delete_removes_index_entries_after_hot_update_chains() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    run(&mut client, "SET default_table_access_method = 'heap'");
+
+    run(&mut client, "CREATE TABLE hot_delete (id int primary key, grp int, v int)");
+    let values = (1..=20)
+        .map(|id| format!("({id}, {}, 0)", id % 5))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(
+        &mut client,
+        &format!("INSERT INTO hot_delete VALUES {values}"),
+    );
+    run(&mut client, "CREATE INDEX hot_delete_grp_idx ON hot_delete (grp)");
+
+    for _ in 0..5 {
+        run(&mut client, "UPDATE hot_delete SET v = v + 1 WHERE id <= 12");
+    }
+
+    for id in [3, 7, 11] {
+        run(&mut client, &format!("DELETE FROM hot_delete WHERE id = {id}"));
+        let gone = run(&mut client, &format!("SELECT id FROM hot_delete WHERE id = {id}"));
+        assert_eq!(gone[0].rows.len(), 0, "id {id} deleted");
+    }
+
+    // Reusing the primary keys proves their unique index entries were removed.
+    run(
+        &mut client,
+        "INSERT INTO hot_delete VALUES (3, 3, 0), (7, 2, 0), (11, 1, 0)",
+    );
+    let count = run(&mut client, "SELECT count(*) FROM hot_delete");
+    assert_eq!(text(&count[0], 0, 0).as_deref(), Some("20"));
+
+    // Delete every row through the scan-driven path, then reinsert the same
+    // keys: stale index entries would make the reinserts fail with 23505.
+    run(&mut client, "DELETE FROM hot_delete");
+    let empty = run(&mut client, "SELECT count(*) FROM hot_delete");
+    assert_eq!(text(&empty[0], 0, 0).as_deref(), Some("0"));
+    run(
+        &mut client,
+        &format!("INSERT INTO hot_delete VALUES {values}"),
+    );
+    let restored = run(&mut client, "SELECT count(*) FROM hot_delete");
+    assert_eq!(text(&restored[0], 0, 0).as_deref(), Some("20"));
+    let point = run(&mut client, "SELECT grp, v FROM hot_delete WHERE id = 10");
+    assert_eq!(text(&point[0], 0, 0).as_deref(), Some("0"));
+    assert_eq!(text(&point[0], 0, 1).as_deref(), Some("0"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn index_lookups_survive_restart_after_hot_updates() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    run(&mut client, "SET default_table_access_method = 'heap'");
+    run(&mut client, "CREATE TABLE restart_hot (id int primary key, v int)");
+    let values = (1..=10)
+        .map(|id| format!("({id}, 0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(
+        &mut client,
+        &format!("INSERT INTO restart_hot VALUES {values}"),
+    );
+    for _ in 0..2 {
+        run(&mut client, "UPDATE restart_hot SET v = v + 1 WHERE id <= 5");
+    }
+    let before = run(&mut client, "SELECT v FROM restart_hot WHERE id = 4");
+    assert_eq!(text(&before[0], 0, 0).as_deref(), Some("2"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    let after = run(&mut client, "SELECT v FROM restart_hot WHERE id = 4");
+    assert_eq!(
+        text(&after[0], 0, 0).as_deref(),
+        Some("2"),
+        "index point lookup after restart must see the HOT-updated row"
+    );
+    let count = run(&mut client, "SELECT count(*) FROM restart_hot WHERE id >= 1 AND id <= 10");
+    assert_eq!(text(&count[0], 0, 0).as_deref(), Some("10"));
+
+    run(&mut client, "UPDATE restart_hot SET v = v + 1 WHERE id = 4");
+    let updated = run(&mut client, "SELECT v FROM restart_hot WHERE id = 4");
+    assert_eq!(text(&updated[0], 0, 0).as_deref(), Some("3"));
+
+    run(&mut client, "DELETE FROM restart_hot WHERE id = 4");
+    let deleted = run(&mut client, "SELECT v FROM restart_hot WHERE id = 4");
+    assert_eq!(deleted[0].rows.len(), 0);
+    run(&mut client, "INSERT INTO restart_hot VALUES (4, 99)");
+    let reinserted = run(&mut client, "SELECT v FROM restart_hot WHERE id = 4");
+    assert_eq!(text(&reinserted[0], 0, 0).as_deref(), Some("99"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn relation_locks_are_deduped_within_a_transaction() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    run(&mut client, "SET default_table_access_method = 'heap'");
+    run(&mut client, "CREATE TABLE lock_dedup (id int primary key, v int)");
+    run(&mut client, "INSERT INTO lock_dedup VALUES (1, 0)");
+
+    let oid = text(
+        &run(&mut client, "SELECT oid FROM pg_class WHERE relname = 'lock_dedup'")[0],
+        0,
+        0,
+    )
+    .expect("table oid");
+    let pid = text(
+        &run(&mut client, "SELECT pg_backend_pid()")[0],
+        0,
+        0,
+    )
+    .expect("backend pid");
+
+    run(&mut client, "BEGIN");
+    let values = (2..=201)
+        .map(|id| format!("({id}, 0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(
+        &mut client,
+        &format!("INSERT INTO lock_dedup VALUES {values}"),
+    );
+    run(&mut client, "UPDATE lock_dedup SET v = v + 1 WHERE id <= 50");
+    run(&mut client, "DELETE FROM lock_dedup WHERE id > 150");
+
+    let row_exclusive = run(
+        &mut client,
+        &format!(
+            "SELECT count(*) FROM pg_locks \
+             WHERE pid = {pid} AND relation = {oid} AND mode = 'RowExclusiveLock'"
+        ),
+    );
+    assert_eq!(
+        text(&row_exclusive[0], 0, 0).as_deref(),
+        Some("1"),
+        "one RowExclusiveLock row for the relation despite many writes"
+    );
+
+    let duplicates = run(
+        &mut client,
+        &format!(
+            "SELECT count(*) FROM (SELECT mode FROM pg_locks \
+             WHERE pid = {pid} AND relation = {oid} \
+             GROUP BY mode HAVING count(*) > 1) AS duplicated"
+        ),
+    );
+    assert_eq!(text(&duplicates[0], 0, 0).as_deref(), Some("0"));
+
+    run(&mut client, "COMMIT");
+    let after_commit = run(
+        &mut client,
+        &format!("SELECT count(*) FROM pg_locks WHERE pid = {pid}"),
+    );
+    assert_eq!(text(&after_commit[0], 0, 0).as_deref(), Some("0"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

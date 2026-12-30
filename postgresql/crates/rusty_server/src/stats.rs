@@ -16,7 +16,7 @@
 //! rows are produced by [`StatsShared::rows_for`] when the executor scans
 //! them. See [`BUILTIN_RELATIONS`] for the installed set.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -244,6 +244,9 @@ struct StatsData {
     statements: BTreeMap<String, StatementCounters>,
     sessions: BTreeMap<i32, SessionActivity>,
     locks: Vec<LockEntry>,
+    /// O(1) de-duplication index for [`StatsData::locks`], keyed by
+    /// `(pid, relation oid, mode)`.
+    lock_keys: HashSet<(i32, u32, &'static str)>,
     shared_reset: BTreeMap<&'static str, SystemTime>,
     evictions: BTreeMap<&'static str, u64>,
 }
@@ -251,6 +254,22 @@ struct StatsData {
 impl StatsData {
     fn evict(&mut self, kind: &'static str) {
         *self.evictions.entry(kind).or_default() += 1;
+    }
+
+    /// Records a granted relation lock unless the same backend already holds
+    /// the identical lock, mirroring the de-duplication of the lock list.
+    fn add_relation_lock(&mut self, entry: LockEntry) {
+        let key = (entry.pid, entry.relation, entry.mode);
+        if !self.lock_keys.insert(key) {
+            return;
+        }
+        self.locks.push(entry);
+    }
+
+    /// Drops every lock row and de-duplication key owned by `pid`.
+    fn remove_locks_for_pid(&mut self, pid: i32) {
+        self.locks.retain(|lock| lock.pid != pid);
+        self.lock_keys.retain(|(lock_pid, _, _)| *lock_pid != pid);
     }
 
     fn table(&mut self, oid: u32) -> Option<&mut TableCounters> {
@@ -296,6 +315,7 @@ impl StatsShared {
                 statements: BTreeMap::new(),
                 sessions: BTreeMap::new(),
                 locks: Vec::new(),
+                lock_keys: HashSet::new(),
                 shared_reset: BTreeMap::new(),
                 evictions: BTreeMap::new(),
             }),
@@ -511,7 +531,7 @@ impl StatsShared {
     pub(crate) fn session_disconnected(&self, pid: i32) {
         let mut data = self.lock();
         data.sessions.remove(&pid);
-        data.locks.retain(|lock| lock.pid != pid);
+        data.remove_locks_for_pid(pid);
     }
 
     /// Marks a session as running a statement.
@@ -726,18 +746,15 @@ impl StatsShared {
     /// Records a granted relation lock for a session.
     pub(crate) fn acquire_relation_lock(&self, pid: i32, relation: u32, mode: &'static str) {
         let mut data = self.lock();
-        if data
-            .locks
-            .iter()
-            .any(|lock| lock.pid == pid && lock.relation == relation && lock.mode == mode)
-        {
+        let key = (pid, relation, mode);
+        if data.lock_keys.contains(&key) {
             return;
         }
         if data.locks.len() >= MAX_LOCKS {
             data.evict("locks");
             return;
         }
-        data.locks.push(LockEntry {
+        data.add_relation_lock(LockEntry {
             pid,
             relation,
             mode,
@@ -749,7 +766,7 @@ impl StatsShared {
     /// Drops every lock row of a session, at transaction end or disconnect.
     pub(crate) fn release_locks(&self, pid: i32) {
         let mut data = self.lock();
-        data.locks.retain(|lock| lock.pid != pid);
+        data.remove_locks_for_pid(pid);
         if let Some(session) = data.sessions.get_mut(&pid)
             && session.wait_event_type == Some("Lock")
         {
