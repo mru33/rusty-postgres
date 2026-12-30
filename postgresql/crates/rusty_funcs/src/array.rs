@@ -593,8 +593,14 @@ fn array_replace(args: &[Datum]) -> Result<Datum, FuncError> {
 const MAX_ARRAY_ELEMENTS: usize = 134_217_727;
 
 /// `array_fill(value, dimensions)`.
+///
+/// PostgreSQL is not strict on the fill value, but a NULL dimension array
+/// yields NULL.
 fn array_fill(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = args.first().cloned().unwrap_or(Datum::Null);
+    if matches!(args.get(1), None | Some(Datum::Null)) {
+        return Ok(Datum::Null);
+    }
     let dimensions = int_array_arg(args, 1)?;
     build_filled(&value, &dimensions)
 }
@@ -605,6 +611,11 @@ fn array_fill(args: &[Datum]) -> Result<Datum, FuncError> {
 /// validated for length.
 fn array_fill_with_lower(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = args.first().cloned().unwrap_or(Datum::Null);
+    if matches!(args.get(1), None | Some(Datum::Null))
+        || matches!(args.get(2), None | Some(Datum::Null))
+    {
+        return Ok(Datum::Null);
+    }
     let dimensions = int_array_arg(args, 1)?;
     let lower = int_array_arg(args, 2)?;
     if lower.len() != dimensions.len() {
@@ -895,8 +906,8 @@ fn join_array(args: &[Datum], null_string: Option<&Datum>) -> Result<Datum, Func
         Some(other) => return Err(wrong_type("array", Some(other))),
     };
     let delimiter = match args.get(1) {
-        None | Some(Datum::Null) => "",
-        Some(Datum::Text(value)) => value,
+        Some(Datum::Null) | None => return Ok(Datum::Null),
+        Some(Datum::Text(value)) => value.as_str(),
         Some(other) => return Err(wrong_type("text", Some(other))),
     };
     let null_string = match null_string {

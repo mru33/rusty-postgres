@@ -756,11 +756,17 @@ fn array_fill_rejects_invalid_dimensions() {
     assert_eq!(err.sqlstate(), "22023");
     assert_eq!(err.to_string(), "dimension values cannot be null");
 
-    let err = call_err(&registry, "array_fill", &[Datum::Int4(7), Datum::Null]);
-    assert_eq!(err.sqlstate(), "22023");
     assert_eq!(
-        err.to_string(),
-        "dimension array or low bound array cannot be null"
+        call(&registry, "array_fill", &[Datum::Int4(7), Datum::Null]),
+        Datum::Null
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "array_fill",
+            &[Datum::Int4(7), int_array(&[2]), Datum::Null]
+        ),
+        Datum::Null
     );
 
     let err = call_err(
@@ -853,6 +859,26 @@ fn string_to_array_and_array_to_string() {
             ]
         ),
         text("a,?,b")
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "array_to_string",
+            &[Datum::Array(vec![text("a"), text("b")]), Datum::Null]
+        ),
+        Datum::Null
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "array_to_string",
+            &[
+                Datum::Array(vec![text("a"), text("b")]),
+                Datum::Null,
+                text("?")
+            ]
+        ),
+        Datum::Null
     );
 }
 
