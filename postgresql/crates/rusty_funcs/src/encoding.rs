@@ -495,9 +495,10 @@ fn bytea_substring_impl(bytes: &[u8], start: i32, length: Option<i32>) -> Result
     let adjusted_length = match length {
         None => None,
         Some(length) if length < 0 => {
-            return Err(FuncError::InvalidArgument(
-                "negative substring length not allowed".to_owned(),
-            ));
+            return Err(FuncError::Runtime {
+                sqlstate: "22011",
+                message: "negative substring length not allowed".into(),
+            });
         }
         Some(length) => match start.checked_add(length) {
             None => None,
@@ -535,9 +536,10 @@ fn bytea_position(args: &[Datum]) -> Result<Datum, FuncError> {
 fn bytea_index(bytes: &[u8], index: i32) -> Result<usize, FuncError> {
     let maximum = bytes.len() as i64 - 1;
     if index < 0 || i64::from(index) > maximum {
-        return Err(FuncError::InvalidArgument(format!(
-            "index {index} out of valid range, 0..{maximum}"
-        )));
+        return Err(FuncError::Runtime {
+            sqlstate: "2202E",
+            message: format!("index {index} out of valid range, 0..{maximum}"),
+        });
     }
     Ok(index as usize)
 }
@@ -561,9 +563,10 @@ fn bytea_set_byte(args: &[Datum]) -> Result<Datum, FuncError> {
 fn bytea_bit_index(bytes: &[u8], index: i32) -> Result<usize, FuncError> {
     let maximum = bytes.len() as i64 * 8 - 1;
     if index < 0 || i64::from(index) > maximum {
-        return Err(FuncError::InvalidArgument(format!(
-            "index {index} out of valid range, 0..{maximum}"
-        )));
+        return Err(FuncError::Runtime {
+            sqlstate: "2202E",
+            message: format!("index {index} out of valid range, 0..{maximum}"),
+        });
     }
     Ok(index as usize)
 }
