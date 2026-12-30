@@ -828,6 +828,7 @@ pub fn has_external_values(bytes: &[u8]) -> Result<bool, HeapError> {
             "tuple attribute area starts past the end of the tuple",
         ));
     }
+    let has_checksums = bytes[FLAGS_OFFSET] & TUPLE_FLAG_ATTRIBUTE_CHECKSUMS != 0;
     for index in 0..attr_count {
         let descriptor = descriptors_start + index * DESCRIPTOR_SIZE;
         let type_oid = read_u32(bytes, descriptor)?;
@@ -854,7 +855,7 @@ pub fn has_external_values(bytes: &[u8]) -> Result<bool, HeapError> {
             return Err(corrupt("attribute payload runs past the end of the tuple"));
         }
         position = end;
-        if bytes[FLAGS_OFFSET] & TUPLE_FLAG_ATTRIBUTE_CHECKSUMS != 0 {
+        if has_checksums {
             position = position.checked_add(4).ok_or(HeapError::TooLarge)?;
             if position > bytes.len() {
                 return Err(corrupt("attribute checksum runs past the end of the tuple"));
@@ -965,6 +966,7 @@ fn decode_values_body(
         ));
     }
 
+    let has_checksums = bytes[FLAGS_OFFSET] & TUPLE_FLAG_ATTRIBUTE_CHECKSUMS != 0;
     let mut values = Vec::with_capacity(attr_count);
     let mut position = values_start;
     for index in 0..attr_count {
@@ -994,7 +996,7 @@ fn decode_values_body(
             .get(position..end)
             .ok_or_else(|| corrupt("attribute payload runs past the end of the tuple"))?;
         position = end;
-        let stored_checksum = if bytes[FLAGS_OFFSET] & TUPLE_FLAG_ATTRIBUTE_CHECKSUMS != 0 {
+        let stored_checksum = if has_checksums {
             let checksum = read_u32(bytes, position)?;
             position = position.checked_add(4).ok_or(HeapError::TooLarge)?;
             Some(checksum)

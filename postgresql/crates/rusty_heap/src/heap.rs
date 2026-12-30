@@ -2606,7 +2606,7 @@ impl HeapTable {
         if id.is_unused() || id.flags() == LP_DEAD || id.flags() == LP_REDIRECT {
             return Ok(None);
         }
-        let bytes = page.get_item(index)?;
+        let bytes = item_payload(page, id, index)?;
         let (header, attr_count) = decode_header_and_count(bytes)?;
         let values = self.decode_tuple_values_count(bytes, attr_count)?;
         Ok(Some(ScanTuple {
@@ -2632,7 +2632,7 @@ impl HeapTable {
         if id.is_unused() || id.flags() == LP_DEAD || id.flags() == LP_REDIRECT {
             return Ok(None);
         }
-        let bytes = page.get_item(index)?;
+        let bytes = item_payload(page, id, index)?;
         let (header, attr_count) = decode_header_and_count(bytes)?;
         if header.visibility(snapshot, clog, current_xid) != Visibility::Visible {
             return Ok(None);
@@ -2803,6 +2803,20 @@ fn hint_bits_for(header: &HeapTupleHeader, clog: &Clog) -> u8 {
         }
     }
     bits
+}
+
+fn item_payload<'a>(
+    page: &'a Page,
+    id: ItemId,
+    index: usize,
+) -> Result<&'a [u8], HeapError> {
+    let start = usize::from(id.offset());
+    let end = start
+        .checked_add(usize::from(id.length()))
+        .ok_or_else(|| HeapError::Corrupt(format!("item {index} range overflows")))?;
+    page.as_bytes().get(start..end).ok_or_else(|| {
+        HeapError::Corrupt(format!("item {index} is outside the page"))
+    })
 }
 
 fn project(values: &[Datum], projection: &[usize]) -> Result<Vec<Datum>, HeapError> {
