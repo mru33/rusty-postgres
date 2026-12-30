@@ -30,14 +30,39 @@ const fn build_table() -> [u32; 256] {
     table
 }
 
-/// Precomputed CRC32C table.
-static TABLE: [u32; 256] = build_table();
+/// Builds the four slicing-by-4 tables.
+///
+/// `tables[0]` is the bytewise table; each later table folds one more zero
+/// byte into the recurrence, letting four input bytes be processed per
+/// iteration without a serial dependency between the four lookups.  The
+/// resulting register evolution is identical to the bytewise algorithm.
+const fn build_tables() -> [[u32; 256]; 4] {
+    let mut tables = [[0u32; 256]; 4];
+    tables[0] = build_table();
+    let mut slice = 1usize;
+    while slice < 4 {
+        let mut index = 0usize;
+        while index < 256 {
+            let previous = tables[slice - 1][index];
+            tables[slice][index] = (previous >> 8) ^ tables[0][(previous & 0xFF) as usize];
+            index += 1;
+        }
+        slice += 1;
+    }
+    tables
+}
 
-/// Feeds `data` into a running, non-inverted CRC register.
+/// Precomputed CRC32C tables for the bytewise tail and slicing-by-4 bulk loop.
+static TABLES: [[u32; 256]; 4] = build_tables();
+
+/// Feeds `data` into a running, non-inverted CRC register, one byte at a time.
+///
+/// Used for the fewer than four trailing bytes of a sliced buffer and by
+/// callers that feed several disjoint slices into one register.
 fn update(mut crc: u32, data: &[u8]) -> u32 {
     for &byte in data {
         let index = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-        crc = TABLE[index] ^ (crc >> 8);
+        crc = TABLES[0][index] ^ (crc >> 8);
     }
     crc
 }
@@ -49,7 +74,26 @@ fn update(mut crc: u32, data: &[u8]) -> u32 {
 /// `0xE3069283`.
 #[must_use]
 pub fn crc32c(data: &[u8]) -> u32 {
-    update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
+    // The four-byte body is written inline (rather than in a helper called per
+    // chunk) so debug builds do not pay a call per four bytes.
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut index = 0usize;
+    while index + 4 <= data.len() {
+        let folded = crc
+            ^ u32::from_le_bytes([
+                data[index],
+                data[index + 1],
+                data[index + 2],
+                data[index + 3],
+            ]);
+        crc = TABLES[3][(folded & 0xFF) as usize]
+            ^ TABLES[2][((folded >> 8) & 0xFF) as usize]
+            ^ TABLES[1][((folded >> 16) & 0xFF) as usize]
+            ^ TABLES[0][((folded >> 24) & 0xFF) as usize];
+        index += 4;
+    }
+    crc = update(crc, &data[index..]);
+    crc ^ 0xFFFF_FFFF
 }
 
 /// Computes the CRC32C of a page while treating the checksum field as zero.
@@ -92,6 +136,51 @@ pub fn verify_page_checksum(page: &[u8]) -> bool {
 mod tests {
     use super::{crc32c, page_checksum, page_checksum16, verify_page_checksum};
     use crate::page::{PAGE_CHECKSUM_OFFSET, PAGE_SIZE, Page};
+
+    #[test]
+    fn slicing_matches_bytewise_for_every_length_and_alignment() {
+        // Independent bytewise reference, written directly from the polynomial
+        // so it cannot share an implementation bug with the sliced path.
+        const POLY: u32 = 0x82F6_3B78;
+        fn reference(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ POLY
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            crc ^ 0xFFFF_FFFF
+        }
+        // Deterministic pseudo-random bytes with a non-zero period.
+        let mut state = 0x1234_5678u32;
+        let mut data = Vec::with_capacity(9000);
+        while data.len() < 9000 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            data.push((state & 0xFF) as u8);
+        }
+        for len in 0..=400 {
+            assert_eq!(crc32c(&data[..len]), reference(&data[..len]), "len {len}");
+        }
+        for len in [1000, 4095, 4096, 4097, 8191, 8192, 8193, 9000] {
+            assert_eq!(crc32c(&data[..len]), reference(&data[..len]), "len {len}");
+        }
+        // Same lengths at a shifted start exercise different chunk alignment.
+        for start in 1..=7usize {
+            let len = 4096;
+            assert_eq!(
+                crc32c(&data[start..start + len]),
+                reference(&data[start..start + len]),
+                "start {start}"
+            );
+        }
+    }
 
     #[test]
     fn crc32c_matches_the_standard_vector() {

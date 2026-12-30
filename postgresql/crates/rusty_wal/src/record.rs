@@ -224,59 +224,41 @@ impl WalRecord {
     /// [`MIN_COMPRESSION_SAVING`] bytes after accounting for the 4-byte
     /// uncompressed-length field.
     pub fn encode_with(&self, codec: &dyn WalCodec) -> Result<EncodedRecord, WalError> {
-        if self.payload.len() > MAX_UNCOMPRESSED_PAYLOAD {
-            return Err(WalError::corrupt(format!(
-                "payload of {} bytes exceeds the {MAX_UNCOMPRESSED_PAYLOAD}-byte maximum",
-                self.payload.len()
-            )));
-        }
-        let candidate = if self.payload.is_empty() {
-            None
-        } else {
-            codec.compress(&self.payload)
-        };
-        let compressed = match &candidate {
-            Some(stored) => {
-                stored.len() + UNCOMPRESSED_LEN_SIZE + MIN_COMPRESSION_SAVING <= self.payload.len()
-            }
-            None => false,
-        };
-        let stored_payload: Vec<u8> = if compressed {
-            candidate.expect("compressed implies a candidate")
-        } else {
-            self.payload.clone()
-        };
-        let extra = if compressed { UNCOMPRESSED_LEN_SIZE } else { 0 };
-        let total = HEADER_SIZE + extra + stored_payload.len();
-        if total > MAX_RECORD_SIZE {
-            return Err(WalError::corrupt(format!(
-                "record of {total} stored bytes exceeds the {MAX_RECORD_SIZE}-byte maximum"
-            )));
-        }
-        let total_u32 = u32::try_from(total)
-            .map_err(|_| WalError::corrupt("record length does not fit in u32"))?;
-        let length_field = total_u32 | if compressed { COMPRESSED_FLAG } else { 0 };
-        let mut bytes = vec![0u8; total];
-        bytes[LENGTH_OFFSET..LENGTH_OFFSET + 4].copy_from_slice(&length_field.to_le_bytes());
-        bytes[PREV_OFFSET..PREV_OFFSET + 8].copy_from_slice(&self.prev.as_u64().to_le_bytes());
-        bytes[XID_OFFSET..XID_OFFSET + 4].copy_from_slice(&self.xid.to_le_bytes());
-        bytes[RMID_OFFSET] = self.rmid;
-        bytes[INFO_OFFSET] = self.info;
-        if compressed {
-            let raw_len = u32::try_from(self.payload.len())
-                .map_err(|_| WalError::corrupt("payload length does not fit in u32"))?;
-            bytes[HEADER_SIZE..HEADER_SIZE + UNCOMPRESSED_LEN_SIZE]
-                .copy_from_slice(&raw_len.to_le_bytes());
-        }
-        bytes[HEADER_SIZE + extra..].copy_from_slice(&stored_payload);
-        let crc = crc32c(&bytes);
-        bytes[CRC_OFFSET..CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
-        Ok(EncodedRecord {
-            bytes,
-            compressed,
-            raw_payload_len: self.payload.len(),
-            stored_payload_len: stored_payload.len(),
-        })
+        encode_fields(
+            self.prev,
+            self.xid,
+            self.rmid,
+            self.info,
+            &self.payload,
+            codec,
+        )
+    }
+
+    /// Encodes this record's fields but chains it after `prev`, without
+    /// cloning the record or its payload.
+    ///
+    /// The writer owns the authoritative previous-LSN chain, so appending a
+    /// borrowed [`WalRecord`] only needs its xid/rmid/info/payload.  The
+    /// resulting bytes are identical to cloning the record, setting `prev`
+    /// and calling [`WalRecord::encode_with`].
+    pub(crate) fn encode_chained(
+        &self,
+        prev: Lsn,
+        codec: &dyn WalCodec,
+    ) -> Result<EncodedRecord, WalError> {
+        encode_fields(prev, self.xid, self.rmid, self.info, &self.payload, codec)
+    }
+
+    /// Encodes raw record fields supplied by the writer's fast path.
+    pub(crate) fn encode_parts(
+        prev: Lsn,
+        xid: u32,
+        rmid: u8,
+        info: u8,
+        payload: &[u8],
+        codec: &dyn WalCodec,
+    ) -> Result<EncodedRecord, WalError> {
+        encode_fields(prev, xid, rmid, info, payload, codec)
     }
 
     /// Reads the stored total length from the start of a record.
@@ -365,6 +347,85 @@ impl WalRecord {
             payload,
         })
     }
+}
+
+/// Encodes one record from its raw fields.
+///
+/// This is the single implementation behind both [`WalRecord::encode_with`]
+/// and the writer's zero-clone append path: it borrows the payload directly,
+/// so an uncompressed record is copied exactly once (into the final byte
+/// buffer) instead of being cloned into an intermediate payload vector.
+fn encode_fields(
+    prev: Lsn,
+    xid: u32,
+    rmid: u8,
+    info: u8,
+    payload: &[u8],
+    codec: &dyn WalCodec,
+) -> Result<EncodedRecord, WalError> {
+    if payload.len() > MAX_UNCOMPRESSED_PAYLOAD {
+        return Err(WalError::corrupt(format!(
+            "payload of {} bytes exceeds the {MAX_UNCOMPRESSED_PAYLOAD}-byte maximum",
+            payload.len()
+        )));
+    }
+    let candidate = if payload.is_empty() {
+        None
+    } else {
+        codec.compress(payload)
+    };
+    let compressed = match &candidate {
+        Some(stored) => {
+            stored.len() + UNCOMPRESSED_LEN_SIZE + MIN_COMPRESSION_SAVING <= payload.len()
+        }
+        None => false,
+    };
+    let extra = if compressed { UNCOMPRESSED_LEN_SIZE } else { 0 };
+    // The stored payload is either the compressed candidate or the borrowed
+    // raw payload; its length is all the header construction needs.
+    let stored_len = if compressed {
+        candidate
+            .as_ref()
+            .expect("compressed implies a candidate")
+            .len()
+    } else {
+        payload.len()
+    };
+    let total = HEADER_SIZE + extra + stored_len;
+    if total > MAX_RECORD_SIZE {
+        return Err(WalError::corrupt(format!(
+            "record of {total} stored bytes exceeds the {MAX_RECORD_SIZE}-byte maximum"
+        )));
+    }
+    let total_u32 =
+        u32::try_from(total).map_err(|_| WalError::corrupt("record length does not fit in u32"))?;
+    let length_field = total_u32 | if compressed { COMPRESSED_FLAG } else { 0 };
+    let mut bytes = vec![0u8; total];
+    bytes[LENGTH_OFFSET..LENGTH_OFFSET + 4].copy_from_slice(&length_field.to_le_bytes());
+    bytes[PREV_OFFSET..PREV_OFFSET + 8].copy_from_slice(&prev.as_u64().to_le_bytes());
+    bytes[XID_OFFSET..XID_OFFSET + 4].copy_from_slice(&xid.to_le_bytes());
+    bytes[RMID_OFFSET] = rmid;
+    bytes[INFO_OFFSET] = info;
+    if compressed {
+        let raw_len = u32::try_from(payload.len())
+            .map_err(|_| WalError::corrupt("payload length does not fit in u32"))?;
+        bytes[HEADER_SIZE..HEADER_SIZE + UNCOMPRESSED_LEN_SIZE]
+            .copy_from_slice(&raw_len.to_le_bytes());
+        let stored = candidate.as_ref().expect("compressed implies a candidate");
+        bytes[HEADER_SIZE + extra..].copy_from_slice(stored);
+    } else {
+        bytes[HEADER_SIZE..].copy_from_slice(payload);
+    }
+    // The CRC field is still zero from the allocation, which is exactly the
+    // byte sequence the checksum must cover.
+    let crc = crc32c(&bytes);
+    bytes[CRC_OFFSET..CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+    Ok(EncodedRecord {
+        bytes,
+        compressed,
+        raw_payload_len: payload.len(),
+        stored_payload_len: stored_len,
+    })
 }
 
 #[cfg(test)]

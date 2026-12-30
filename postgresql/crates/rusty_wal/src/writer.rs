@@ -21,7 +21,7 @@ use crate::compression::{NO_COMPRESSION, WalCodec, WalStats};
 use crate::error::WalError;
 use crate::fsutil::fsync_dir;
 use crate::lsn::Lsn;
-use crate::record::WalRecord;
+use crate::record::{EncodedRecord, WalRecord};
 use crate::rotation::rotate_segment;
 use crate::segment::{DEFAULT_SEGMENT_SIZE, SegmentNaming};
 use crate::timeline::TimelineId;
@@ -294,21 +294,28 @@ impl WalWriter {
         info: u8,
         payload: &[u8],
     ) -> Result<Lsn, WalError> {
-        let record = WalRecord::new(self.prev_lsn, xid, rmid, info, payload.to_vec());
-        self.append_record(&record)
+        // Encode straight from the borrowed payload: the writer's own
+        // previous-LSN chain is authoritative, so no WalRecord needs to be
+        // constructed, cloned or payload-copied on this hot path.
+        let encoded = WalRecord::encode_parts(self.prev_lsn, xid, rmid, info, payload, self.codec)?;
+        self.write_encoded(encoded)
     }
 
     /// Appends `record`, chaining it to the previous record, and returns its
     /// starting LSN.
     ///
     /// The record's own `prev` and `lsn` fields are ignored and replaced by
-    /// the writer's bookkeeping.
+    /// the writer's bookkeeping.  The payload is borrowed during encoding
+    /// rather than cloned.
     pub fn append_record(&mut self, record: &WalRecord) -> Result<Lsn, WalError> {
+        let encoded = record.encode_chained(self.prev_lsn, self.codec)?;
+        self.write_encoded(encoded)
+    }
+
+    /// Writes an already-encoded record at the current LSN and advances the
+    /// writer's chain bookkeeping.
+    fn write_encoded(&mut self, encoded: EncodedRecord) -> Result<Lsn, WalError> {
         let start = self.write_lsn;
-        let mut record = record.clone();
-        record.prev = self.prev_lsn;
-        record.lsn = start;
-        let encoded = record.encode_with(self.codec)?;
         self.write_bytes(&encoded.bytes)?;
         self.stats.observe(
             encoded.raw_payload_len,
@@ -404,9 +411,28 @@ impl WalWriter {
             return Ok(self.flushed_lsn);
         }
         while let Some(&segment) = self.dirty_segments.iter().next() {
-            let path = self.naming.path(&self.dir, segment);
-            let file = OpenOptions::new().read(true).write(true).open(&path)?;
-            rusty_sys::fdatasync(file.as_raw_fd())?;
+            // The active segment already has an open, writable descriptor in
+            // `self.file`; sync it directly instead of reopening the path on
+            // every commit.  Reopening per flush cost an extra path lookup,
+            // open(2) and close(2) for no additional durability: fdatasync on
+            // any descriptor for the same inode flushes the same dirty pages.
+            // Only older segments (left dirty by a rollover without an
+            // intervening flush) are reopened by name.
+            let synced_open_descriptor = if segment == self.current_segment {
+                if let Some(file) = self.file.as_ref() {
+                    rusty_sys::fdatasync(file.as_raw_fd())?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !synced_open_descriptor {
+                let path = self.naming.path(&self.dir, segment);
+                let file = OpenOptions::new().read(true).write(true).open(&path)?;
+                rusty_sys::fdatasync(file.as_raw_fd())?;
+            }
             self.dirty_segments.remove(&segment);
         }
         self.flushed_lsn = lsn;
