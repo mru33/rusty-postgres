@@ -45,7 +45,7 @@ use crate::toast::{ToastRelation, ToastStats};
 use crate::tuple::{
     HINT_XMAX_ABORTED, HINT_XMAX_COMMITTED, HINT_XMIN_ABORTED, HINT_XMIN_COMMITTED,
     INVALID_CTID_BLOCK, decode_header, decode_header_and_count, decode_values_count,
-    decode_values_with_count, encode_tuple_with_checksums, external_ids, overwrite_ctid,
+    decode_values_with_count, decode_values_projected_count, decode_values_projected_with_count, encode_tuple_with_checksums, external_ids, overwrite_ctid,
     overwrite_header, set_hint_bits, tuple_ctid,
 };
 use crate::vm::{VisibilityMap, VisibilitySnapshot};
@@ -1662,6 +1662,7 @@ impl HeapTable {
         let mut prune: Vec<(usize, Vec<u8>, u8)> = Vec::new();
         let mut tuples = Vec::with_capacity(count);
         let has_redirects = meta.is_some();
+        let project_at_decode = options.filter.is_none() && options.projection.is_some();
         for index in 0..count {
             let id = page.item_id(index)?;
             if id.is_unused() {
@@ -1673,6 +1674,7 @@ impl HeapTable {
             {
                 continue;
             }
+            let mut projected = false;
             let candidate = match id.flags() {
                 LP_DEAD => None,
                 LP_REDIRECT => {
@@ -1716,7 +1718,17 @@ impl HeapTable {
                     let (header, attr_count) = decode_header_and_count(bytes)?;
                     counters.tuples_scanned += 1;
                     if header.visibility(snapshot, clog, current_xid) == Visibility::Visible {
-                        let values = self.decode_tuple_values_count(bytes, attr_count)?;
+                        let values = if project_at_decode {
+                            let projection = options.projection.unwrap_or(&[]);
+                            if projection.len() < usize::from(attr_count) {
+                                projected = true;
+                                self.decode_tuple_values_projected_count(bytes, attr_count, projection)?
+                            } else {
+                                self.decode_tuple_values_count(bytes, attr_count)?
+                            }
+                        } else {
+                            self.decode_tuple_values_count(bytes, attr_count)?
+                        };
                         Some(ScanTuple {
                             tid: Tid::new(
                                 block,
@@ -1737,13 +1749,17 @@ impl HeapTable {
             let Some(mut tuple) = candidate else {
                 continue;
             };
-            if let Some(filter) = options.filter
-                && !filter(&tuple)
-            {
-                continue;
-            }
-            if let Some(projection) = options.projection {
-                tuple.values = project(&tuple.values, projection)?;
+            if let Some(filter) = options.filter {
+                if !filter(&tuple) {
+                    continue;
+                }
+                if let Some(projection) = options.projection {
+                    tuple.values = project(&tuple.values, projection)?;
+                }
+            } else if let Some(projection) = options.projection {
+                if !projected {
+                    tuple.values = project(&tuple.values, projection)?;
+                }
             }
             tuples.push(tuple);
         }
@@ -2591,6 +2607,24 @@ impl HeapTable {
             {
                 let toast = lock(&self.toast);
                 decode_values_with_count(bytes, attr_count, &*toast)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn decode_tuple_values_projected_count(
+        &self,
+        bytes: &[u8],
+        attr_count: u16,
+        projection: &[usize],
+    ) -> Result<Vec<Datum>, HeapError> {
+        match decode_values_projected_count(bytes, attr_count, projection) {
+            Ok(values) => Ok(values),
+            Err(HeapError::Corrupt(msg))
+                if msg.contains("external value but no toast relation was given") =>
+            {
+                let toast = lock(&self.toast);
+                decode_values_projected_with_count(bytes, attr_count, projection, &*toast)
             }
             Err(err) => Err(err),
         }
