@@ -294,9 +294,12 @@ fn float_arg(args: &[Datum], index: usize) -> Result<f64, FuncError> {
 /// `money(numeric)`.
 fn numeric_to_money(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = numeric_arg(args, 0)?;
-    Ok(Datum::Money(
-        Money::from_numeric(&value).map_err(|e| FuncError::InvalidArgument(e.to_string()))?,
-    ))
+    Ok(Datum::Money(Money::from_numeric(&value).map_err(
+        |e| match e {
+            TypeError::NumericOverflow => FuncError::OutOfRange("money out of range".into()),
+            other => FuncError::InvalidArgument(other.to_string()),
+        },
+    )?))
 }
 
 /// `money(int4)`.
@@ -304,7 +307,7 @@ fn int4_to_money(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = int_arg(args, 0)? as i64;
     let cents = value
         .checked_mul(100)
-        .ok_or(FuncError::InvalidArgument("money out of range".into()))?;
+        .ok_or(FuncError::OutOfRange("money out of range".into()))?;
     Ok(Datum::Money(Money::from_cents(cents)))
 }
 
@@ -313,7 +316,7 @@ fn int8_to_money(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = int8_arg(args, 0)?;
     let cents = value
         .checked_mul(100)
-        .ok_or(FuncError::InvalidArgument("money out of range".into()))?;
+        .ok_or(FuncError::OutOfRange("money out of range".into()))?;
     Ok(Datum::Money(Money::from_cents(cents)))
 }
 
@@ -330,7 +333,7 @@ fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
 /// Maps a value error to a function error.
 fn money_error(error: TypeError) -> FuncError {
     match error {
-        TypeError::NumericOverflow => FuncError::Overflow,
+        TypeError::NumericOverflow => FuncError::OutOfRange("money out of range".into()),
         other => FuncError::InvalidArgument(other.to_string()),
     }
 }

@@ -451,7 +451,13 @@ fn to_integer(value: &Datum, target: u32, min: i128, max: i128) -> Result<Datum,
                 .map_err(|_| FuncError::InvalidTextRepresentation(number.clone()))?;
             round_numeric(&numeric).map_err(|e| map_int_overflow(e, target))?
         }
-        Datum::Text(text) => parse_integer_text(text, target)?,
+        Datum::Text(text) => {
+            let parsed = parse_integer_text(text, target)?;
+            if parsed < min || parsed > max {
+                return Err(integer_text_out_of_range(text, target));
+            }
+            parsed
+        }
         other => return Err(undefined_cast(other, target)),
     };
     if rounded < min || rounded > max {
@@ -482,7 +488,7 @@ fn bytea_to_integer(bytes: &[u8], target: u32) -> Result<Datum, FuncError> {
         _ => 8,
     };
     if bytes.len() > width {
-        return Err(FuncError::Overflow);
+        return Err(out_of_range_for(target));
     }
     let mut result: u64 = 0;
     for byte in bytes {
@@ -558,12 +564,21 @@ fn parse_integer_text(text: &str, target: u32) -> Result<i128, FuncError> {
                 .or_else(|| trimmed.strip_prefix('-'))
                 .unwrap_or(trimmed);
             if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                Err(out_of_range_for(target))
+                Err(integer_text_out_of_range(text, target))
             } else {
                 Err(invalid_text(integer_type_name(target), text))
             }
         }
     }
+}
+
+/// Returns PostgreSQL's out-of-range error for an integer text input.
+fn integer_text_out_of_range(text: &str, target: u32) -> FuncError {
+    FuncError::OutOfRange(format!(
+        "value \"{}\" is out of range for type {}",
+        text,
+        integer_type_name(target)
+    ))
 }
 
 /// Converts a value to `numeric`.
@@ -1150,38 +1165,41 @@ fn map_type_error(error: TypeError, type_name: &str, input: &str) -> FuncError {
 
 /// Converts a value to `money`.
 fn to_money(value: &Datum) -> Result<Datum, FuncError> {
-    let money =
-        match value {
-            Datum::Money(money) => *money,
-            Datum::Text(text) => Money::parse(text).map_err(|error| match error {
-                TypeError::NumericOverflow => FuncError::Overflow,
-                _ => invalid_text("money", text),
-            })?,
-            Datum::Int2(value) => Money::from_numeric(&Numeric::from_i64(i64::from(*value)))
-                .map_err(money_type_error)?,
-            Datum::Int4(value) => Money::from_numeric(&Numeric::from_i64(i64::from(*value)))
-                .map_err(money_type_error)?,
-            Datum::Int8(value) => {
-                Money::from_numeric(&Numeric::from_i64(*value)).map_err(money_type_error)?
-            }
-            Datum::Numeric(value) => Money::from_numeric(value).map_err(money_type_error)?,
-            Datum::Float4(value) => {
-                let numeric = float_to_numeric(f64::from(*value), &value.to_string())?;
-                Money::from_numeric(&numeric).map_err(money_type_error)?
-            }
-            Datum::Float8(value) => {
-                let numeric = float_to_numeric(*value, &value.to_string())?;
-                Money::from_numeric(&numeric).map_err(money_type_error)?
-            }
-            other => return Err(undefined_cast(other, OID_MONEY)),
-        };
+    let money = match value {
+        Datum::Money(money) => *money,
+        Datum::Text(text) => Money::parse(text).map_err(|error| match error {
+            TypeError::NumericOverflow => FuncError::OutOfRange(format!(
+                "value \"{text}\" is out of range for type money"
+            )),
+            _ => invalid_text("money", text),
+        })?,
+        Datum::Int2(value) => {
+            Money::from_numeric(&Numeric::from_i64(i64::from(*value))).map_err(money_type_error)?
+        }
+        Datum::Int4(value) => {
+            Money::from_numeric(&Numeric::from_i64(i64::from(*value))).map_err(money_type_error)?
+        }
+        Datum::Int8(value) => {
+            Money::from_numeric(&Numeric::from_i64(*value)).map_err(money_type_error)?
+        }
+        Datum::Numeric(value) => Money::from_numeric(value).map_err(money_type_error)?,
+        Datum::Float4(value) => {
+            let numeric = float_to_numeric(f64::from(*value), &value.to_string())?;
+            Money::from_numeric(&numeric).map_err(money_type_error)?
+        }
+        Datum::Float8(value) => {
+            let numeric = float_to_numeric(*value, &value.to_string())?;
+            Money::from_numeric(&numeric).map_err(money_type_error)?
+        }
+        other => return Err(undefined_cast(other, OID_MONEY)),
+    };
     Ok(Datum::Money(money))
 }
 
 /// Maps a money conversion error.
 fn money_type_error(error: TypeError) -> FuncError {
     match error {
-        TypeError::NumericOverflow => FuncError::Overflow,
+        TypeError::NumericOverflow => FuncError::OutOfRange("money out of range".into()),
         other => FuncError::InvalidArgument(other.to_string()),
     }
 }
