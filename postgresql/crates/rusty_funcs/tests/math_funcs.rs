@@ -536,10 +536,10 @@ fn pi_sign_and_scale() {
         call(&registry, "sign", &[Datum::Float8(3.5)]),
         Datum::Float8(1.0)
     );
-    match call(&registry, "sign", &[Datum::Float8(f64::NAN)]) {
-        Datum::Float8(value) => assert!(value.is_nan()),
-        other => panic!("expected float8 NaN, got {other:?}"),
-    }
+    assert_eq!(
+        call(&registry, "sign", &[Datum::Float8(f64::NAN)]),
+        Datum::Float8(0.0)
+    );
     assert_eq!(call(&registry, "sign", &[numeric("-2.5")]), numeric("-1"));
     assert_eq!(call(&registry, "sign", &[numeric("0")]), numeric("0"));
     assert_eq!(call(&registry, "sign", &[numeric("2.5")]), numeric("1"));
@@ -562,6 +562,91 @@ fn pi_sign_and_scale() {
         call(&registry, "scale", &[numeric("Infinity")]),
         Datum::Null
     );
+}
+
+#[test]
+fn sign_floating_nan_and_negative_zero_return_zero() {
+    let registry = Registry::bootstrap();
+
+    for value in [f64::NAN, -0.0_f64] {
+        assert_eq!(
+            call(&registry, "sign", &[Datum::Float8(value)]),
+            Datum::Float8(0.0),
+            "sign(float8 {value}) must be zero"
+        );
+    }
+    for value in [f32::NAN, -0.0_f32] {
+        assert_eq!(
+            call(&registry, "sign", &[Datum::Float4(value)]),
+            Datum::Float4(0.0),
+            "sign(float4 {value}) must be zero"
+        );
+    }
+
+    // The numeric overload keeps NaN, matching PostgreSQL's numeric sign.
+    match call(&registry, "sign", &[numeric("NaN")]) {
+        Datum::Numeric(value) => assert!(value.is_nan()),
+        other => panic!("expected numeric NaN, got {other:?}"),
+    }
+}
+
+#[test]
+fn div_numeric_truncates_toward_zero() {
+    let registry = Registry::bootstrap();
+    let div = |left: &str, right: &str| call(&registry, "div", &[numeric(left), numeric(right)]);
+
+    assert_eq!(div("11", "3"), numeric("3"));
+    assert_eq!(div("10", "3"), numeric("3"));
+    assert_eq!(div("11.9", "3"), numeric("3"));
+    assert_eq!(div("10.9", "3"), numeric("3"));
+    assert_eq!(div("-11", "3"), numeric("-3"));
+    assert_eq!(div("-10.9", "3"), numeric("-3"));
+    assert_eq!(div("11", "-3"), numeric("-3"));
+    assert_eq!(div("-11", "-3"), numeric("3"));
+    assert_eq!(div("11.0", "3.0"), numeric("3"));
+    assert_eq!(div("5.5", "2"), numeric("2"));
+    assert_eq!(div("100", "0.1"), numeric("1000"));
+    assert_eq!(div("1", "0.3"), numeric("3"));
+    assert_eq!(div("0.3", "0.1"), numeric("3"));
+
+    let zero = call_err(&registry, "div", &[numeric("1"), numeric("0")]);
+    assert_eq!(zero, FuncError::DivisionByZero);
+    assert_eq!(zero.sqlstate(), "22012");
+}
+
+#[test]
+fn div_numeric_preserves_nan_and_infinity() {
+    let registry = Registry::bootstrap();
+    let div = |left: Datum, right: Datum| call(&registry, "div", &[left, right]);
+
+    match div(numeric("NaN"), numeric("3")) {
+        Datum::Numeric(value) => assert!(value.is_nan()),
+        other => panic!("div(NaN, 3) should be NaN, got {other:?}"),
+    }
+    // NaN is detected before the zero divisor check, as in PostgreSQL.
+    match div(numeric("NaN"), numeric("0")) {
+        Datum::Numeric(value) => assert!(value.is_nan()),
+        other => panic!("div(NaN, 0) should be NaN, got {other:?}"),
+    }
+    assert_eq!(
+        div(Datum::Numeric(Numeric::infinity()), numeric("3")),
+        Datum::Numeric(Numeric::infinity())
+    );
+    assert_eq!(
+        div(Datum::Numeric(Numeric::neg_infinity()), numeric("3")),
+        Datum::Numeric(Numeric::neg_infinity())
+    );
+    assert_eq!(
+        div(numeric("1"), Datum::Numeric(Numeric::infinity())),
+        numeric("0")
+    );
+    match div(
+        Datum::Numeric(Numeric::infinity()),
+        Datum::Numeric(Numeric::infinity()),
+    ) {
+        Datum::Numeric(value) => assert!(value.is_nan()),
+        other => panic!("div(Inf, Inf) should be NaN, got {other:?}"),
+    }
 }
 
 #[test]

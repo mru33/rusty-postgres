@@ -451,16 +451,16 @@ fn gcd_lcm_min_int_overflow_matches_postgres() {
 }
 
 #[test]
-fn sign_returns_nan_for_float_nan() {
+fn sign_returns_zero_for_float_nan() {
     let registry = Registry::bootstrap();
-    match call(&registry, "sign", &[Datum::Float8(f64::NAN)]) {
-        Datum::Float8(v) => assert!(v.is_nan()),
-        other => panic!("expected float8 NaN, got {other:?}"),
-    }
-    match call(&registry, "sign", &[Datum::Float4(f32::NAN)]) {
-        Datum::Float4(v) => assert!(v.is_nan()),
-        other => panic!("expected float4 NaN, got {other:?}"),
-    }
+    assert_eq!(
+        call(&registry, "sign", &[Datum::Float8(f64::NAN)]),
+        Datum::Float8(0.0)
+    );
+    assert_eq!(
+        call(&registry, "sign", &[Datum::Float4(f32::NAN)]),
+        Datum::Float4(0.0)
+    );
 }
 
 #[test]
