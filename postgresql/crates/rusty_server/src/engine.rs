@@ -4866,6 +4866,49 @@ impl HeapStore {
         }
     }
 
+    fn storage_delete_at_fast_heap(
+        &mut self,
+        oid: Oid,
+        raw_tid: u64,
+        row: &[Datum],
+    ) -> Result<(), DbError> {
+        let xid = self.xid;
+        let command_id = self.command_id;
+        let tid = Tid::new((raw_tid >> 16) as u32, (raw_tid & 0xffff) as u16);
+        let table = ensure_storage(&mut self.relations, &self.data_dir, oid, AccessMethod::Heap)?;
+        let TableStorage::Heap(table) = table else {
+            return Err(wrong_storage());
+        };
+        let heap_anchors: Vec<u64> = table
+            .index_anchor_tids(tid)
+            .map_err(heap_error)?
+            .into_iter()
+            .map(encode_heap_tid)
+            .collect();
+        table.delete(tid, xid, command_id).map_err(heap_error)?;
+        let raw_tid = encode_heap_tid(tid);
+        if self.track_undo && xid.is_normal() {
+            self.undo.borrow_mut().record(
+                xid.as_u32(),
+                command_id.as_u32(),
+                UndoEntry::Delete {
+                    oid: oid.value(),
+                    tid: raw_tid,
+                },
+            );
+        }
+        self.index_remove_anchored(oid, row, &heap_anchors, raw_tid)?;
+        self.logical_changes.push(CapturedDmlChange {
+            relation_oid: oid.value(),
+            old_tid: Some(raw_tid),
+            new_tid: None,
+            kind: CapturedDmlKind::Delete {
+                tuple: row.to_vec(),
+            },
+        });
+        Ok(())
+    }
+
     fn storage_delete_at(
         &mut self,
         oid: Oid,
@@ -4995,6 +5038,12 @@ impl HeapStore {
         }
     }
 
+    fn has_virtual_generated_columns(&self, oid: Oid) -> bool {
+        self.virtual_generated_columns
+            .get(&oid.value())
+            .is_some_and(|defs| !defs.is_empty())
+    }
+
     fn apply_insert_row(
         &mut self,
         oid: Oid,
@@ -5022,9 +5071,14 @@ impl HeapStore {
         old: &[Datum],
         new: Vec<Datum>,
     ) -> Result<Vec<Datum>, DbError> {
-        let mut old_row = old.to_vec();
-        self.clear_virtual_generated_columns(oid, &mut old_row);
-        let old = old_row.as_slice();
+        let mut old_row;
+        let old: &[Datum] = if self.has_virtual_generated_columns(oid) {
+            old_row = old.to_vec();
+            self.clear_virtual_generated_columns(oid, &mut old_row);
+            old_row.as_slice()
+        } else {
+            old
+        };
         let row_key = match raw_tid {
             Some(raw) => raw,
             None => match method {
@@ -5058,6 +5112,35 @@ impl HeapStore {
         Ok(new)
     }
 
+    /// Slim delete for the fast DML path. Caller must have validated the
+    /// relation via `fast_dml_relation_safe` (no FK involvement, no RLS,
+    /// no triggers, not partitioned/system). Caller batches dirty/stats/lock.
+    fn apply_delete_at_fast_safe(
+        &mut self,
+        oid: Oid,
+        raw_tid: u64,
+        row: &[Datum],
+    ) -> Result<(), DbError> {
+        let mut old_row;
+        let row: &[Datum] = if self.has_virtual_generated_columns(oid) {
+            old_row = row.to_vec();
+            self.clear_virtual_generated_columns(oid, &mut old_row);
+            old_row.as_slice()
+        } else {
+            row
+        };
+        self.acquire_row_lock(
+            oid,
+            raw_tid,
+            RowLockSpec {
+                mode: TxnLockMode::Update,
+                wait: WaitPolicy::Block,
+            },
+        )?;
+        self.storage_delete_at_fast_heap(oid, raw_tid, row)?;
+        Ok(())
+    }
+
     fn apply_delete_at(
         &mut self,
         oid: Oid,
@@ -5065,9 +5148,14 @@ impl HeapStore {
         raw_tid: Option<u64>,
         row: &[Datum],
     ) -> Result<(), DbError> {
-        let mut old_row = row.to_vec();
-        self.clear_virtual_generated_columns(oid, &mut old_row);
-        let row = old_row.as_slice();
+        let mut old_row;
+        let row: &[Datum] = if self.has_virtual_generated_columns(oid) {
+            old_row = row.to_vec();
+            self.clear_virtual_generated_columns(oid, &mut old_row);
+            old_row.as_slice()
+        } else {
+            row
+        };
         let row_key = match raw_tid {
             Some(raw) => raw,
             None => match method {
@@ -5104,9 +5192,14 @@ impl HeapStore {
         new: Vec<Datum>,
     ) -> Result<Vec<Datum>, DbError> {
         let oid = self.sink_oid;
-        let mut old_row = old.to_vec();
-        self.clear_virtual_generated_columns(oid, &mut old_row);
-        let old = old_row.as_slice();
+        let mut old_row;
+        let old: &[Datum] = if self.has_virtual_generated_columns(oid) {
+            old_row = old.to_vec();
+            self.clear_virtual_generated_columns(oid, &mut old_row);
+            old_row.as_slice()
+        } else {
+            old
+        };
         let raw_tid = match method {
             AccessMethod::Heap => encode_heap_tid(self.find_heap_tid_in(oid, old, true)?),
             AccessMethod::Columnar => encode_row_id(self.find_columnar_row_id_in(oid, old, true)?),
@@ -5118,9 +5211,14 @@ impl HeapStore {
 
     fn delete_row(&mut self, method: AccessMethod, row: &[Datum]) -> Result<(), DbError> {
         let oid = self.sink_oid;
-        let mut old_row = row.to_vec();
-        self.clear_virtual_generated_columns(oid, &mut old_row);
-        let row = old_row.as_slice();
+        let mut old_row;
+        let row: &[Datum] = if self.has_virtual_generated_columns(oid) {
+            old_row = row.to_vec();
+            self.clear_virtual_generated_columns(oid, &mut old_row);
+            old_row.as_slice()
+        } else {
+            row
+        };
         let raw_tid = match method {
             AccessMethod::Heap => encode_heap_tid(self.find_heap_tid_in(oid, row, true)?),
             AccessMethod::Columnar => encode_row_id(self.find_columnar_row_id_in(oid, row, true)?),
@@ -26535,17 +26633,17 @@ impl EngineInner {
         let mut plan_oids = BTreeSet::new();
         plan_oids.insert(relation_oid.value());
         let mut store = self.take_heap_store(snapshot, xid, command_id, Some(relation_oid), session_id, user, &plan_oids);
+        if let Err(e) = ensure_storage(&mut store.relations, &store.data_dir, relation_oid, method) {
+            return Err(e);
+        }
         let mut deleted = 0usize;
         let mut failure: Option<DbError> = None;
         for raw_tid in candidate_tids {
             let tid = Tid::new((raw_tid >> 16) as u32, (raw_tid & 0xffff) as u16);
             let tuple = {
-                let heap = ensure_storage(&mut store.relations, &store.data_dir, relation_oid, method);
-                let heap = match heap {
-                    Ok(h) => h,
-                    Err(e) => { failure = Some(e); break; }
+                let Some(TableStorage::Heap(heap)) = store.relations.get_mut(&relation_oid.value()) else {
+                    failure = Some(wrong_storage()); break;
                 };
-                let TableStorage::Heap(heap) = heap else { failure = Some(wrong_storage()); break; };
                 match heap.fetch_visible(tid, snapshot, &store.clog, xid) {
                     Ok(v) => v,
                     Err(e) => { failure = Some(heap_error(e)); break; }
@@ -26560,13 +26658,18 @@ impl EngineInner {
             if !matches {
                 continue;
             }
-            match store.apply_delete_at(relation_oid, method, Some(raw_tid), &tuple.values) {
+            match store.apply_delete_at_fast_safe(relation_oid, raw_tid, &tuple.values) {
                 Ok(()) => {
                     deleted += 1;
                     *command_counter = command_counter.saturating_add(1);
                 }
                 Err(e) => { failure = Some(e); break; }
             }
+        }
+        if deleted > 0 {
+            store.dirty.insert(relation_oid.value());
+            store.stats.record_modification(relation_oid.value(), 0, 0, deleted as u64);
+            store.stats.acquire_relation_lock(store.backend_pid, relation_oid.value(), "RowExclusiveLock");
         }
 
         let logical_changes = store.logical_changes.clone();
