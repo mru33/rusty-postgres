@@ -1222,11 +1222,7 @@ impl HeapTable {
                 }
                 let record =
                     HeapRecord::insert(block, index, header.xmin().as_u32(), encoded.to_vec());
-                let lsn = self.log_heap_record(&record)?;
-                if let Some(lsn) = lsn {
-                    page.set_lsn(lsn.as_u64());
-                }
-                self.log_page_image(block, page, header.xmin())?;
+                self.log_heap_record_with_page_image(&record, block, page, header.xmin())?;
                 Ok((index, page.free_space(), was_visible))
             });
             match outcome {
@@ -1367,16 +1363,12 @@ impl HeapTable {
                 cid.as_u32(),
                 encoded.clone(),
             );
-            let lsn = self.log_heap_record(&record)?;
-            if let Some(lsn) = lsn {
-                page.set_lsn(lsn.as_u64());
-            }
-            self.log_page_image(tid.block, page, xmax)?;
             let flags = page.flags();
             let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
             if was_visible {
                 page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
             }
+            self.log_heap_record_with_page_image(&record, tid.block, page, xmax)?;
             Ok(Some((
                 new_index,
                 history_index,
@@ -1417,16 +1409,12 @@ impl HeapTable {
                 xmax.as_u32(),
                 cid.as_u32(),
             );
-            let lsn = self.log_heap_record(&record)?;
-            if let Some(lsn) = lsn {
-                page.set_lsn(lsn.as_u64());
-            }
-            self.log_page_image(tid.block, page, xmax)?;
             let flags = page.flags();
             let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
             if was_visible {
                 page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
             }
+            self.log_heap_record_with_page_image(&record, tid.block, page, xmax)?;
             Ok((was_visible, old_index))
         })?;
         if was_visible {
@@ -1598,38 +1586,36 @@ impl HeapTable {
             if id.is_unused() {
                 return Ok((false, false));
             }
-            let mut changed = false;
-            let mut was_visible = false;
-            with_item_mut(page, index, |bytes| {
-                let mut header = decode_header(bytes)?;
-                if header.has_xmax() {
-                    return Ok(());
-                }
-                header.mark_deleted(xmax, cid);
-                overwrite_header(bytes, &header)?;
-                changed = true;
-                Ok(())
-            })?;
-            if changed {
-                let flags = page.flags();
-                was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
-                if was_visible {
-                    page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
-                }
-                let record = HeapRecord::mark_deleted(
-                    tid.block,
-                    u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
-                    xmax.as_u32(),
-                    xmax.as_u32(),
-                    cid.as_u32(),
-                );
-                let lsn = self.log_heap_record(&record)?;
-                if let Some(lsn) = lsn {
-                    page.set_lsn(lsn.as_u64());
-                }
-                self.log_page_image(tid.block, page, xmax)?;
+            let offset = usize::from(id.offset());
+            let length = usize::from(id.length());
+            let end = offset
+                .checked_add(length)
+                .ok_or_else(|| HeapError::Corrupt(format!("item {index} range overflows")))?;
+            let bytes = page
+                .as_bytes_mut()
+                .get_mut(offset..end)
+                .ok_or_else(|| HeapError::Corrupt(format!("item {index} is outside the page")))?;
+            let mut header = decode_header(bytes)?;
+            if header.has_xmax() {
+                return Ok((false, false));
             }
-            Ok((changed, was_visible))
+            header.mark_deleted(xmax, cid);
+            overwrite_header(bytes, &header)?;
+
+            let flags = page.flags();
+            let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
+            if was_visible {
+                page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+            }
+            let record = HeapRecord::mark_deleted(
+                tid.block,
+                u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
+                xmax.as_u32(),
+                xmax.as_u32(),
+                cid.as_u32(),
+            );
+            self.log_heap_record_with_page_image(&record, tid.block, page, xmax)?;
+            Ok((true, was_visible))
         })?;
         let (changed, was_visible) = changed;
         if was_visible {
@@ -2820,24 +2806,38 @@ impl HeapTable {
         }
     }
 
-    fn log_heap_record(&self, record: &HeapRecord) -> Result<Option<Lsn>, HeapError> {
+    fn log_heap_record_with_page_image(
+        &self,
+        record: &HeapRecord,
+        block: u32,
+        page: &mut Page,
+        xid: TransactionId,
+    ) -> Result<(), HeapError> {
         let mut wal = lock(&self.wal);
         let Some(writer) = wal.as_mut() else {
-            return Ok(None);
+            return Ok(());
         };
         let payload = record.encode()?;
-        // Append only: the transaction commit flushes the writer once, so a
-        // batch of row changes shares a single fsync.
         let lsn = writer.append(record.xid, HEAP_RMID, record.info(), &payload)?;
-        Ok(Some(lsn))
-    }
+        page.set_lsn(lsn.as_u64());
 
-    /// Logs a full-page image for `block` unless this WAL generation already
-    /// has one. The first modification of a page after the WAL start/checkpoint
-    /// horizon carries an image (the standard full-page-write rule); later
-    /// modifications rely on their delta records.
-    fn log_page_image(&self, block: u32, page: &Page, xid: TransactionId) -> Result<(), HeapError> {
-        self.append_page_image(block, page, xid, false)
+        if lock(&self.page_images).contains(&block) {
+            return Ok(());
+        }
+        let image_bytes = if self.checksums() {
+            let mut logged = page.clone();
+            logged.update_checksum();
+            logged.as_bytes().to_vec()
+        } else {
+            page.as_bytes().to_vec()
+        };
+        let image = PageImage {
+            block,
+            page: image_bytes,
+        };
+        writer.append(xid.as_u32(), PAGE_IMAGE_RMID, 0, &image.encode())?;
+        lock(&self.page_images).insert(block);
+        Ok(())
     }
 
     /// Logs a full-page image even when `block` already supplied one.
