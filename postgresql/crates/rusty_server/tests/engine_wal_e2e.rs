@@ -270,6 +270,236 @@ fn normal_restart_keeps_rows_without_duplicates() {
     );
 }
 
+fn scalar(client: &mut Client, sql: &str) -> String {
+    let results = run(client, sql);
+    text(&results[0], 0, 0).unwrap_or_else(|| panic!("expected one scalar from: {sql}"))
+}
+
+fn row_count(client: &mut Client, sql: &str) -> usize {
+    run(client, sql)[0].rows.len()
+}
+
+#[test]
+fn committed_batch_update_delete_and_index_survive_data_file_loss() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    run(&mut client, "SET default_table_access_method = 'heap'");
+    run(
+        &mut client,
+        "CREATE TABLE batch_crash (id int primary key, v int, note text)",
+    );
+    run(
+        &mut client,
+        "CREATE INDEX batch_crash_v_idx ON batch_crash (v)",
+    );
+
+    // One 200-row INSERT, then a batch update and a batch delete.
+    let values = (1..=200)
+        .map(|id| format!("({id}, {}, 'n{id}')", id * 10))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(
+        &mut client,
+        &format!("INSERT INTO batch_crash VALUES {values}"),
+    );
+    run(
+        &mut client,
+        "UPDATE batch_crash SET v = v + 1000 WHERE id <= 40",
+    );
+    run(&mut client, "DELETE FROM batch_crash WHERE id > 160");
+
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM batch_crash"),
+        "160"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT sum(v) FROM batch_crash"),
+        "168800"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT v FROM batch_crash WHERE id = 20"),
+        "1200"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT v FROM batch_crash WHERE id = 100"),
+        "1000"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT note FROM batch_crash WHERE id = 7"),
+        "n7"
+    );
+    assert_eq!(
+        row_count(&mut client, "SELECT id FROM batch_crash WHERE id = 180"),
+        0
+    );
+    // The secondary index narrows to exactly one row (id 100, v = 1000).
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT count(*) FROM batch_crash WHERE v = 1000"
+        ),
+        "1"
+    );
+
+    let oid = table_oid(&mut client, "batch_crash");
+    drop(client);
+    stop(handle);
+
+    let data_dir = cluster.path();
+    assert!(
+        wal_dir_has_files(&data_dir.join("pg_wal").join(oid.to_string())),
+        "batch WAL must exist before the crash"
+    );
+    // Lose the heap data file and every fork while the WAL survives.
+    remove_relation_files(data_dir, oid);
+
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    // The full committed batch, including update/delete effects, is rebuilt.
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM batch_crash"),
+        "160"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT sum(v) FROM batch_crash"),
+        "168800"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT v FROM batch_crash WHERE id = 1"),
+        "1010"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT v FROM batch_crash WHERE id = 40"),
+        "1400"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT v FROM batch_crash WHERE id = 41"),
+        "410"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT v FROM batch_crash WHERE id = 160"),
+        "1600"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT note FROM batch_crash WHERE id = 7"),
+        "n7"
+    );
+    for missing in [161, 180, 200] {
+        assert_eq!(
+            row_count(
+                &mut client,
+                &format!("SELECT id FROM batch_crash WHERE id = {missing}")
+            ),
+            0,
+            "deleted id {missing} must not reappear after recovery"
+        );
+    }
+    assert_eq!(
+        scalar(
+            &mut client,
+            "SELECT count(*) FROM batch_crash WHERE v = 1000"
+        ),
+        "1",
+        "secondary index entries must still resolve to the recovered tids"
+    );
+    // The recovered relation stays writable and its index stays consistent.
+    run(
+        &mut client,
+        "INSERT INTO batch_crash VALUES (201, 2010, 'n201')",
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT v FROM batch_crash WHERE id = 201"),
+        "2010"
+    );
+    run(&mut client, "DELETE FROM batch_crash WHERE id = 201");
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM batch_crash"),
+        "160"
+    );
+
+    drop(client);
+    stop(handle);
+
+    // A second restart keeps the recovered state without duplicates.
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM batch_crash"),
+        "160"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT sum(v) FROM batch_crash"),
+        "168800"
+    );
+    drop(client);
+    stop(handle);
+}
+
+#[test]
+fn rolled_back_batch_is_absent_after_data_file_loss() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    run(&mut client, "SET default_table_access_method = 'heap'");
+    run(&mut client, "CREATE TABLE rb_crash (id int primary key, v int)");
+    // One committed row, then a large rolled-back batch.
+    run(&mut client, "INSERT INTO rb_crash VALUES (1, 10)");
+    run(&mut client, "BEGIN");
+    let values = (2..=101)
+        .map(|id| format!("({id}, {id})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(&mut client, &format!("INSERT INTO rb_crash VALUES {values}"));
+    run(&mut client, "ROLLBACK");
+    assert_eq!(scalar(&mut client, "SELECT count(*) FROM rb_crash"), "1");
+    assert_eq!(
+        scalar(&mut client, "SELECT v FROM rb_crash WHERE id = 1"),
+        "10"
+    );
+    assert_eq!(
+        row_count(&mut client, "SELECT id FROM rb_crash WHERE id = 50"),
+        0
+    );
+
+    let oid = table_oid(&mut client, "rb_crash");
+    drop(client);
+    stop(handle);
+
+    remove_relation_files(cluster.path(), oid);
+
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM rb_crash"),
+        "1",
+        "only the committed row survives recovery"
+    );
+    assert_eq!(
+        scalar(&mut client, "SELECT v FROM rb_crash WHERE id = 1"),
+        "10"
+    );
+    for missing in [2, 50, 101] {
+        assert_eq!(
+            row_count(
+                &mut client,
+                &format!("SELECT id FROM rb_crash WHERE id = {missing}")
+            ),
+            0,
+            "rolled-back id {missing} must stay absent after recovery"
+        );
+    }
+    // A new committed transaction works on the recovered relation.
+    run(&mut client, "INSERT INTO rb_crash VALUES (200, 200)");
+    assert_eq!(
+        scalar(&mut client, "SELECT count(*) FROM rb_crash"),
+        "2"
+    );
+    drop(client);
+    stop(handle);
+}
+
 #[test]
 fn dropping_a_table_removes_its_wal_directory() {
     let cluster = Cluster::new();
