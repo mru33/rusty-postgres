@@ -2083,20 +2083,26 @@ fn make_date(args: &[Datum]) -> Result<Datum, FuncError> {
 /// Formats a seconds value for time-out-of-range messages.
 fn format_time_seconds(second: f64) -> String {
     if second.is_finite() && second.fract() == 0.0 {
-        format!("{second:02.0}")
-    } else {
-        // Keep a compact representation for fractional seconds.
-        let mut s = format!("{second}");
-        if s.contains('.') {
-            while s.ends_with('0') {
-                s.pop();
-            }
-            if s.ends_with('.') {
-                s.push('0');
-            }
-        }
-        s
+        return format!("{second:02.0}");
     }
+    if second.is_infinite() {
+        return if second.is_sign_negative() {
+            "-Infinity".to_owned()
+        } else {
+            "Infinity".to_owned()
+        };
+    }
+    // Keep a compact representation for fractional seconds.
+    let mut s = format!("{second}");
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.push('0');
+        }
+    }
+    s
 }
 
 /// Builds a time from fields, rounding the seconds to microseconds.
@@ -2287,7 +2293,9 @@ fn make_interval(args: &[Datum]) -> Result<Datum, FuncError> {
         + f64::from(minutes) * 60_000_000.0
         + seconds * 1_000_000.0;
     if !micros.is_finite() {
-        return Err(FuncError::Overflow);
+        return Err(FuncError::DateTimeFieldOutOfRange(
+            "interval out of range".into(),
+        ));
     }
     let months = i32::try_from(months).map_err(|_| FuncError::Overflow)?;
     let days = i32::try_from(days).map_err(|_| FuncError::Overflow)?;

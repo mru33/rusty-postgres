@@ -111,6 +111,66 @@ fn make_datetime_out_of_range_reports_datetime_field_overflow_sqlstate() {
 }
 
 #[test]
+fn make_time_and_interval_nonfinite_seconds_report_datetime_field_overflow_sqlstate() {
+    let registry = Registry::bootstrap();
+
+    let err = call_err(
+        &registry,
+        "make_time",
+        &[Datum::Int4(0), Datum::Int4(0), Datum::Float8(f64::INFINITY)],
+    );
+    assert_eq!(err.sqlstate(), "22008");
+    assert_eq!(err.to_string(), "time field value out of range: 0:00:Infinity");
+
+    let err = call_err(
+        &registry,
+        "make_time",
+        &[
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Float8(f64::NEG_INFINITY),
+        ],
+    );
+    assert_eq!(err.sqlstate(), "22008");
+    assert_eq!(
+        err.to_string(),
+        "time field value out of range: 0:00:-Infinity"
+    );
+
+    let err = call_err(
+        &registry,
+        "make_interval",
+        &[
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Float8(f64::NAN),
+        ],
+    );
+    assert_eq!(err.sqlstate(), "22008");
+    assert_eq!(err.to_string(), "interval out of range");
+
+    let err = call_err(
+        &registry,
+        "make_interval",
+        &[
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Float8(f64::INFINITY),
+        ],
+    );
+    assert_eq!(err.sqlstate(), "22008");
+    assert_eq!(err.to_string(), "interval out of range");
+}
+
+#[test]
 fn decode_base64_rejects_nonzero_padding_bits() {
     let registry = Registry::bootstrap();
 
