@@ -1107,6 +1107,42 @@ fn make_date_time_and_timestamp() {
 }
 
 #[test]
+fn make_time_accepts_24_hour_and_leap_second() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(
+            &registry,
+            "make_time",
+            &[Datum::Int4(24), Datum::Int4(0), Datum::Float8(0.0)]
+        ),
+        Datum::Time("24:00:00".parse().unwrap())
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "make_timestamp",
+            &[
+                Datum::Int4(2024),
+                Datum::Int4(1),
+                Datum::Int4(1),
+                Datum::Int4(24),
+                Datum::Int4(0),
+                Datum::Float8(0.0)
+            ]
+        ),
+        timestamp("2024-01-02 00:00:00")
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "make_time",
+            &[Datum::Int4(23), Datum::Int4(59), Datum::Float8(60.0)]
+        ),
+        Datum::Time("24:00:00".parse().unwrap())
+    );
+}
+
+#[test]
 fn concat_ws_flattens_arrays() {
     let registry = Registry::bootstrap();
     assert_eq!(
