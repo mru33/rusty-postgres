@@ -769,7 +769,7 @@ fn factorial_int8(args: &[Datum]) -> Result<Datum, FuncError> {
 fn factorial(value: i64) -> Result<Datum, FuncError> {
     if value < 0 {
         return Err(FuncError::OutOfRange(
-            "factorial of a negative number is not defined".into(),
+            "factorial of a negative number is undefined".into(),
         ));
     }
     let mut result = Numeric::from_i64(1);
@@ -2641,7 +2641,7 @@ mod tests {
     fn factorial_negative_reports_out_of_range() {
         let err = factorial(-1).expect_err("factorial(-1)");
         assert_eq!(err.sqlstate(), "22003");
-        assert_eq!(err.to_string(), "factorial of a negative number is not defined");
+        assert_eq!(err.to_string(), "factorial of a negative number is undefined");
     }
 
     #[test]
