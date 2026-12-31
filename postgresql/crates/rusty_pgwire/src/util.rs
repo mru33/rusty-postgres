@@ -21,6 +21,17 @@ pub(crate) fn push_cstr(out: &mut Vec<u8>, s: &str) {
 /// A payload that cannot fit in an `i32` length is truncated; PostgreSQL
 /// messages are limited to 1 GiB in practice.
 pub(crate) fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 4 + payload.len());
+    frame_into(&mut out, tag, payload);
+    out
+}
+
+/// Appends a framed backend message to `out`, reusing its capacity.
+///
+/// This is the append-in-place counterpart of [`frame`]; callers that build
+/// several messages into one output buffer use it to avoid a temporary
+/// allocation per message.
+pub(crate) fn frame_into(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     let max_payload = i32::MAX as usize - 4;
     let payload = if payload.len() > max_payload {
         &payload[..max_payload]
@@ -28,11 +39,10 @@ pub(crate) fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
         payload
     };
     let len = i32::try_from(payload.len() + 4).unwrap_or(i32::MAX);
-    let mut out = Vec::with_capacity(1 + 4 + payload.len());
+    out.reserve(1 + 4 + payload.len());
     out.push(tag);
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(payload);
-    out
 }
 
 /// Reads exactly `len` bytes into a fresh `Vec`.

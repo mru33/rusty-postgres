@@ -35,11 +35,13 @@ use rusty_tls::{ServerConfig, TlsAcceptor};
 use rusty_pgwire::{
     CopyFormat, FieldDescription, FrontendMessage, PROTOCOL_VERSION_3_0, PgWireError,
     StartupRequest, StatementTarget, TransactionStatus, authentication_ok, backend_key_data,
-    bind_complete, close_complete, command_complete, command_complete_into, copy_both_response,
-    copy_in_response, copy_out_response, data_row, data_row_into, empty_query_response, error_response,
-    negotiate_protocol_version, no_data, notification_response, parameter_description,
-    parameter_status, parse_complete, portal_suspended, read_frontend_message, read_startup,
-    ready_for_query, row_description, row_description_into,
+    bind_complete_into, close_complete_into, command_complete, command_complete_into,
+    copy_both_response, copy_in_response, copy_out_response, data_row, data_row_into,
+    empty_query_response, empty_query_response_into, error_response, negotiate_protocol_version,
+    no_data_into, notification_response, parameter_description_into, parameter_status,
+    parse_complete_into, portal_suspended_into, read_frontend_message, read_startup,
+    ready_for_query, ready_for_query_into, row_description, row_description_into,
+    row_description_with_formats_into,
 };
 use rusty_funcs::{
     CursorInfo, PreparedStatementInfo, SessionContext, SettingDetail,
@@ -93,6 +95,12 @@ pub(crate) struct TcpConnection(std::net::TcpStream);
 impl TcpConnection {
     /// Wraps an accepted TCP stream.
     pub(crate) fn new(stream: std::net::TcpStream) -> Self {
+        // Extended-protocol batches flush several small frames (ParseComplete,
+        // BindComplete, RowDescription, rows, ...) before the client writes
+        // again. Nagle's delayed flush interacting with the client's delayed
+        // ACK would otherwise add a delayed-ACK pause at each flush boundary;
+        // PostgreSQL disables Nagle for the same reason.
+        let _ = stream.set_nodelay(true);
         Self(stream)
     }
 }
@@ -522,6 +530,30 @@ pub fn run<Stream: Connection + 'static>(
     let terminate_state = Arc::clone(&shared);
     let terminate_backend_provider: rusty_funcs::BackendControl =
         Arc::new(move |pid| terminate_state.terminate_backend(pid));
+    let initial_context = SessionContext {
+        user: String::new(),
+        session_user: String::new(),
+        database: state.database.clone(),
+        current_schema: String::new(),
+        backend_pid,
+        settings: Vec::new(),
+        listening_channels: Vec::new(),
+        notify: Some(Arc::clone(&notify_provider)),
+        data_directory: state
+            .data_dir
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        cancel: Some(Arc::clone(&cancel)),
+        cancel_backend: Some(Arc::clone(&cancel_backend_provider)),
+        terminate_backend: Some(Arc::clone(&terminate_backend_provider)),
+        setting_details: Vec::new(),
+        prepared_statements: Vec::new(),
+        cursors: Vec::new(),
+        server_addr: info.server_address.map(|addr| addr.to_string()),
+        server_port: info.server_port,
+        client_addr: info.address.map(|addr| addr.to_string()),
+        client_port: info.client_port,
+    };
     let mut session = Session {
         engine: shared.engine(),
         shared: Arc::clone(&shared),
@@ -557,16 +589,16 @@ pub fn run<Stream: Connection + 'static>(
         prepared_revision: 0,
         cursors_revision: 0,
         guc_cache_generation: u64::MAX,
-        settings_cache: Vec::new(),
-        setting_details_cache: Vec::new(),
         prepared_cache_revision: u64::MAX,
-        prepared_statements_cache: Vec::new(),
         cursors_cache_revision: u64::MAX,
-        cursors_cache: Vec::new(),
+        context: initial_context,
         notify_provider,
         cancel_backend_provider,
         terminate_backend_provider,
     };
+
+    // Reused across frontend messages; see the capacity reset after each flush.
+    let mut out = Vec::new();
 
     loop {
         let message = match read_frontend_message(&mut transport.reader) {
@@ -616,7 +648,9 @@ pub fn run<Stream: Connection + 'static>(
             let _ = transport.flush();
             break;
         }
-        let mut out = Vec::new();
+        // The buffer is cleared after each flush; clear again defensively in
+        // case an earlier branch left bytes in it.
+        out.clear();
         let terminate = session.handle(message, &mut out);
         if session.termination_requested() {
             let error = Session::termination_error();
@@ -626,6 +660,13 @@ pub fn run<Stream: Connection + 'static>(
         }
         transport.write_all(&out)?;
         transport.flush()?;
+        // A single message can materialize a very large result set; do not
+        // pin that capacity for the life of the connection.
+        if out.capacity() > OUTPUT_BUFFER_MAX_RETAINED {
+            out = Vec::new();
+        } else {
+            out.clear();
+        }
         if terminate {
             break;
         }
@@ -856,13 +897,20 @@ fn startup_parameters(state: &SessionState) -> Vec<(&'static str, String)> {
 /// A statement prepared with the extended protocol.
 struct PreparedStatement {
     /// The parsed statement; `None` for an empty query.
-    statement: Option<Statement>,
+    ///
+    /// Shared by every portal bound from this statement so `Bind` and
+    /// re-execution never clone the AST.
+    statement: Option<Arc<Statement>>,
     /// Original query text supplied by `Parse`.
     query: String,
     /// Parameter type OIDs supplied by `Parse`.
     parameter_types: Vec<i32>,
-    /// Result shape, computed at parse time.
-    fields: Option<Vec<FieldDescription>>,
+    /// Result shape. The outer [`Option`] is `None` until the shape is first
+    /// needed (a `Describe`, binary parameter inference or a multi-format
+    /// `Bind`); once computed the inner value is `None` for statements that
+    /// return no columns and `Some(fields)` for row-returning ones. The shape
+    /// is shared with bound portals.
+    fields: Option<Option<Arc<Vec<FieldDescription>>>>,
     /// Creation time as seconds since the Unix epoch.
     prepare_time: u64,
 }
@@ -975,12 +1023,15 @@ fn build_setting_details(gucs: &GucMap) -> Vec<SettingDetail> {
 
 /// A bound portal.
 struct Portal {
-    /// The statement this portal runs.
-    statement: Option<Statement>,
+    /// Name of the prepared statement this portal was bound from.
+    statement_name: String,
+    /// The statement this portal runs, shared with the prepared statement.
+    statement: Option<Arc<Statement>>,
     /// Bound parameters.
     params: Vec<Datum>,
-    /// Result shape.
-    fields: Option<Vec<FieldDescription>>,
+    /// Result shape, shared with the prepared statement until execution
+    /// produces the authoritative result columns.
+    fields: Option<Arc<Vec<FieldDescription>>>,
     /// Per-column result format codes from `Bind` (`0` = text, `1` = binary).
     /// Empty means all text; a single entry applies to every column.
     result_formats: Vec<i16>,
@@ -1278,18 +1329,15 @@ struct Session {
     cursors_revision: u64,
     /// GUC generation the cached settings snapshots were built for.
     guc_cache_generation: u64,
-    /// Cached `SessionContext.settings` pairs for the current GUC generation.
-    settings_cache: Vec<(String, String)>,
-    /// Cached `pg_settings` detail rows for the current GUC generation.
-    setting_details_cache: Vec<SettingDetail>,
     /// Revision the prepared-statement snapshot was built from.
     prepared_cache_revision: u64,
-    /// Cached `pg_prepared_statements` rows.
-    prepared_statements_cache: Vec<PreparedStatementInfo>,
     /// Revision the cursor snapshot was built from.
     cursors_cache_revision: u64,
-    /// Cached `pg_cursors` rows.
-    cursors_cache: Vec<CursorInfo>,
+    /// Session context reused across statements. Its large snapshots
+    /// (settings, prepared statements, cursors) are rebuilt in place only when
+    /// their source generation/revision changes, so the per-statement context
+    /// construction does not deep-clone them.
+    context: SessionContext,
     /// Stable `pg_notify` callback shared by every statement context.
     notify_provider: rusty_funcs::NotifyProvider,
     /// Stable `pg_cancel_backend` callback shared by every statement context.
@@ -1404,7 +1452,7 @@ impl Session {
             match message {
                 FrontendMessage::Sync => {
                     self.extended_error = false;
-                    out.extend(ready_for_query(self.state.tx_status));
+                    ready_for_query_into(out, self.state.tx_status);
                 }
                 FrontendMessage::Terminate => return true,
                 _ => {}
@@ -1441,10 +1489,10 @@ impl Session {
                         self.portals.remove(&message.name);
                     }
                 }
-                out.extend(close_complete());
+                close_complete_into(out);
             }
             FrontendMessage::Sync => {
-                out.extend(ready_for_query(self.state.tx_status));
+                ready_for_query_into(out, self.state.tx_status);
             }
             FrontendMessage::Flush => {}
             FrontendMessage::PasswordMessage(_)
@@ -2230,7 +2278,7 @@ impl Session {
     ) {
         self.log_statement(query);
         match self.do_parse(name, query, parameter_types) {
-            Ok(()) => out.extend(parse_complete()),
+            Ok(()) => parse_complete_into(out),
             Err(error) => self.extended_failure(out, &error),
         }
     }
@@ -2262,35 +2310,20 @@ impl Session {
                 ));
             }
         };
-        let fields = match &statement {
-            Some(statement) => {
-                let route_to_engine = match &self.engine {
-                    Some(engine) => {
-                        engine_describes(statement)
-                            || (matches!(statement, Statement::Select(_))
-                                && engine.uses_user_function(statement)?)
-                    }
-                    None => false,
-                };
-                if route_to_engine {
-                    let session = self.engine_session_context();
-                    self.engine
-                        .as_ref()
-                        .expect("engine checked above")
-                        .describe(statement, &session)?
-                } else {
-                    dispatch::describe(&self.state, statement)?
-                }
-            }
-            None => None,
-        };
+        // The result shape is not computed here: Parse only has to validate
+        // the syntax and store the statement. Full analysis/planning for the
+        // row description is deferred to the first message that needs it
+        // (Describe, binary parameter inference or a multi-format Bind), and
+        // Execute obtains the authoritative shape from its result. This avoids
+        // running the planner once at Parse and again at Execute for the
+        // common Parse/Bind/Execute cycle.
         self.prepared.insert(
             name.to_owned(),
             PreparedStatement {
-                statement,
+                statement: statement.map(Arc::new),
                 query: query.to_owned(),
                 parameter_types: parameter_types.to_vec(),
-                fields,
+                fields: None,
                 prepare_time: unix_time_seconds(),
             },
         );
@@ -2301,72 +2334,180 @@ impl Session {
         Ok(())
     }
 
+    /// Computes the row shape of one parsed statement, routing engine-backed
+    /// statements through the engine and the rest through the local
+    /// dispatcher. This is the analysis/planning step that Parse used to run
+    /// eagerly.
+    fn describe_statement_shape(
+        &mut self,
+        statement: &Statement,
+    ) -> Result<Option<Vec<FieldDescription>>, DbError> {
+        let route_to_engine = match &self.engine {
+            Some(engine) => {
+                engine_describes(statement)
+                    || (matches!(statement, Statement::Select(_))
+                        && engine.uses_user_function(statement)?)
+            }
+            None => false,
+        };
+        if route_to_engine {
+            let session = self.engine_session_context();
+            self.engine
+                .as_ref()
+                .expect("engine checked above")
+                .describe(statement, &session)
+        } else {
+            dispatch::describe(&self.state, statement)
+        }
+    }
+
+    /// Returns the cached row shape of a prepared statement, computing and
+    /// caching it on first use. The returned [`Arc`] is shared with the
+    /// prepared entry and every portal bound from it.
+    fn ensure_prepared_fields(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<Arc<Vec<FieldDescription>>>, DbError> {
+        if !self.prepared.contains_key(name) {
+            return Err(DbError::new(
+                sqlstate::INVALID_SQL_STATEMENT_NAME,
+                format!("prepared statement \"{name}\" does not exist"),
+            ));
+        }
+        if let Some(prepared) = self.prepared.get(name)
+            && let Some(cached) = &prepared.fields
+        {
+            return Ok(cached.clone());
+        }
+        let statement = self
+            .prepared
+            .get(name)
+            .and_then(|prepared| prepared.statement.clone());
+        let described = match statement {
+            Some(statement) => self.describe_statement_shape(&statement)?,
+            None => None,
+        };
+        let shape = described.map(Arc::new);
+        if let Some(prepared) = self.prepared.get_mut(name) {
+            prepared.fields = Some(shape.clone());
+        }
+        Ok(shape)
+    }
+
     fn handle_bind(&mut self, bind: rusty_pgwire::BindMessage, out: &mut Vec<u8>) {
         match self.do_bind(bind) {
-            Ok(()) => out.extend(bind_complete()),
+            Ok(()) => bind_complete_into(out),
             Err(error) => self.extended_failure(out, &error),
         }
     }
 
     fn do_bind(&mut self, bind: rusty_pgwire::BindMessage) -> Result<(), DbError> {
-        let prepared = self.prepared.get(&bind.statement).ok_or_else(|| {
-            DbError::new(
-                sqlstate::INVALID_SQL_STATEMENT_NAME,
-                format!("prepared statement \"{}\" does not exist", bind.statement),
+        // Validate the target statement and every format code first, and
+        // determine whether decoding needs the lazily computed row shape. The
+        // immutable map borrow ends before any lazy planning so the shape can
+        // be computed through `&mut self`.
+        let (statement, check_result_count, inference_needed) = {
+            let prepared = self.prepared.get(&bind.statement).ok_or_else(|| {
+                DbError::new(
+                    sqlstate::INVALID_SQL_STATEMENT_NAME,
+                    format!("prepared statement \"{}\" does not exist", bind.statement),
+                )
+            })?;
+            for format in &bind.parameter_formats {
+                if *format != 0 && *format != 1 {
+                    return Err(DbError::feature_not_supported("unknown parameter format"));
+                }
+            }
+            for format in &bind.result_formats {
+                if *format != 0 && *format != 1 {
+                    return Err(DbError::feature_not_supported("unknown result format"));
+                }
+            }
+            // Resolve the effective format code for each parameter. PostgreSQL
+            // allows a single format code to apply to all parameters.
+            let format_for = |index: usize| -> i16 {
+                if bind.parameter_formats.len() == 1 {
+                    bind.parameter_formats[0]
+                } else {
+                    bind.parameter_formats.get(index).copied().unwrap_or(0)
+                }
+            };
+            let check_result_count = bind.result_formats.len() > 1;
+            let inference_needed = bind.parameters.iter().enumerate().any(|(index, value)| {
+                value.is_some()
+                    && format_for(index) == 1
+                    && prepared
+                        .parameter_types
+                        .get(index)
+                        .copied()
+                        .unwrap_or(0)
+                        <= 0
+            });
+            (
+                prepared.statement.clone(),
+                check_result_count,
+                inference_needed,
             )
-        })?;
-        for format in &bind.parameter_formats {
-            if *format != 0 && *format != 1 {
-                return Err(DbError::feature_not_supported("unknown parameter format"));
-            }
-        }
-        for format in &bind.result_formats {
-            if *format != 0 && *format != 1 {
-                return Err(DbError::feature_not_supported("unknown result format"));
-            }
-        }
-        if let Some(fields) = &prepared.fields {
-            let count = bind.result_formats.len();
-            if count != 0 && count != 1 && count != fields.len() {
-                return Err(DbError::protocol_violation(format!(
-                    "bind message has {count} result formats but query has {} columns",
-                    fields.len()
-                )));
-            }
-        }
-        // Resolve the effective format code for each parameter. PostgreSQL
-        // allows a single format code to apply to all parameters.
-        let format_for = |index: usize| -> i16 {
-            if bind.parameter_formats.len() == 1 {
-                bind.parameter_formats[0]
-            } else {
-                bind.parameter_formats.get(index).copied().unwrap_or(0)
-            }
         };
-        let params: Vec<Datum> = bind
-            .parameters
-            .iter()
-            .enumerate()
-            .map(|(index, value)| -> Result<Datum, DbError> {
-                match value {
-                    None => Ok(Datum::Null),
-                    Some(bytes) => {
-                        if format_for(index) == 1 {
-                            let oid = resolve_bind_param_oid(prepared, &bind.parameters, index);
-                            TypeIo::from_binary(oid, bytes).map_err(|error| {
-                                DbError::new(error.sqlstate(), error.to_string())
-                            })
-                        } else {
-                            Ok(Datum::Text(String::from_utf8_lossy(bytes).to_string()))
+
+        if check_result_count || inference_needed {
+            self.ensure_prepared_fields(&bind.statement)?;
+        }
+
+        // Decode parameters and share the cached shape with the new portal.
+        let (params, fields) = {
+            let prepared = self
+                .prepared
+                .get(&bind.statement)
+                .expect("statement existence checked above");
+            if check_result_count
+                && let Some(Some(fields)) = &prepared.fields
+            {
+                let count = bind.result_formats.len();
+                if count != fields.len() {
+                    return Err(DbError::protocol_violation(format!(
+                        "bind message has {count} result formats but query has {} columns",
+                        fields.len()
+                    )));
+                }
+            }
+            let format_for = |index: usize| -> i16 {
+                if bind.parameter_formats.len() == 1 {
+                    bind.parameter_formats[0]
+                } else {
+                    bind.parameter_formats.get(index).copied().unwrap_or(0)
+                }
+            };
+            let params: Vec<Datum> = bind
+                .parameters
+                .iter()
+                .enumerate()
+                .map(|(index, value)| -> Result<Datum, DbError> {
+                    match value {
+                        None => Ok(Datum::Null),
+                        Some(bytes) => {
+                            if format_for(index) == 1 {
+                                let oid =
+                                    resolve_bind_param_oid(prepared, &bind.parameters, index);
+                                TypeIo::from_binary(oid, bytes).map_err(|error| {
+                                    DbError::new(error.sqlstate(), error.to_string())
+                                })
+                            } else {
+                                Ok(Datum::Text(String::from_utf8_lossy(bytes).to_string()))
+                            }
                         }
                     }
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let fields = prepared.fields.clone().flatten();
+            (params, fields)
+        };
+
         let portal = Portal {
-            statement: prepared.statement.clone(),
+            statement_name: bind.statement.clone(),
+            statement,
             params,
-            fields: prepared.fields.clone(),
+            fields,
             result_formats: bind.result_formats,
             rows: None,
             position: 0,
@@ -2385,38 +2526,63 @@ impl Session {
     }
 
     fn do_describe(
-        &self,
+        &mut self,
         target: StatementTarget,
         name: &str,
         out: &mut Vec<u8>,
     ) -> Result<(), DbError> {
         match target {
             StatementTarget::Statement => {
-                let prepared = self.prepared.get(name).ok_or_else(|| {
-                    DbError::new(
-                        sqlstate::INVALID_SQL_STATEMENT_NAME,
-                        format!("prepared statement \"{name}\" does not exist"),
-                    )
-                })?;
-                out.extend(parameter_description(&prepared.parameter_types));
-                match &prepared.fields {
-                    Some(fields) if !fields.is_empty() => out.extend(row_description(fields)),
-                    _ => out.extend(no_data()),
+                // Computes and caches the shape on first Describe; subsequent
+                // Describes reuse the shared Arc.
+                let fields = self.ensure_prepared_fields(name)?;
+                let parameter_types = &self
+                    .prepared
+                    .get(name)
+                    .expect("statement ensured above")
+                    .parameter_types;
+                parameter_description_into(out, parameter_types);
+                match &fields {
+                    Some(fields) if !fields.is_empty() => row_description_into(out, fields),
+                    _ => no_data_into(out),
                 }
             }
             StatementTarget::Portal => {
-                let portal = self.portals.get(name).ok_or_else(|| {
-                    DbError::new(
+                let portal_exists = self.portals.contains_key(name);
+                if !portal_exists {
+                    return Err(DbError::new(
                         sqlstate::INVALID_CURSOR_NAME,
                         format!("portal \"{name}\" does not exist"),
-                    )
-                })?;
-                match &portal.fields {
-                    Some(fields) if !fields.is_empty() => {
-                        let fields = apply_result_formats(fields, &portal.result_formats);
-                        out.extend(row_description(&fields));
+                    ));
+                }
+                // A portal bound before its shape was computed computes it
+                // from its own shared statement and caches it on the portal.
+                if self
+                    .portals
+                    .get(name)
+                    .is_some_and(|portal| portal.fields.is_none())
+                {
+                    let statement = self
+                        .portals
+                        .get(name)
+                        .and_then(|portal| portal.statement.clone());
+                    let described = match statement {
+                        Some(statement) => self.describe_statement_shape(&statement)?,
+                        None => None,
+                    };
+                    let shape = described.map(Arc::new);
+                    if let Some(portal) = self.portals.get_mut(name) {
+                        portal.fields = shape;
                     }
-                    _ => out.extend(no_data()),
+                }
+                let portal = self.portals.get(name).expect("portal checked above");
+                match &portal.fields {
+                    Some(fields) if !fields.is_empty() => row_description_with_formats_into(
+                        out,
+                        fields,
+                        &portal.result_formats,
+                    ),
+                    _ => no_data_into(out),
                 }
             }
         }
@@ -2466,29 +2632,47 @@ impl Session {
                 .portals
                 .get(portal_name)
                 .and_then(|portal| portal.statement.clone());
-            match statement {
-                Some(statement) => {
-                    let params = self
-                        .portals
-                        .get(portal_name)
-                        .map(|p| p.params.clone())
-                        .unwrap_or_default();
-                    let result = self.execute_statement(&statement, &params)?;
-                    if let Some(portal) = self.portals.get_mut(portal_name) {
-                        if !result.fields.is_empty() || portal.fields.is_none() {
-                            portal.fields = Some(result.fields);
-                        }
-                        portal.rows = Some(result.rows);
-                        portal.tag = result.tag;
-                    }
-                }
+            // Move the bound parameters out for execution instead of cloning
+            // the vector and every text datum; they are moved back before the
+            // result is handled so a portal stays retryable after an error.
+            let params = self
+                .portals
+                .get_mut(portal_name)
+                .map(|portal| std::mem::take(&mut portal.params))
+                .unwrap_or_default();
+            let outcome = match statement {
+                Some(statement) => self.execute_statement(&statement, &params),
                 None => {
-                    out.extend(empty_query_response());
-                    if let Some(portal) = self.portals.get_mut(portal_name) {
-                        portal.rows = Some(Vec::new());
-                        portal.tag = String::new();
-                    }
+                    empty_query_response_into(out);
+                    Ok(QueryResult::command(""))
                 }
+            };
+            if let Some(portal) = self.portals.get_mut(portal_name) {
+                portal.params = params;
+            }
+            let result = outcome?;
+            let produced_fields = Arc::new(result.fields);
+            let statement_name = if let Some(portal) = self.portals.get_mut(portal_name) {
+                if !produced_fields.is_empty() || portal.fields.is_none() {
+                    portal.fields = Some(Arc::clone(&produced_fields));
+                }
+                portal.rows = Some(result.rows);
+                portal.tag = result.tag;
+                portal.statement_name.clone()
+            } else {
+                String::new()
+            };
+            // Backfill the prepared statement's lazy shape from the executed
+            // result so later Describes and the pg_prepared_statements view
+            // see the column types without another planning round-trip.
+            if !produced_fields.is_empty()
+                && let Some(prepared) = self.prepared.get_mut(&statement_name)
+                && prepared.fields.is_none()
+            {
+                prepared.fields = Some(Some(produced_fields));
+                // The cached pg_prepared_statements snapshot must be rebuilt
+                // before its next use.
+                self.prepared_revision = self.prepared_revision.wrapping_add(1);
             }
         }
 
@@ -2507,7 +2691,7 @@ impl Session {
         } else {
             rows.len()
         };
-        let fields = portal.fields.as_deref();
+        let fields = portal.fields.as_ref().map(|fields| fields.as_slice());
         let result_formats = portal.result_formats.as_slice();
         let mut scratch = String::new();
         for row in &rows[start..end] {
@@ -2516,12 +2700,12 @@ impl Session {
         if end < rows.len() {
             portal.position = end;
             portal.rows = Some(rows);
-            out.extend(portal_suspended());
+            portal_suspended_into(out);
         } else {
             portal.position = 0;
             portal.done = true;
             if !portal.tag.is_empty() {
-                out.extend(command_complete(&portal.tag));
+                command_complete_into(out, &portal.tag);
             }
         }
         Ok(())
@@ -2571,7 +2755,8 @@ impl Session {
                         .map(|path| path.to_string_lossy().into_owned())
                 }),
         );
-        self.state.params = params.to_vec();
+        // Parameter values live in `params` for the engine route; the local
+        // dispatcher stores them in `state.params` itself.
         if self.state.failed() && !dispatch::is_transaction_end(statement) {
             return Err(DbError::new(
                 sqlstate::IN_FAILED_SQL_TRANSACTION,
@@ -2991,8 +3176,8 @@ impl Session {
         batch_size: usize,
         access_method: &str,
     ) -> Result<QueryResult, DbError> {
-        let session = self.engine_session_context();
-        self.txn.user = session.user.clone();
+        self.refresh_session_context();
+        self.txn.user = self.context.user.clone();
         loop {
             if self.cancel.load(Ordering::SeqCst) {
                 let error = DbError::new("57014", "canceling statement due to user request");
@@ -3005,7 +3190,7 @@ impl Session {
                 params,
                 batch_size,
                 access_method,
-                &session,
+                &self.context,
             ) {
                 Ok(result) => return Ok(result),
                 Err(error) => {
@@ -3049,15 +3234,19 @@ impl Session {
                         rusty_funcs::type_name(u32::try_from(*oid).unwrap_or(0)).to_owned()
                     })
                     .collect(),
-                result_types: entry.fields.as_ref().map(|fields| {
-                    fields
-                        .iter()
-                        .map(|field| {
-                            rusty_funcs::type_name(u32::try_from(field.type_oid).unwrap_or(0))
-                                .to_owned()
-                        })
-                        .collect()
-                }),
+                result_types: entry
+                    .fields
+                    .as_ref()
+                    .and_then(|fields| fields.as_ref())
+                    .map(|fields| {
+                        fields
+                            .iter()
+                            .map(|field| {
+                                rusty_funcs::type_name(u32::try_from(field.type_oid).unwrap_or(0))
+                                    .to_owned()
+                            })
+                            .collect()
+                    }),
                 from_sql: false,
                 generic_plans: 0,
                 custom_plans: 0,
@@ -3082,64 +3271,62 @@ impl Session {
             .collect()
     }
 
-    /// Builds the session snapshot handed to the engine for one statement.
+    /// Refreshes the reusable [`SessionContext`] for the current statement.
     ///
     /// The GUC-derived settings rows and the prepared-statement/cursor
-    /// snapshots are rebuilt only when their source state changed. Every
-    /// other statement clones the cached snapshots, avoiding the full GUC
-    /// definition scan, type-name rendering and sorting on the hot path.
-    /// The snapshots stay populated even for statements that do not query
-    /// the introspection views because user-defined views and functions can
-    /// read them through the same session context.
-    fn engine_session_context(&mut self) -> SessionContext {
+    /// snapshots are rebuilt in place only when their source state changed,
+    /// avoiding the full GUC definition scan, type-name rendering and sorting
+    /// on the hot path. The snapshots stay populated even for statements that
+    /// do not query the introspection views because user-defined views and
+    /// functions can read them through the same session context.
+    fn refresh_session_context(&mut self) {
         let search_path = self.state.gucs.get("search_path").unwrap_or("");
-        let pid = self.state.backend_pid;
         let guc_generation = self.state.gucs.generation();
         if self.guc_cache_generation != guc_generation {
-            self.settings_cache = self
+            self.context.settings = self
                 .state
                 .gucs
                 .settings()
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
                 .collect();
-            self.setting_details_cache = build_setting_details(&self.state.gucs);
+            self.context.setting_details = build_setting_details(&self.state.gucs);
             self.guc_cache_generation = guc_generation;
         }
         if self.prepared_cache_revision != self.prepared_revision {
-            let snapshot = self.build_prepared_statement_infos();
-            self.prepared_statements_cache = snapshot;
+            self.context.prepared_statements = self.build_prepared_statement_infos();
             self.prepared_cache_revision = self.prepared_revision;
         }
         if self.cursors_cache_revision != self.cursors_revision {
-            let snapshot = self.build_cursor_infos();
-            self.cursors_cache = snapshot;
+            self.context.cursors = self.build_cursor_infos();
             self.cursors_cache_revision = self.cursors_revision;
         }
-        SessionContext {
-            user: self.state.effective_user(),
-            session_user: self.state.session_user(),
-            database: self.state.database.clone(),
-            current_schema: first_search_path_schema(search_path),
-            backend_pid: pid,
-            settings: self.settings_cache.clone(),
-            listening_channels: self.listening_channels.iter().cloned().collect(),
-            notify: Some(Arc::clone(&self.notify_provider)),
-            data_directory: self
-                .state
-                .data_dir
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-            cancel: Some(Arc::clone(&self.cancel)),
-            cancel_backend: Some(Arc::clone(&self.cancel_backend_provider)),
-            terminate_backend: Some(Arc::clone(&self.terminate_backend_provider)),
-            setting_details: self.setting_details_cache.clone(),
-            prepared_statements: self.prepared_statements_cache.clone(),
-            cursors: self.cursors_cache.clone(),
-            server_addr: self.server_addr.clone(),
-            server_port: self.server_port,
-            client_addr: self.client_addr.clone(),
-            client_port: self.client_port,
-        }
+        self.context.user = self.state.effective_user();
+        self.context.session_user = self.state.session_user();
+        self.context.database = self.state.database.clone();
+        self.context.current_schema = first_search_path_schema(search_path);
+        self.context.backend_pid = self.state.backend_pid;
+        self.context.listening_channels = self.listening_channels.iter().cloned().collect();
+        self.context.data_directory = self
+            .state
+            .data_dir
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        self.context.notify = Some(Arc::clone(&self.notify_provider));
+        self.context.cancel = Some(Arc::clone(&self.cancel));
+        self.context.cancel_backend = Some(Arc::clone(&self.cancel_backend_provider));
+        self.context.terminate_backend = Some(Arc::clone(&self.terminate_backend_provider));
+        self.context.server_addr = self.server_addr.clone();
+        self.context.server_port = self.server_port;
+        self.context.client_addr = self.client_addr.clone();
+        self.context.client_port = self.client_port;
+    }
+
+    /// Builds an owned session snapshot for paths that consume one by value
+    /// (the local function context and COPY). Engine execution borrows the
+    /// persistent context directly via [`Self::refresh_session_context`].
+    fn engine_session_context(&mut self) -> SessionContext {
+        self.refresh_session_context();
+        self.context.clone()
     }
 
     /// Blocks until a lock request is satisfied, honoring `lock_timeout`,
@@ -3525,10 +3712,10 @@ fn resolve_bind_param_oid(
         (oid != 0).then_some(oid)
     };
 
-    if let Some(fields) = prepared.fields.as_deref() {
-        if let Some(oid) = infer_from_fields(fields) {
-            return oid;
-        }
+    if let Some(Some(fields)) = prepared.fields.as_ref()
+        && let Some(oid) = infer_from_fields(fields.as_slice())
+    {
+        return oid;
     }
 
     rusty_types::oid::OID_TEXT
@@ -4192,6 +4379,11 @@ fn expr_has_window(expr: &rusty_sql::ast::Expr) -> bool {
 /// Chunk size for `CopyData` messages.
 const COPY_CHUNK: usize = 64 * 1024;
 
+/// Output buffer capacity kept across frontend messages. Larger responses
+/// release their buffer instead of pinning the capacity for the connection's
+/// lifetime.
+const OUTPUT_BUFFER_MAX_RETAINED: usize = 4 * 1024 * 1024;
+
 /// Frames a backend message with its length prefix.
 fn copy_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 5);
@@ -4232,29 +4424,6 @@ fn encode_result(out: &mut Vec<u8>, result: &QueryResult, include_row_descriptio
     if !result.tag.is_empty() {
         command_complete_into(out, &result.tag);
     }
-}
-
-fn result_format_for(result_formats: &[i16], index: usize) -> i16 {
-    match result_formats.len() {
-        0 => 0,
-        1 => result_formats[0],
-        _ => result_formats.get(index).copied().unwrap_or(0),
-    }
-}
-
-fn apply_result_formats(
-    fields: &[FieldDescription],
-    result_formats: &[i16],
-) -> Vec<FieldDescription> {
-    fields
-        .iter()
-        .enumerate()
-        .map(|(index, field)| {
-            let mut field = field.clone();
-            field.format_code = result_format_for(result_formats, index);
-            field
-        })
-        .collect()
 }
 
 /// Encodes one `DataRow`, rendering each value using the portal's result
