@@ -1135,6 +1135,50 @@ fn width_bucket_rejects_nan_infinite_bounds_and_handles_descending() {
 }
 
 #[test]
+fn width_bucket_numeric_uses_numeric_precision() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(
+            &registry,
+            "width_bucket",
+            &[
+                numeric("10000000000000001"),
+                numeric("0"),
+                numeric("10000000000000002"),
+                Datum::Int4(2),
+            ]
+        ),
+        Datum::Int4(2)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "width_bucket",
+            &[
+                numeric("10000000000000001"),
+                numeric("0"),
+                numeric("10000000000000003"),
+                Datum::Int4(3),
+            ]
+        ),
+        Datum::Int4(3)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "width_bucket",
+            &[
+                numeric("5"),
+                numeric("10"),
+                numeric("0"),
+                Datum::Int4(5),
+            ]
+        ),
+        Datum::Int4(3)
+    );
+}
+
+#[test]
 fn degrees_and_radians_convert() {
     let registry = Registry::bootstrap();
     match call(&registry, "degrees", &[Datum::Float8(PI)]) {
