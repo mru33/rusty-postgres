@@ -520,6 +520,9 @@ pub struct HeapTable {
     fsm: Mutex<FreeSpaceMap>,
     vm: Mutex<VisibilityMap>,
     nblocks: AtomicU32,
+    /// Last block used for an insert; avoids an FSM lookup on append-heavy
+    /// workloads. `u32::MAX` means no hint.
+    last_insert_block: AtomicU32,
     toast_threshold: AtomicUsize,
     wal: Mutex<Option<WalWriter>>,
     /// Blocks that have already contributed a full-page image to the current
@@ -564,6 +567,7 @@ impl HeapTable {
             fsm: Mutex::new(fsm),
             vm: Mutex::new(vm),
             nblocks: AtomicU32::new(0),
+            last_insert_block: AtomicU32::new(u32::MAX),
             toast_threshold: AtomicUsize::new(DEFAULT_TOAST_THRESHOLD),
             wal: Mutex::new(None),
             page_images: Mutex::new(HashSet::new()),
@@ -593,6 +597,7 @@ impl HeapTable {
         let fsm = FreeSpaceMap::open_or_create(fork_path(&path, FSM_FORK_SUFFIX), nblocks)?;
         let toast = ToastRelation::open_or_create(fork_path(&path, TOAST_FORK_SUFFIX))?;
         let vm = VisibilityMap::open_or_create(fork_path(&path, VM_FORK_SUFFIX), nblocks)?;
+        let last_insert_block = nblocks.checked_sub(1).unwrap_or(u32::MAX);
         Ok(Self {
             path,
             main,
@@ -600,6 +605,7 @@ impl HeapTable {
             fsm: Mutex::new(fsm),
             vm: Mutex::new(vm),
             nblocks: AtomicU32::new(nblocks),
+            last_insert_block: AtomicU32::new(last_insert_block),
             toast_threshold: AtomicUsize::new(DEFAULT_TOAST_THRESHOLD),
             wal: Mutex::new(None),
             page_images: Mutex::new(HashSet::new()),
@@ -1226,6 +1232,7 @@ impl HeapTable {
             match outcome {
                 Ok((index, free, was_visible)) => {
                     lock(&self.fsm).set(block, to_u16(free));
+                    self.last_insert_block.store(block, AtomicOrdering::Relaxed);
                     if was_visible {
                         lock(&self.vm).clear(block);
                     }
@@ -1234,6 +1241,9 @@ impl HeapTable {
                 Err(HeapError::Storage(StorageError::NoSpace)) => {
                     let free = self.read_main(block)?.free_space();
                     lock(&self.fsm).set(block, to_u16(free));
+                    if self.last_insert_block.load(AtomicOrdering::Relaxed) == block {
+                        self.last_insert_block.store(u32::MAX, AtomicOrdering::Relaxed);
+                    }
                 }
                 Err(err) => return Err(err),
             }
@@ -2444,6 +2454,9 @@ impl HeapTable {
         clog: &Clog,
         current_xid: TransactionId,
     ) -> Result<VacuumStats, HeapError> {
+        // A vacuum may free space in earlier blocks; clear the append hint so
+        // the next insert consults the FSM and can reuse reclaimed space.
+        self.last_insert_block.store(u32::MAX, AtomicOrdering::Relaxed);
         let mut stats = VacuumStats::new();
         let mut live_toast = BTreeSet::new();
         for block in 0..self.nblocks() {
@@ -2751,25 +2764,49 @@ impl HeapTable {
     }
 
     fn find_or_extend(&self, needed: usize) -> Result<u32, HeapError> {
-        let attempts = lock(&self.fsm).len() + 1;
+        let fillfactor = self.fillfactor();
+        let nblocks = self.nblocks();
+        if fillfactor == 100 {
+            let hint = self.last_insert_block.load(AtomicOrdering::Relaxed);
+            if hint != u32::MAX && hint < nblocks {
+                return Ok(hint);
+            }
+        }
+
+        let mut fsm = lock(&self.fsm);
+        let attempts = fsm.len() + 1;
         for _ in 0..attempts {
-            let Some(block) = lock(&self.fsm).find_page(needed) else {
+            let Some(block) = fsm.find_page(needed) else {
                 break;
             };
-            if block >= self.nblocks() {
-                lock(&self.fsm).remove(block);
+            if block >= nblocks {
+                fsm.remove(block);
                 continue;
             }
-            let page = self.read_main(block)?;
-            if page.free_space() >= needed {
+            if fillfactor == 100 {
+                // Trust the FSM entry; insert_encoded retries on NoSpace and
+                // refreshes the entry with the real free space.
+                self.last_insert_block.store(block, AtomicOrdering::Relaxed);
                 return Ok(block);
             }
-            lock(&self.fsm).set(block, to_u16(page.free_space()));
+            drop(fsm);
+            let page = self.read_main(block)?;
+            let free = page.free_space();
+            if free >= needed {
+                return Ok(block);
+            }
+            fsm = lock(&self.fsm);
+            fsm.set(block, to_u16(free));
         }
+        drop(fsm);
+
         let page = self.empty_page();
         let block = self.main.append(&page)?;
         self.nblocks.fetch_max(block + 1, AtomicOrdering::SeqCst);
         lock(&self.fsm).set(block, to_u16(page.free_space()));
+        if fillfactor == 100 {
+            self.last_insert_block.store(block, AtomicOrdering::Relaxed);
+        }
         Ok(block)
     }
 
