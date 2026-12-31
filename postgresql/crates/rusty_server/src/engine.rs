@@ -3960,7 +3960,15 @@ impl HeapStore {
                 out = fetched;
             }
             AccessMethod::Columnar => {
-                let rows = self.scan_rows_with_tids(oid, method, 0, 1024, command)?;
+                let column_count = {
+                    let table =
+                        ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                    let TableStorage::Columnar(table) = table else {
+                        return Err(wrong_storage());
+                    };
+                    table.column_count()
+                };
+                let rows = self.scan_rows_with_tids(oid, method, column_count, 1024, command)?;
                 let by_tid: BTreeMap<u64, Vec<Datum>> =
                     rows.into_iter().map(|(row, tid)| (tid, row)).collect();
                 for tid in raw_tids {
