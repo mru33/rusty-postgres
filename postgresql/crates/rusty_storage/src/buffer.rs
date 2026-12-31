@@ -444,7 +444,7 @@ impl ShardInner {
             self.clock_hand = (self.clock_hand + 1) % capacity;
 
             let slot = &mut self.slots[index];
-            if slot.pin_count.load(Ordering::SeqCst) > 0 {
+            if slot.pin_count.load(Ordering::Relaxed) > 0 {
                 continue;
             }
             let usage = slot.usage_count.load(Ordering::Relaxed);
@@ -937,8 +937,9 @@ impl BufferPool {
                     mark_usage_max(&slot.usage_count);
                     drop(inner);
                     shard_ref.stats.hits.fetch_add(1, Ordering::Relaxed);
-                    if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
-                        self.note_prefetch(tag);
+                    let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
+                    if lookahead > 0 {
+                        self.note_prefetch(tag, lookahead);
                     }
                     return Ok(page);
                 }
@@ -962,8 +963,9 @@ impl BufferPool {
                 mark_usage_max(&slot.usage_count);
                 drop(inner);
                 shard_ref.stats.hits.fetch_add(1, Ordering::Relaxed);
-                if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
-                    self.note_prefetch(tag);
+                let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
+                if lookahead > 0 {
+                    self.note_prefetch(tag, lookahead);
                 }
                 return Ok(page);
             }
@@ -1004,8 +1006,9 @@ impl BufferPool {
                 mark_usage_max(&inner.slots[index].usage_count);
                 drop(inner);
                 self.shards[shard].stats.hits.fetch_add(1, Ordering::Relaxed);
-                if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
-                    self.note_prefetch(tag);
+                let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
+                if lookahead > 0 {
+                    self.note_prefetch(tag, lookahead);
                 }
                 return Ok(page);
             }
@@ -1017,15 +1020,16 @@ impl BufferPool {
                         slot.page = page.clone();
                         slot.compressed = compressed;
                         mark_usage_max(&slot.usage_count);
-                        slot.pin_count.store(0, Ordering::SeqCst);
+                        slot.pin_count.store(0, Ordering::Relaxed);
                         slot.dirty = false;
                         slot.lsn = lsn;
                         slot.version = slot.version.wrapping_add(1);
                     }
                     inner.index.insert(tag, index);
                     drop(inner);
-                    if self.prefetch_depth_hint.load(Ordering::Relaxed) > 0 {
-                        self.note_prefetch(tag);
+                    let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
+                    if lookahead > 0 {
+                        self.note_prefetch(tag, lookahead);
                     }
                     return Ok(page);
                 }
@@ -1062,12 +1066,15 @@ impl BufferPool {
                 }
                 let slot = &inner.slots[index];
                 mark_usage_max(&slot.usage_count);
-                slot.pin_count.fetch_add(1, Ordering::SeqCst);
+                slot.pin_count.fetch_add(1, Ordering::Relaxed);
                 let id = BufferId::new(shard, index);
                 drop(inner);
                 self.shards[shard].stats.hits.fetch_add(1, Ordering::Relaxed);
                 if record_prefetch {
-                    self.note_prefetch(tag);
+                    let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
+                    if lookahead > 0 {
+                        self.note_prefetch(tag, lookahead);
+                    }
                 }
                 return Ok(id);
             }
@@ -1092,12 +1099,15 @@ impl BufferPool {
             if let Some(&index) = inner.index.get(&tag) {
                 let slot = &inner.slots[index];
                 mark_usage_max(&slot.usage_count);
-                slot.pin_count.fetch_add(1, Ordering::SeqCst);
+                slot.pin_count.fetch_add(1, Ordering::Relaxed);
                 let id = BufferId::new(shard, index);
                 drop(inner);
                 self.shards[shard].stats.hits.fetch_add(1, Ordering::Relaxed);
                 if record_prefetch {
-                    self.note_prefetch(tag);
+                    let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
+                    if lookahead > 0 {
+                        self.note_prefetch(tag, lookahead);
+                    }
                 }
                 return Ok(id);
             }
@@ -1109,12 +1119,15 @@ impl BufferPool {
             if let Some(&index) = inner.index.get(&tag) {
                 let slot = &inner.slots[index];
                 mark_usage_max(&slot.usage_count);
-                slot.pin_count.fetch_add(1, Ordering::SeqCst);
+                slot.pin_count.fetch_add(1, Ordering::Relaxed);
                 let id = BufferId::new(shard, index);
                 drop(inner);
                 self.shards[shard].stats.hits.fetch_add(1, Ordering::Relaxed);
                 if record_prefetch {
-                    self.note_prefetch(tag);
+                    let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
+                    if lookahead > 0 {
+                        self.note_prefetch(tag, lookahead);
+                    }
                 }
                 return Ok(id);
             }
@@ -1126,7 +1139,7 @@ impl BufferPool {
                         slot.page = page;
                         slot.compressed = compressed;
                         mark_usage_max(&slot.usage_count);
-                        slot.pin_count.store(1, Ordering::SeqCst);
+                        slot.pin_count.store(1, Ordering::Relaxed);
                         slot.dirty = false;
                         slot.lsn = lsn;
                         slot.version = slot.version.wrapping_add(1);
@@ -1135,7 +1148,10 @@ impl BufferPool {
                     let id = BufferId::new(shard, index);
                     drop(inner);
                     if record_prefetch {
-                        self.note_prefetch(tag);
+                        let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
+                        if lookahead > 0 {
+                            self.note_prefetch(tag, lookahead);
+                        }
                     }
                     return Ok(id);
                 }
@@ -1150,8 +1166,7 @@ impl BufferPool {
         }
     }
 
-    fn note_prefetch(&self, tag: BufferTag) {
-        let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
+    fn note_prefetch(&self, tag: BufferTag, lookahead: usize) {
         if lookahead == 0 {
             return;
         }
@@ -1269,7 +1284,7 @@ impl BufferPool {
                 slot.compressed = compressed;
                 slot.dirty = true;
                 mark_usage_max(&slot.usage_count);
-                slot.pin_count.fetch_add(1, Ordering::SeqCst);
+                slot.pin_count.fetch_add(1, Ordering::Relaxed);
                 slot.lsn = page_lsn;
                 slot.version = slot.version.wrapping_add(1);
                 return Ok(BufferId::new(shard, index));
@@ -1282,7 +1297,7 @@ impl BufferPool {
                         slot.page = page;
                         slot.compressed = compressed;
                         mark_usage_max(&slot.usage_count);
-                        slot.pin_count.store(1, Ordering::SeqCst);
+                        slot.pin_count.store(1, Ordering::Relaxed);
                         slot.dirty = true;
                         slot.lsn = page_lsn;
                         slot.version = slot.version.wrapping_add(1);
@@ -1337,7 +1352,7 @@ impl BufferPool {
     pub fn pin(&self, id: BufferId) -> Result<(), StorageError> {
         let inner = self.buffer_read(id)?;
         let slot = &inner.slots[id.slot];
-        slot.pin_count.fetch_add(1, Ordering::SeqCst);
+        slot.pin_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1366,7 +1381,7 @@ impl BufferPool {
     /// Returns [`StorageError::Corrupt`] for an out-of-range id.
     pub fn pin_count(&self, id: BufferId) -> Result<u32, StorageError> {
         let inner = self.buffer_read(id)?;
-        Ok(inner.slots[id.slot].pin_count.load(Ordering::SeqCst))
+        Ok(inner.slots[id.slot].pin_count.load(Ordering::Relaxed))
     }
 
     /// Returns the clock-sweep usage count of a buffer.
@@ -1574,7 +1589,7 @@ impl BufferPool {
             let inner = self.lock_shard(shard);
             match inner.index.get(&tag).copied() {
                 Some(index) if inner.slots[index].dirty => {
-                    inner.slots[index].pin_count.fetch_add(1, Ordering::SeqCst);
+                    inner.slots[index].pin_count.fetch_add(1, Ordering::Relaxed);
                     let slot = &inner.slots[index];
                     Some((index, slot.page.clone(), slot.lsn, slot.version))
                 }
@@ -1689,7 +1704,7 @@ impl BufferPool {
                 let slot = &mut inner.slots[index];
                 match slot.tag {
                     Some(tag) if slot.dirty => {
-                        slot.pin_count.fetch_add(1, Ordering::SeqCst);
+                        slot.pin_count.fetch_add(1, Ordering::Relaxed);
                         Some((tag, slot.page.clone(), slot.lsn, slot.version))
                     }
                     _ => None,
@@ -1743,7 +1758,7 @@ impl Drop for PinnedBuffer<'_> {
 }
 
 fn release_pin(counter: &AtomicU32) -> bool {
-    let mut current = counter.load(Ordering::SeqCst);
+    let mut current = counter.load(Ordering::Relaxed);
     loop {
         if current == 0 {
             return false;
@@ -1751,8 +1766,8 @@ fn release_pin(counter: &AtomicU32) -> bool {
         match counter.compare_exchange_weak(
             current,
             current - 1,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
         ) {
             Ok(_) => return true,
             Err(actual) => current = actual,
