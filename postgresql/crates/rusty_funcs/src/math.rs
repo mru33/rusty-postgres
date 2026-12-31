@@ -817,14 +817,12 @@ fn div_int8(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// `div(numeric, numeric)`, truncating toward zero.
+///
+/// PostgreSQL backs the SQL `div` function with `numeric_div_trunc`, so this
+/// delegates to the same implementation as the internal operator helper; the
+/// rounding numeric division path belongs to the `/` operator instead.
 fn div_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
-    let left = numeric_arg(args, 0)?;
-    let right = numeric_arg(args, 1)?;
-    if right.is_zero() {
-        return Err(FuncError::DivisionByZero);
-    }
-    let quotient = numeric_ops::divide(&left, &right, 0)?;
-    Ok(Datum::Numeric(quotient))
+    crate::arithmetic::numeric_div_trunc(args)
 }
 
 /// `mod(int2, int2)`.
@@ -1251,11 +1249,12 @@ fn sign_int8(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// `sign(float4)`.
+///
+/// PostgreSQL compares the value against zero, so `NaN` (and negative zero)
+/// fall through to zero instead of producing `NaN`.
 fn sign_float4(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = float4_arg(args, 0)?;
-    let result = if value.is_nan() {
-        f32::NAN
-    } else if value > 0.0 {
+    let result = if value > 0.0 {
         1.0
     } else if value < 0.0 {
         -1.0
@@ -1266,11 +1265,12 @@ fn sign_float4(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// `sign(float8)`.
+///
+/// As with the float4 overload, `NaN` compares neither greater nor less than
+/// zero and therefore returns zero, matching PostgreSQL's `dsign`.
 fn sign_float8(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = float8_arg(args, 0)?;
-    let result = if value.is_nan() {
-        f64::NAN
-    } else if value > 0.0 {
+    let result = if value > 0.0 {
         1.0
     } else if value < 0.0 {
         -1.0

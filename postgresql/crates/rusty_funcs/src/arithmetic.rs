@@ -1356,7 +1356,7 @@ fn numeric_inc(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `numeric_div_trunc(numeric, numeric)`, truncating the quotient to an
 /// integer.
-fn numeric_div_trunc(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn numeric_div_trunc(args: &[Datum]) -> Result<Datum, FuncError> {
     let left = numeric_arg(args, 0)?;
     let right = numeric_arg(args, 1)?;
     if left.is_nan() || right.is_nan() {
