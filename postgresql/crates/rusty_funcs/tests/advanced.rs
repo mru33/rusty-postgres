@@ -1042,6 +1042,40 @@ fn date_trunc_truncates_timestamps() {
 }
 
 #[test]
+fn date_trunc_bc_decade_century_millennium() {
+    let registry = Registry::bootstrap();
+    let ts = |y, m, d, hh, mm, ss| {
+        Datum::Timestamp(
+            Timestamp::from_date_time(
+                Date::from_ymd(y, m, d).unwrap(),
+                rusty_types::datetime::Time::from_hms_micro(hh, mm, ss, 0).unwrap(),
+            )
+            .unwrap(),
+        )
+    };
+    assert_eq!(
+        call(&registry, "date_trunc", &[text("decade"), ts(-1, 1, 15, 12, 0, 0)]),
+        ts(-1, 1, 1, 0, 0, 0)
+    );
+    assert_eq!(
+        call(&registry, "date_trunc", &[text("decade"), ts(-10, 6, 15, 0, 0, 0)]),
+        ts(-11, 1, 1, 0, 0, 0)
+    );
+    assert_eq!(
+        call(&registry, "date_trunc", &[text("century"), ts(-1, 1, 15, 0, 0, 0)]),
+        ts(-100, 1, 1, 0, 0, 0)
+    );
+    assert_eq!(
+        call(&registry, "date_trunc", &[text("century"), ts(-101, 1, 15, 0, 0, 0)]),
+        ts(-200, 1, 1, 0, 0, 0)
+    );
+    assert_eq!(
+        call(&registry, "date_trunc", &[text("millennium"), ts(-1, 1, 15, 0, 0, 0)]),
+        ts(-1000, 1, 1, 0, 0, 0)
+    );
+}
+
+#[test]
 fn date_part_is_float8_while_extract_is_numeric() {
     let registry = Registry::bootstrap();
     assert_eq!(

@@ -1975,16 +1975,10 @@ fn truncate_timestamp(field: &str, timestamp: Timestamp) -> Result<Timestamp, Fu
             rebuild_timestamp(checked_date(year, quarter_month as i32, 1)?, 0, 0, 0, 0)
         }
         "year" => rebuild_timestamp(checked_date(year, 1, 1)?, 0, 0, 0, 0),
-        "decade" => rebuild_timestamp(checked_date(year.div_euclid(10) * 10, 1, 1)?, 0, 0, 0, 0),
-        "century" => rebuild_timestamp(
-            checked_date((year - 1).div_euclid(100) * 100 + 1, 1, 1)?,
-            0,
-            0,
-            0,
-            0,
-        ),
+        "decade" => rebuild_timestamp(checked_date(trunc_year(year, 10), 1, 1)?, 0, 0, 0, 0),
+        "century" => rebuild_timestamp(checked_date(trunc_year(year, 100), 1, 1)?, 0, 0, 0, 0),
         "millennium" => rebuild_timestamp(
-            checked_date((year - 1).div_euclid(1000) * 1000 + 1, 1, 1)?,
+            checked_date(trunc_year(year, 1000), 1, 1)?,
             0,
             0,
             0,
@@ -1993,6 +1987,24 @@ fn truncate_timestamp(field: &str, timestamp: Timestamp) -> Result<Timestamp, Fu
         _ => Err(FuncError::InvalidArgument(format!(
             "unit \"{field}\" not recognized for type timestamp without time zone"
         ))),
+    }
+}
+
+fn trunc_year(year: i32, magnitude: i32) -> i32 {
+    if year > 0 {
+        if magnitude == 10 {
+            (year / 10) * 10
+        } else {
+            ((year - 1) / magnitude) * magnitude + 1
+        }
+    } else {
+        let b = -year;
+        let start_b = if magnitude == 10 {
+            if b == 1 { 1 } else { ((b - 2) / 10) * 10 + 11 }
+        } else {
+            ((b - 1) / magnitude) * magnitude + magnitude
+        };
+        -start_b
     }
 }
 
