@@ -13,7 +13,7 @@ A PostgreSQL-compatible database server written from scratch in Rust (`std` only
 | Modeled SQL statement types | 95 (AST model used by this repo) | 95 handled (includes internal parse-error placeholder) | **100.0%** |
 | Wire protocol | libpq v3 | Simple + extended protocol; `psql` works for covered flows | Partial/working for covered cases |
 | Behavioral compatibility (curated harness) | Reference behavior | 23/23 pass, 0 fail, 0 skip (`scripts/behavioral_parity.py`) | Small curated smoke set |
-| Performance (release build, local microbench) | Reference baseline | PK point selects ~0.9-1.2x, scalar aggregate ~1.6-1.8x, join aggregate ~1.8-2x, update ~2.3x PostgreSQL; insert ~5-8x and delete ~14-16x slower on the 200-row microbench (see numbers below) | **Not performance-parity** |
+| Performance (release build, local microbench) | Reference baseline | PK point selects ~0.9-1.2x, scalar aggregate ~1.6-1.8x, join aggregate ~1.4-2x, update ~2.3-2.5x PostgreSQL; insert ~5-8x and delete ~14-16x slower on the 200-row microbench (see numbers below) | **Not performance-parity** |
 | Server e2e tests | PG regression suite (not count-comparable) | 795 Rust e2e tests (including 72 utility/DDL tests) | Project test coverage indicator |
 
 **Important:** name-surface parity is not semantic parity. Many internal/support/opclass/handler functions are registered with correct signatures and safe behavior; user-visible behavior is only proven where covered by tests.
@@ -101,18 +101,18 @@ python3 scripts/perf_compare.py --mode both --rows 200 --point-selects 50 \
 docker rm -f rp-pg16
 ```
 
-Latest reference run (2026-12-30, same host/harness, ephemeral Docker `postgres:16-alpine`, 200 rows / 50 point selects, **release** rusty build at `d6ee43a`):
+Latest reference run (2026-12-30, same host/harness, ephemeral Docker `postgres:16-alpine`, 200 rows / 50 point selects, **release** rusty build at `57db2b8`):
 
 | Workload | PostgreSQL (docker, 16-alpine) | rusty-postgres (release) | Gap |
 |---|---:|---:|---:|
-| Insert batch (200 rows) | 2.14 ms (93,654 rows/s) | 10.13 ms (19,734 rows/s) | rusty 4.75x slower |
-| Point selects by PK (50) | 0.35 ms avg (2,892 q/s) | 0.32 ms avg (3,077 q/s) | **rusty 0.94x (faster)** |
-| Seq scan aggregate (200 rows) | 0.35 ms avg (2,832 q/s) | 0.62 ms avg (1,604 q/s) | rusty 1.77x slower |
-| Join aggregate (200 rows) | 0.36 ms avg (2,782 q/s) | 0.65 ms avg (1,543 q/s) | rusty 1.80x slower |
-| Update (PK range) | 1.20 ms avg (833 q/s) | 2.72 ms avg (368 q/s) | rusty 2.27x slower |
-| Delete (200 rows) | 1.12 ms (177,793 rows/s) | 15.71 ms (12,732 rows/s) | rusty 14.0x slower |
+| Insert batch (200 rows) | 2.20 ms (90,796 rows/s) | 12.45 ms (16,067 rows/s) | rusty 5.65x slower |
+| Point selects by PK (50) | 0.36 ms avg (2,791 q/s) | 0.39 ms avg (2,539 q/s) | rusty 1.10x slower |
+| Seq scan aggregate (200 rows) | 0.39 ms avg (2,560 q/s) | 0.64 ms avg (1,554 q/s) | rusty 1.65x slower |
+| Join aggregate (200 rows) | 0.50 ms avg (1,980 q/s) | 0.72 ms avg (1,396 q/s) | rusty 1.42x slower |
+| Update (PK range) | 1.33 ms avg (753 q/s) | 3.31 ms avg (302 q/s) | rusty 2.50x slower |
+| Delete (200 rows) | 1.18 ms (169,237 rows/s) | 16.43 ms (12,172 rows/s) | rusty 13.9x slower |
 
-Across same-host runs reads are stable (point 0.9-1.2x, aggregate 1.6-1.8x, join ~1.8-2x, update ~2.3-4.6x depending on fast-path coverage); insert/delete ratios move with noisy PostgreSQL container timings. Quiet rusty-only `perf_bench.py` runs measured point selects 0.35-0.41 ms (~2,500-3,000 q/s), scalar aggregate 0.54-0.63 ms, join 0.65-0.95 ms and insert 10-21 ms.
+Across same-host runs reads are stable (point 0.9-1.2x, aggregate 1.6-1.8x, join ~1.4-2x, update ~2.3-4.6x depending on fast-path coverage); insert/delete ratios move with noisy PostgreSQL container timings. Quiet rusty-only `perf_bench.py` runs measured point selects 0.35-0.41 ms (~2,500-3,000 q/s), scalar aggregate 0.54-0.64 ms, join 0.65-0.95 ms and insert 10-21 ms.
 
 The read/aggregate improvement came from:
 
