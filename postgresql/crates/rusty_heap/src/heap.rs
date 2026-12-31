@@ -38,8 +38,8 @@ use rusty_wal::{Lsn, PAGE_IMAGE_RMID, PageImage, WalConfig, WalWriter};
 use crate::error::HeapError;
 use crate::fsm::FreeSpaceMap;
 use crate::page::{
-    init_page, prune_page_preserving_indexes, redirect_chain, resolve_item, set_item_id,
-    set_redirect, with_item_mut,
+    init_page, prune_page_preserving_indexes, redirect_chain, resolve_item, resolve_item_id,
+    set_item_id, set_redirect, with_item_mut,
 };
 use crate::store::{PageCompression, PageStore, fork_path};
 use crate::toast::{ToastRelation, ToastStats};
@@ -1299,8 +1299,7 @@ impl HeapTable {
         let needed_new = encoded.len() + ItemId::SIZE;
 
         let hot = self.modify_main(tid.block, |page| {
-            let old_index = resolve_item(page, usize::from(tid.offset))?;
-            let old_id = page.item_id(old_index)?;
+            let (old_index, old_id) = resolve_item_id(page, usize::from(tid.offset))?;
             if old_id.is_unused() {
                 return Err(HeapError::Corrupt(format!(
                     "update target {tid} is an unused line pointer"
@@ -1354,6 +1353,11 @@ impl HeapTable {
                 }
             }
             set_redirect(page, old_index, new_index, Some(history_index))?;
+            let flags = page.flags();
+            let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
+            if was_visible {
+                page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+            }
             let record = HeapRecord::update_hot(
                 tid.block,
                 u16::try_from(old_index).map_err(|_| HeapError::TooLarge)?,
@@ -1363,11 +1367,6 @@ impl HeapTable {
                 cid.as_u32(),
                 encoded.clone(),
             );
-            let flags = page.flags();
-            let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
-            if was_visible {
-                page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
-            }
             self.log_heap_record_with_page_image(&record, tid.block, page, xmax)?;
             Ok(Some((
                 new_index,
@@ -1402,6 +1401,11 @@ impl HeapTable {
                 header.mark_updated(xmax, cid);
                 overwrite_header(bytes, &header)
             })?;
+            let flags = page.flags();
+            let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
+            if was_visible {
+                page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+            }
             let record = HeapRecord::mark_updated(
                 tid.block,
                 u16::try_from(old_index).map_err(|_| HeapError::TooLarge)?,
@@ -1409,11 +1413,6 @@ impl HeapTable {
                 xmax.as_u32(),
                 cid.as_u32(),
             );
-            let flags = page.flags();
-            let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
-            if was_visible {
-                page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
-            }
             self.log_heap_record_with_page_image(&record, tid.block, page, xmax)?;
             Ok((was_visible, old_index))
         })?;
@@ -1581,10 +1580,15 @@ impl HeapTable {
     /// for storage or WAL failures.
     pub fn delete(&self, tid: Tid, xmax: TransactionId, cid: CommandId) -> Result<bool, HeapError> {
         let changed = self.modify_main(tid.block, |page| {
-            let index = resolve_item(page, usize::from(tid.offset))?;
-            let id = page.item_id(index)?;
+            let (index, id) = resolve_item_id(page, usize::from(tid.offset))?;
             if id.is_unused() {
                 return Ok((false, false));
+            }
+            if id.flags() != LP_NORMAL && id.flags() != LP_DEAD {
+                return Err(HeapError::Corrupt(format!(
+                    "delete target {tid} has flags {} and no tuple payload",
+                    id.flags()
+                )));
             }
             let offset = usize::from(id.offset());
             let length = usize::from(id.length());
@@ -2821,7 +2825,8 @@ impl HeapTable {
         let lsn = writer.append(record.xid, HEAP_RMID, record.info(), &payload)?;
         page.set_lsn(lsn.as_u64());
 
-        if lock(&self.page_images).contains(&block) {
+        let mut page_images = lock(&self.page_images);
+        if page_images.contains(&block) {
             return Ok(());
         }
         let image_bytes = if self.checksums() {
@@ -2836,7 +2841,7 @@ impl HeapTable {
             page: image_bytes,
         };
         writer.append(xid.as_u32(), PAGE_IMAGE_RMID, 0, &image.encode())?;
-        lock(&self.page_images).insert(block);
+        page_images.insert(block);
         Ok(())
     }
 
@@ -2865,7 +2870,8 @@ impl HeapTable {
         let Some(writer) = wal.as_mut() else {
             return Ok(());
         };
-        if !force && lock(&self.page_images).contains(&block) {
+        let mut page_images = lock(&self.page_images);
+        if !force && page_images.contains(&block) {
             return Ok(());
         }
         let image_bytes = if self.checksums() {
@@ -2880,7 +2886,7 @@ impl HeapTable {
             page: image_bytes,
         };
         writer.append(xid.as_u32(), PAGE_IMAGE_RMID, 0, &image.encode())?;
-        lock(&self.page_images).insert(block);
+        page_images.insert(block);
         Ok(())
     }
 
