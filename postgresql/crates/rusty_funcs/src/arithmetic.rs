@@ -607,7 +607,7 @@ fn int2mod(args: &[Datum]) -> Result<Datum, FuncError> {
     if right == 0 {
         return Err(FuncError::DivisionByZero);
     }
-    let result = left.checked_rem(right).ok_or(FuncError::SmallintOverflow)?;
+    let result = if right == -1 { 0 } else { left % right };
     Ok(Datum::Int2(result))
 }
 
@@ -661,7 +661,7 @@ fn int4mod(args: &[Datum]) -> Result<Datum, FuncError> {
     if right == 0 {
         return Err(FuncError::DivisionByZero);
     }
-    let result = left.checked_rem(right).ok_or(FuncError::Overflow)?;
+    let result = if right == -1 { 0 } else { left % right };
     Ok(Datum::Int4(result))
 }
 
@@ -715,7 +715,7 @@ fn int8mod(args: &[Datum]) -> Result<Datum, FuncError> {
     if right == 0 {
         return Err(FuncError::DivisionByZero);
     }
-    let result = left.checked_rem(right).ok_or(FuncError::BigintOverflow)?;
+    let result = if right == -1 { 0 } else { left % right };
     Ok(Datum::Int8(result))
 }
 
