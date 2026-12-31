@@ -4871,20 +4871,24 @@ impl HeapStore {
         oid: Oid,
         raw_tid: u64,
         row: &[Datum],
+        index_oids: &[u32],
     ) -> Result<(), DbError> {
         let xid = self.xid;
         let command_id = self.command_id;
         let tid = Tid::new((raw_tid >> 16) as u32, (raw_tid & 0xffff) as u16);
-        let table = ensure_storage(&mut self.relations, &self.data_dir, oid, AccessMethod::Heap)?;
-        let TableStorage::Heap(table) = table else {
+        let Some(TableStorage::Heap(table)) = self.relations.get_mut(&oid.value()) else {
             return Err(wrong_storage());
         };
-        let heap_anchors: Vec<u64> = table
-            .index_anchor_tids(tid)
-            .map_err(heap_error)?
-            .into_iter()
-            .map(encode_heap_tid)
-            .collect();
+        let heap_anchors: Vec<u64> = if index_oids.is_empty() {
+            Vec::new()
+        } else {
+            table
+                .index_anchor_tids(tid)
+                .map_err(heap_error)?
+                .into_iter()
+                .map(encode_heap_tid)
+                .collect()
+        };
         table.delete(tid, xid, command_id).map_err(heap_error)?;
         let raw_tid = encode_heap_tid(tid);
         if self.track_undo && xid.is_normal() {
@@ -4897,7 +4901,9 @@ impl HeapStore {
                 },
             );
         }
-        self.index_remove_anchored(oid, row, &heap_anchors, raw_tid)?;
+        if !index_oids.is_empty() {
+            self.index_remove_anchored_precomputed(index_oids, row, &heap_anchors, raw_tid)?;
+        }
         self.logical_changes.push(CapturedDmlChange {
             relation_oid: oid.value(),
             old_tid: Some(raw_tid),
@@ -5120,24 +5126,32 @@ impl HeapStore {
         oid: Oid,
         raw_tid: u64,
         row: &[Datum],
+        has_virtual: bool,
+        index_oids: &[u32],
     ) -> Result<(), DbError> {
-        let mut old_row;
-        let row: &[Datum] = if self.has_virtual_generated_columns(oid) {
-            old_row = row.to_vec();
+        if has_virtual {
+            let mut old_row = row.to_vec();
             self.clear_virtual_generated_columns(oid, &mut old_row);
-            old_row.as_slice()
+            self.acquire_row_lock(
+                oid,
+                raw_tid,
+                RowLockSpec {
+                    mode: TxnLockMode::Update,
+                    wait: WaitPolicy::Block,
+                },
+            )?;
+            self.storage_delete_at_fast_heap(oid, raw_tid, &old_row, index_oids)?;
         } else {
-            row
-        };
-        self.acquire_row_lock(
-            oid,
-            raw_tid,
-            RowLockSpec {
-                mode: TxnLockMode::Update,
-                wait: WaitPolicy::Block,
-            },
-        )?;
-        self.storage_delete_at_fast_heap(oid, raw_tid, row)?;
+            self.acquire_row_lock(
+                oid,
+                raw_tid,
+                RowLockSpec {
+                    mode: TxnLockMode::Update,
+                    wait: WaitPolicy::Block,
+                },
+            )?;
+            self.storage_delete_at_fast_heap(oid, raw_tid, row, index_oids)?;
+        }
         Ok(())
     }
 
@@ -5417,6 +5431,26 @@ impl HeapStore {
                 let key = index_key(index, values)?;
                 index.delete_anchored(&key, anchor_tids, fallback_tid)?;
             }
+        }
+        Ok(())
+    }
+
+    fn index_remove_anchored_precomputed(
+        &mut self,
+        index_oids: &[u32],
+        values: &[Datum],
+        anchor_tids: &[u64],
+        fallback_tid: u64,
+    ) -> Result<(), DbError> {
+        for &index_oid in index_oids {
+            let Some(index) = self.indexes.get_mut(&index_oid) else {
+                continue;
+            };
+            if !index_row_matches(index, values)? {
+                continue;
+            }
+            let key = index_key(index, values)?;
+            index.delete_anchored(&key, anchor_tids, fallback_tid)?;
         }
         Ok(())
     }
@@ -26636,34 +26670,59 @@ impl EngineInner {
         if let Err(e) = ensure_storage(&mut store.relations, &store.data_dir, relation_oid, method) {
             return Err(e);
         }
+        let rel_oid_u32 = relation_oid.value();
+        let has_virtual = store.has_virtual_generated_columns(relation_oid);
+        let index_oids: Vec<u32> = store
+            .indexes
+            .iter()
+            .filter_map(|(oid, idx)| (idx.entry.relation == relation_oid).then_some(*oid))
+            .collect();
         let mut deleted = 0usize;
         let mut failure: Option<DbError> = None;
         for raw_tid in candidate_tids {
             let tid = Tid::new((raw_tid >> 16) as u32, (raw_tid & 0xffff) as u16);
-            let tuple = {
-                let Some(TableStorage::Heap(heap)) = store.relations.get_mut(&relation_oid.value()) else {
-                    failure = Some(wrong_storage()); break;
+            let tuple_values = {
+                let Some(TableStorage::Heap(heap)) = store.relations.get_mut(&rel_oid_u32) else {
+                    failure = Some(wrong_storage());
+                    break;
                 };
                 match heap.fetch_visible(tid, snapshot, &store.clog, xid) {
-                    Ok(v) => v,
-                    Err(e) => { failure = Some(heap_error(e)); break; }
+                    Ok(Some(tuple)) => tuple.values,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        failure = Some(heap_error(e));
+                        break;
+                    }
                 }
             };
-            let Some(tuple) = tuple else { continue; };
-            let Some(actual) = tuple.values.get(where_pos) else { continue; };
+            let Some(actual) = tuple_values.get(where_pos) else {
+                continue;
+            };
             let Some(matches) = fast_dml_compare(actual, spec.where_clause.op, &key_datum) else {
-                failure = Some(DbError::new(sqlstate::INTERNAL_ERROR, "fast DML compare failed"));
+                failure = Some(DbError::new(
+                    sqlstate::INTERNAL_ERROR,
+                    "fast DML compare failed",
+                ));
                 break;
             };
             if !matches {
                 continue;
             }
-            match store.apply_delete_at_fast_safe(relation_oid, raw_tid, &tuple.values) {
+            match store.apply_delete_at_fast_safe(
+                relation_oid,
+                raw_tid,
+                &tuple_values,
+                has_virtual,
+                &index_oids,
+            ) {
                 Ok(()) => {
                     deleted += 1;
                     *command_counter = command_counter.saturating_add(1);
                 }
-                Err(e) => { failure = Some(e); break; }
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
             }
         }
         if deleted > 0 {
