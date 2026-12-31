@@ -329,6 +329,26 @@ pub(crate) fn decode_leaf_posting(payload: &[u8]) -> Result<LeafPosting, IndexEr
     })
 }
 
+/// Returns the key stored in leaf posting item `index`.
+pub(crate) fn leaf_key(page: &Page, index: usize) -> Result<&[u8], IndexError> {
+    let payload = page
+        .get_item(index)
+        .map_err(|err| IndexError::Corrupt(format!("posting item {index}: {err}")))?;
+    if payload.len() < 6 {
+        return Err(IndexError::Corrupt(
+            "posting item is shorter than six bytes".into(),
+        ));
+    }
+    let key_len = usize::from(u16::from_le_bytes([payload[0], payload[1]]));
+    let end = 2 + key_len;
+    if end > payload.len() {
+        return Err(IndexError::Corrupt(
+            "posting item key overruns its payload".into(),
+        ));
+    }
+    Ok(&payload[2..end])
+}
+
 /// Reads every deduplicated leaf item from `page`.
 pub(crate) fn read_leaf_postings(page: &Page) -> Result<Vec<LeafPosting>, IndexError> {
     let mut postings = Vec::with_capacity(page.item_count());
