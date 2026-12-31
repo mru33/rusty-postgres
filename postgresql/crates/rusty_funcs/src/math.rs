@@ -711,7 +711,7 @@ fn gcd_int8(args: &[Datum]) -> Result<Datum, FuncError> {
     let result = gcd_u64(left.unsigned_abs(), right.unsigned_abs());
     i64::try_from(result)
         .map(Datum::Int8)
-        .map_err(|_| FuncError::Overflow)
+        .map_err(|_| FuncError::BigintOverflow)
 }
 
 /// `lcm(int2, int2)`.
@@ -747,12 +747,12 @@ fn lcm_i64(left: i64, right: i64) -> Result<i64, FuncError> {
         return Ok(0);
     }
     let gcd = gcd_u64(left.unsigned_abs(), right.unsigned_abs());
-    let gcd = i64::try_from(gcd).map_err(|_| FuncError::Overflow)?;
+    let gcd = i64::try_from(gcd).map_err(|_| FuncError::BigintOverflow)?;
     (left / gcd)
         .checked_mul(right)
-        .ok_or(FuncError::Overflow)?
+        .ok_or(FuncError::BigintOverflow)?
         .checked_abs()
-        .ok_or(FuncError::Overflow)
+        .ok_or(FuncError::BigintOverflow)
 }
 
 /// `factorial(int4)`.
@@ -2617,5 +2617,19 @@ mod tests {
         let err = radians(&[Datum::Float8(5e-324)]).expect_err("radians underflow");
         assert_eq!(err.sqlstate(), "22003");
         assert_eq!(err.to_string(), "value out of range: underflow");
+    }
+
+    #[test]
+    fn gcd_int8_min_overflow_reports_bigint_out_of_range() {
+        let err = super::gcd_int8(&[Datum::Int8(i64::MIN), Datum::Int8(0)]).expect_err("gcd overflow");
+        assert_eq!(err.sqlstate(), "22003");
+        assert_eq!(err.to_string(), "bigint out of range");
+    }
+
+    #[test]
+    fn lcm_int8_min_overflow_reports_bigint_out_of_range() {
+        let err = super::lcm_int8(&[Datum::Int8(i64::MIN), Datum::Int8(1)]).expect_err("lcm overflow");
+        assert_eq!(err.sqlstate(), "22003");
+        assert_eq!(err.to_string(), "bigint out of range");
     }
 }
