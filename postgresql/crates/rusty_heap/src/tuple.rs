@@ -564,14 +564,24 @@ pub fn encode_tuple_with_checksums(
     )
     .ok_or(HeapError::TooLarge)?;
 
-    let mut bitmap = vec![0u8; bitmap_len];
-    let mut descriptors: Vec<(u32, u32)> = Vec::with_capacity(values.len());
-    let mut value_bytes: Vec<u8> = Vec::new();
+    let mut bytes = Vec::with_capacity(values_start.saturating_add(values.len().saturating_mul(16)));
+    bytes.resize(values_start, 0);
+    bytes[MAGIC_OFFSET..MAGIC_OFFSET + 2].copy_from_slice(&TUPLE_MAGIC.to_le_bytes());
+    bytes[VERSION_OFFSET] = TUPLE_VERSION;
+    bytes[FLAGS_OFFSET] = if attribute_checksums {
+        TUPLE_FLAG_ATTRIBUTE_CHECKSUMS
+    } else {
+        0
+    };
+    overwrite_header(&mut bytes, header)?;
+    bytes[CTID_BLOCK_OFFSET..CTID_BLOCK_OFFSET + 4]
+        .copy_from_slice(&INVALID_CTID_BLOCK.to_le_bytes());
+    bytes[ATTR_COUNT_OFFSET..ATTR_COUNT_OFFSET + 2].copy_from_slice(&attr_count.to_le_bytes());
 
+    let desc_base = TUPLE_HEADER_SIZE + bitmap_len;
     for (index, datum) in values.iter().enumerate() {
         if datum.is_null() {
-            bitmap[index / 8] |= 1 << (index % 8);
-            descriptors.push((OID_INVALID, 0));
+            bytes[TUPLE_HEADER_SIZE + index / 8] |= 1 << (index % 8);
             continue;
         }
         let (type_oid, payload) = encode_datum(datum)?;
@@ -590,20 +600,19 @@ pub fn encode_tuple_with_checksums(
             }
             _ => (payload, Compression::None),
         };
-        if chosen.len() > threshold {
+        let (type_oid_out, length_out) = if chosen.len() > threshold {
             let toast_id = toast.store_column(index, type_oid, &chosen, compression)?;
             let total_len = u32::try_from(chosen.len()).map_err(|_| HeapError::TooLarge)?;
-            let mut pointer = Vec::with_capacity(EXTERNAL_POINTER_SIZE);
-            pointer.extend_from_slice(&toast_id.to_le_bytes());
-            pointer.extend_from_slice(&total_len.to_le_bytes());
-            pointer.push(compression.tag());
-            pointer.resize(EXTERNAL_POINTER_SIZE, 0);
-            descriptors.push((
+            let mut pointer = [0u8; EXTERNAL_POINTER_SIZE];
+            pointer[0..8].copy_from_slice(&toast_id.to_le_bytes());
+            pointer[8..12].copy_from_slice(&total_len.to_le_bytes());
+            pointer[12] = compression.tag();
+            bytes.extend_from_slice(&pointer);
+            (
                 type_oid,
                 EXTERNAL_LENGTH_FLAG
                     | u32::try_from(EXTERNAL_POINTER_SIZE).map_err(|_| HeapError::TooLarge)?,
-            ));
-            value_bytes.extend_from_slice(&pointer);
+            )
         } else {
             let len = u32::try_from(chosen.len()).map_err(|_| HeapError::TooLarge)?;
             let flag = if compression == Compression::None {
@@ -611,46 +620,29 @@ pub fn encode_tuple_with_checksums(
             } else {
                 COMPRESSED_LENGTH_FLAG
             };
-            descriptors.push((type_oid, flag | len));
-            value_bytes.extend_from_slice(&chosen);
-        }
+            bytes.extend_from_slice(&chosen);
+            (type_oid, flag | len)
+        };
         if let Some(checksum) = attribute_checksum {
-            value_bytes.extend_from_slice(&checksum.to_le_bytes());
+            bytes.extend_from_slice(&checksum.to_le_bytes());
         }
-        let aligned = align_up(value_bytes.len()).ok_or(HeapError::TooLarge)?;
-        value_bytes.resize(aligned, 0);
+        let aligned = align_up(bytes.len()).ok_or(HeapError::TooLarge)?;
+        bytes.resize(aligned, 0);
+
+        let offset = desc_base + index * DESCRIPTOR_SIZE;
+        bytes[offset..offset + 4].copy_from_slice(&type_oid_out.to_le_bytes());
+        bytes[offset + 4..offset + 8].copy_from_slice(&length_out.to_le_bytes());
     }
 
-    let total = values_start
-        .checked_add(value_bytes.len())
-        .ok_or(HeapError::TooLarge)?;
+    let total = bytes.len();
     if total > MAX_TUPLE_SIZE {
         return Err(HeapError::TooLarge);
     }
-    let mut bytes = vec![0u8; values_start];
-    bytes[MAGIC_OFFSET..MAGIC_OFFSET + 2].copy_from_slice(&TUPLE_MAGIC.to_le_bytes());
-    bytes[VERSION_OFFSET] = TUPLE_VERSION;
-    bytes[FLAGS_OFFSET] = if attribute_checksums {
-        TUPLE_FLAG_ATTRIBUTE_CHECKSUMS
-    } else {
-        0
-    };
     bytes[TOTAL_LEN_OFFSET..TOTAL_LEN_OFFSET + 4].copy_from_slice(
         &u32::try_from(total)
             .map_err(|_| HeapError::TooLarge)?
             .to_le_bytes(),
     );
-    overwrite_header(&mut bytes, header)?;
-    bytes[CTID_BLOCK_OFFSET..CTID_BLOCK_OFFSET + 4]
-        .copy_from_slice(&INVALID_CTID_BLOCK.to_le_bytes());
-    bytes[ATTR_COUNT_OFFSET..ATTR_COUNT_OFFSET + 2].copy_from_slice(&attr_count.to_le_bytes());
-    bytes[TUPLE_HEADER_SIZE..TUPLE_HEADER_SIZE + bitmap_len].copy_from_slice(&bitmap);
-    for (index, (type_oid, length)) in descriptors.iter().enumerate() {
-        let offset = TUPLE_HEADER_SIZE + bitmap_len + index * DESCRIPTOR_SIZE;
-        bytes[offset..offset + 4].copy_from_slice(&type_oid.to_le_bytes());
-        bytes[offset + 4..offset + 8].copy_from_slice(&length.to_le_bytes());
-    }
-    bytes.extend_from_slice(&value_bytes);
     Ok(bytes)
 }
 

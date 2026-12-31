@@ -526,6 +526,7 @@ pub struct HeapTable {
     /// WAL generation, so later tuple changes log delta records only.
     page_images: Mutex<HashSet<u32>>,
     index: Mutex<Option<Box<dyn IndexMaintenance>>>,
+    has_index: AtomicBool,
     checksums: AtomicBool,
     fillfactor: AtomicU8,
     attribute_checksums: AtomicBool,
@@ -567,6 +568,7 @@ impl HeapTable {
             wal: Mutex::new(None),
             page_images: Mutex::new(HashSet::new()),
             index: Mutex::new(None),
+            has_index: AtomicBool::new(false),
             checksums: AtomicBool::new(false),
             fillfactor: AtomicU8::new(100),
             attribute_checksums: AtomicBool::new(false),
@@ -602,6 +604,7 @@ impl HeapTable {
             wal: Mutex::new(None),
             page_images: Mutex::new(HashSet::new()),
             index: Mutex::new(None),
+            has_index: AtomicBool::new(false),
             checksums: AtomicBool::new(false),
             fillfactor: AtomicU8::new(100),
             attribute_checksums: AtomicBool::new(false),
@@ -661,7 +664,9 @@ impl HeapTable {
 
     /// Installs index maintenance callbacks, replacing the current ones.
     pub fn set_index_maintenance(&self, maintenance: Option<Box<dyn IndexMaintenance>>) {
+        let has = maintenance.is_some();
         *lock(&self.index) = maintenance;
+        self.has_index.store(has, AtomicOrdering::SeqCst);
     }
 
     /// Returns whether heap page checksums are enabled.
@@ -2769,6 +2774,9 @@ impl HeapTable {
     }
 
     fn notify_index(&self, callback: impl FnOnce(&mut dyn IndexMaintenance)) {
+        if !self.has_index.load(AtomicOrdering::Relaxed) {
+            return;
+        }
         let mut maintenance = lock(&self.index);
         if let Some(entry) = maintenance.as_mut() {
             callback(&mut **entry);
@@ -2823,13 +2831,16 @@ impl HeapTable {
         if !force && lock(&self.page_images).contains(&block) {
             return Ok(());
         }
-        let mut logged = page.clone();
-        if self.checksums() {
+        let image_bytes = if self.checksums() {
+            let mut logged = page.clone();
             logged.update_checksum();
-        }
+            logged.as_bytes().to_vec()
+        } else {
+            page.as_bytes().to_vec()
+        };
         let image = PageImage {
             block,
-            page: logged.as_bytes().to_vec(),
+            page: image_bytes,
         };
         writer.append(xid.as_u32(), PAGE_IMAGE_RMID, 0, &image.encode())?;
         lock(&self.page_images).insert(block);
