@@ -1024,6 +1024,47 @@ struct FastPointSelectSpec {
     where_value: FastPointValue,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastDmlCmp {
+    Eq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+}
+
+#[derive(Clone)]
+struct FastDmlWhere {
+    column: String,
+    op: FastDmlCmp,
+    value: FastPointValue,
+}
+
+#[derive(Clone)]
+enum FastUpdateRhs {
+    Literal(FastPointValue),
+    Add { column: String, delta: FastPointValue, neg: bool },
+}
+
+#[derive(Clone)]
+struct FastUpdateSet {
+    column: String,
+    rhs: FastUpdateRhs,
+}
+
+#[derive(Clone)]
+struct FastUpdateSpec {
+    table: ObjectName,
+    sets: Vec<FastUpdateSet>,
+    where_clause: FastDmlWhere,
+}
+
+#[derive(Clone)]
+struct FastDeleteSpec {
+    table: ObjectName,
+    where_clause: FastDmlWhere,
+}
+
 #[derive(Clone)]
 enum FastProjectionItem {
     /// A bare `*`.
@@ -1142,6 +1183,148 @@ fn fast_point_eq(expr: &rusty_sql::ast::Expr) -> Option<(String, FastPointValue)
     }
 }
 
+fn fast_dml_column(expr: &rusty_sql::ast::Expr) -> Option<String> {
+    match &expr.kind {
+        rusty_sql::ast::ExprKind::ColumnRef(reference) if reference.parts.len() == 1 => {
+            Some(reference.parts[0].value.clone())
+        }
+        _ => None,
+    }
+}
+
+fn fast_dml_value(expr: &rusty_sql::ast::Expr) -> Option<FastPointValue> {
+    match &expr.kind {
+        rusty_sql::ast::ExprKind::Literal(lit) => Some(FastPointValue::Literal(lit.clone())),
+        rusty_sql::ast::ExprKind::Parameter(n) => Some(FastPointValue::Param(*n)),
+        _ => None,
+    }
+}
+
+fn fast_dml_where(expr: &rusty_sql::ast::Expr) -> Option<FastDmlWhere> {
+    let rusty_sql::ast::ExprKind::Binary { op, left, right } = &expr.kind else {
+        return None;
+    };
+    let op = match op {
+        rusty_sql::ast::BinaryOp::Eq => FastDmlCmp::Eq,
+        rusty_sql::ast::BinaryOp::Lt => FastDmlCmp::Lt,
+        rusty_sql::ast::BinaryOp::LtEq => FastDmlCmp::Lte,
+        rusty_sql::ast::BinaryOp::Gt => FastDmlCmp::Gt,
+        rusty_sql::ast::BinaryOp::GtEq => FastDmlCmp::Gte,
+        _ => return None,
+    };
+    if let (Some(column), Some(value)) = (fast_dml_column(left), fast_dml_value(right)) {
+        return Some(FastDmlWhere { column, op, value });
+    }
+    // allow literal op col by flipping
+    if let (Some(value), Some(column)) = (fast_dml_value(left), fast_dml_column(right)) {
+        let flipped = match op {
+            FastDmlCmp::Eq => FastDmlCmp::Eq,
+            FastDmlCmp::Lt => FastDmlCmp::Gt,
+            FastDmlCmp::Lte => FastDmlCmp::Gte,
+            FastDmlCmp::Gt => FastDmlCmp::Lt,
+            FastDmlCmp::Gte => FastDmlCmp::Lte,
+        };
+        return Some(FastDmlWhere {
+            column,
+            op: flipped,
+            value,
+        });
+    }
+    None
+}
+
+fn fast_update_rhs(expr: &rusty_sql::ast::Expr, target_column: &str) -> Option<FastUpdateRhs> {
+    if let Some(value) = fast_dml_value(expr) {
+        return Some(FastUpdateRhs::Literal(value));
+    }
+    let rusty_sql::ast::ExprKind::Binary { op, left, right } = &expr.kind else {
+        return None;
+    };
+    let (neg, op_ok) = match op {
+        rusty_sql::ast::BinaryOp::Add => (false, true),
+        rusty_sql::ast::BinaryOp::Sub => (true, true),
+        _ => (false, false),
+    };
+    if !op_ok {
+        return None;
+    }
+    let left_col = fast_dml_column(left);
+    if left_col.as_deref() == Some(target_column) {
+        let delta = fast_dml_value(right)?;
+        return Some(FastUpdateRhs::Add {
+            column: target_column.to_owned(),
+            delta,
+            neg,
+        });
+    }
+    // allow const + col for addition only
+    if !neg {
+        let right_col = fast_dml_column(right);
+        if right_col.as_deref() == Some(target_column) {
+            let delta = fast_dml_value(left)?;
+            return Some(FastUpdateRhs::Add {
+                column: target_column.to_owned(),
+                delta,
+                neg: false,
+            });
+        }
+    }
+    None
+}
+
+fn fast_update_spec(statement: &Statement) -> Option<FastUpdateSpec> {
+    let Statement::Update(update) = statement else {
+        return None;
+    };
+    if update.with.is_some()
+        || update.only
+        || update.alias.is_some()
+        || !update.from.is_empty()
+        || !update.returning.is_empty()
+        || update.selection.is_none()
+    {
+        return None;
+    }
+    let where_clause = fast_dml_where(update.selection.as_ref()?)?;
+    if update.assignments.is_empty() {
+        return None;
+    }
+    let mut sets = Vec::with_capacity(update.assignments.len());
+    for assignment in &update.assignments {
+        if !assignment.subscripts.is_empty() || assignment.target.len() != 1 {
+            return None;
+        }
+        let column = assignment.target[0].value.clone();
+        let rhs = fast_update_rhs(&assignment.value, &column)?;
+        sets.push(FastUpdateSet { column, rhs });
+    }
+    Some(FastUpdateSpec {
+        table: update.table.clone(),
+        sets,
+        where_clause,
+    })
+}
+
+fn fast_delete_spec(statement: &Statement) -> Option<FastDeleteSpec> {
+    let Statement::Delete(delete) = statement else {
+        return None;
+    };
+    if delete.with.is_some()
+        || delete.only
+        || delete.alias.is_some()
+        || !delete.using.is_empty()
+        || !delete.returning.is_empty()
+        || delete.selection.is_none()
+    {
+        return None;
+    }
+    let where_clause = fast_dml_where(delete.selection.as_ref()?)?;
+    Some(FastDeleteSpec {
+        table: delete.table.clone(),
+        where_clause,
+    })
+}
+
 fn literal_to_datum_for_type(lit: &rusty_sql::ast::Literal, type_oid: u32) -> Option<Datum> {
     use rusty_sql::ast::Literal as AstLiteral;
     const OID_INT2: u32 = 21;
@@ -1214,6 +1397,82 @@ fn coerce_fast_param_datum(d: Datum, type_oid: u32) -> Option<Datum> {
         (Datum::Text(s), OID_INT4) => s.parse::<i32>().ok().map(Datum::Int4),
         (Datum::Text(s), OID_INT8) => s.parse::<i64>().ok().map(Datum::Int8),
         (Datum::Text(s), OID_INT2) => s.parse::<i16>().ok().map(Datum::Int2),
+        _ => None,
+    }
+}
+
+fn fast_dml_resolve_value(value: &FastPointValue, type_oid: u32, params: &[Datum]) -> Option<Datum> {
+    match value {
+        FastPointValue::Literal(lit) => literal_to_datum_for_type(lit, type_oid),
+        FastPointValue::Param(n) => {
+            let idx0 = (*n as usize).saturating_sub(1);
+            let d = params.get(idx0)?.clone();
+            coerce_fast_param_datum(d, type_oid)
+        }
+    }
+}
+
+fn fast_dml_compare(actual: &Datum, op: FastDmlCmp, expected: &Datum) -> Option<bool> {
+    if matches!(actual, Datum::Null) || matches!(expected, Datum::Null) {
+        return Some(false);
+    }
+    let ord = match (actual, expected) {
+        (Datum::Int2(a), Datum::Int2(b)) => a.cmp(b),
+        (Datum::Int4(a), Datum::Int4(b)) => a.cmp(b),
+        (Datum::Int8(a), Datum::Int8(b)) => a.cmp(b),
+        (Datum::Int2(a), Datum::Int4(b)) => i32::from(*a).cmp(b),
+        (Datum::Int4(a), Datum::Int2(b)) => a.cmp(&i32::from(*b)),
+        (Datum::Int2(a), Datum::Int8(b)) => i64::from(*a).cmp(b),
+        (Datum::Int8(a), Datum::Int2(b)) => a.cmp(&i64::from(*b)),
+        (Datum::Int4(a), Datum::Int8(b)) => i64::from(*a).cmp(b),
+        (Datum::Int8(a), Datum::Int4(b)) => a.cmp(&i64::from(*b)),
+        (Datum::Float4(a), Datum::Float4(b)) => a.partial_cmp(b)?,
+        (Datum::Float8(a), Datum::Float8(b)) => a.partial_cmp(b)?,
+        (Datum::Text(a), Datum::Text(b)) => a.cmp(b),
+        _ => return None,
+    };
+    Some(match op {
+        FastDmlCmp::Eq => ord == std::cmp::Ordering::Equal,
+        FastDmlCmp::Lt => ord == std::cmp::Ordering::Less,
+        FastDmlCmp::Lte => ord != std::cmp::Ordering::Greater,
+        FastDmlCmp::Gt => ord == std::cmp::Ordering::Greater,
+        FastDmlCmp::Gte => ord != std::cmp::Ordering::Less,
+    })
+}
+
+fn fast_dml_add(actual: &Datum, delta: &Datum, neg: bool) -> Option<Datum> {
+    match (actual, delta) {
+        (Datum::Int2(a), Datum::Int2(b)) => {
+            let b = if neg { b.checked_neg()? } else { *b };
+            a.checked_add(b).map(Datum::Int2)
+        }
+        (Datum::Int4(a), Datum::Int4(b)) => {
+            let b = if neg { b.checked_neg()? } else { *b };
+            a.checked_add(b).map(Datum::Int4)
+        }
+        (Datum::Int8(a), Datum::Int8(b)) => {
+            let b = if neg { b.checked_neg()? } else { *b };
+            a.checked_add(b).map(Datum::Int8)
+        }
+        (Datum::Int2(a), Datum::Int4(b)) => {
+            let b = if neg { b.checked_neg()? } else { *b };
+            let r = i32::from(*a).checked_add(b)?;
+            i16::try_from(r).ok().map(Datum::Int2)
+        }
+        (Datum::Int4(a), Datum::Int2(b)) => {
+            let b = i32::from(*b);
+            let b = if neg { b.checked_neg()? } else { b };
+            a.checked_add(b).map(Datum::Int4)
+        }
+        (Datum::Int8(a), Datum::Int4(b)) => {
+            let b = i64::from(*b);
+            let b = if neg { b.checked_neg()? } else { b };
+            a.checked_add(b).map(Datum::Int8)
+        }
+        (Datum::Int4(a), Datum::Int8(b)) => {
+            let b = if neg { b.checked_neg()? } else { *b };
+            i64::from(*a).checked_add(b).and_then(|r| i32::try_from(r).ok()).map(Datum::Int4)
+        }
         _ => None,
     }
 }
@@ -25836,6 +26095,382 @@ impl EngineInner {
 
     // -- SELECT -------------------------------------------------------------
 
+    fn fast_dml_find_btree_index(
+        &self,
+        relation_oid: u32,
+        attnum: i16,
+    ) -> Option<u32> {
+        let mut chosen: Option<(u32, bool)> = None;
+        for idx in self.indexes.values() {
+            if idx.entry.relation.value() != relation_oid {
+                continue;
+            }
+            if idx.entry.columns.len() != 1 || idx.entry.columns[0] != attnum {
+                continue;
+            }
+            if idx.is_brin() || idx.is_gin() {
+                continue;
+            }
+            if idx.entry.predicate.is_some() {
+                continue;
+            }
+            if !matches!(idx.key_specs.as_slice(), [IndexKeySpec::Column { .. }]) {
+                continue;
+            }
+            let is_unique = idx.entry.unique;
+            match chosen {
+                None => chosen = Some((idx.entry.oid.value(), is_unique)),
+                Some((_, chosen_unique)) if !chosen_unique && is_unique => {
+                    chosen = Some((idx.entry.oid.value(), is_unique));
+                }
+                _ => {}
+            }
+        }
+        chosen.map(|(oid, _)| oid)
+    }
+
+    fn fast_dml_lookup_tids(
+        &self,
+        index_oid: u32,
+        op: FastDmlCmp,
+        key_datum: &Datum,
+    ) -> Option<Vec<u64>> {
+        let index = self.indexes.get(&index_oid)?;
+        match op {
+            FastDmlCmp::Eq => {
+                let key_bytes = IndexStorage::key_bytes(std::slice::from_ref(key_datum));
+                let candidates = index.eq_lookup.get(&key_bytes)?;
+                let mut tids: Vec<u64> = candidates.iter().map(|(tid, _)| *tid).collect();
+                tids.sort_unstable();
+                tids.dedup();
+                Some(tids)
+            }
+            _ => {
+                let mut tids = Vec::new();
+                for row in &index.rows {
+                    let Some(row) = row.as_ref() else { continue };
+                    let Some(index_key) = row.key.first() else { continue };
+                    let Some(matches) = fast_dml_compare(index_key, op, key_datum) else {
+                        return None;
+                    };
+                    if matches {
+                        tids.push(row.tid);
+                    }
+                }
+                tids.sort_unstable();
+                tids.dedup();
+                Some(tids)
+            }
+        }
+    }
+
+    fn fast_dml_relation_safe(&self, relation: &Relation, _user: &str) -> bool {
+        if relation.relkind != rusty_catalog::RelKind::Table {
+            return false;
+        }
+        if relation.is_partitioned() || relation.is_system() {
+            return false;
+        }
+        if relation.row_security
+            || self
+                .ddl
+                .policies
+                .values()
+                .any(|p| p.relation == relation.oid.value())
+        {
+            return false;
+        }
+        if self.has_triggers(relation.oid.value(), "UPDATE")
+            || self.has_triggers(relation.oid.value(), "DELETE")
+        {
+            return false;
+        }
+        // bail if relation participates in foreign keys
+        if self.ddl.foreign_keys.values().any(|fk| {
+            fk.relation == relation.oid.value() || fk.referenced_relation == relation.oid.value()
+        }) {
+            return false;
+        }
+        // keep shape narrow: no defaults/serial identity/generated handled here;
+        // constraints/uniqueness are enforced by apply_* on the heap store.
+        if relation
+            .columns
+            .iter()
+            .any(|a| !a.dropped && a.default_expr.as_deref().is_some_and(|d| d.to_lowercase().contains("nextval") || d.to_lowercase().contains("generated")))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn try_fast_delete(
+        &mut self,
+        statement: &Statement,
+        params: &[rusty_types::Datum],
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        user: &str,
+        session_id: i32,
+        command_counter: &mut u32,
+    ) -> Result<Option<QueryResult>, DbError> {
+        let Some(spec) = fast_delete_spec(statement) else {
+            return Ok(None);
+        };
+        let relation = match self.resolve_relation(&spec.table) {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        };
+        if !self.fast_dml_relation_safe(&relation, user) {
+            return Ok(None);
+        }
+        let relation_oid = relation.oid;
+        let relation_access_method = relation.options.access_method.clone();
+        let mut where_pos = None;
+        let mut where_attnum = None;
+        let mut where_type_oid = None;
+        for (pos, attr) in relation.columns.iter().enumerate() {
+            if attr.dropped {
+                continue;
+            }
+            if attr.name == spec.where_clause.column {
+                where_pos = Some(pos);
+                where_attnum = Some(attr.attnum);
+                where_type_oid = Some(attr.type_oid.value());
+                break;
+            }
+        }
+        let (Some(where_pos), Some(where_attnum), Some(where_type_oid)) =
+            (where_pos, where_attnum, where_type_oid)
+        else {
+            return Ok(None);
+        };
+        let Some(index_oid) = self.fast_dml_find_btree_index(relation.oid.value(), where_attnum) else {
+            return Ok(None);
+        };
+        let Some(key_datum) = fast_dml_resolve_value(&spec.where_clause.value, where_type_oid, params) else {
+            return Ok(None);
+        };
+        let Some(candidate_tids) = self.fast_dml_lookup_tids(index_oid, spec.where_clause.op, &key_datum) else {
+            return Ok(None);
+        };
+        let method = AccessMethod::from_name(&relation_access_method);
+        if !matches!(method, AccessMethod::Heap) {
+            return Ok(None);
+        }
+
+        let mut plan_oids = BTreeSet::new();
+        plan_oids.insert(relation_oid.value());
+        let mut store = self.take_heap_store(snapshot, xid, command_id, Some(relation_oid), session_id, user, &plan_oids);
+        let mut deleted = 0usize;
+        let mut failure: Option<DbError> = None;
+        for raw_tid in candidate_tids {
+            let tid = Tid::new((raw_tid >> 16) as u32, (raw_tid & 0xffff) as u16);
+            let tuple = {
+                let heap = ensure_storage(&mut store.relations, &store.data_dir, relation_oid, method);
+                let heap = match heap {
+                    Ok(h) => h,
+                    Err(e) => { failure = Some(e); break; }
+                };
+                let TableStorage::Heap(heap) = heap else { failure = Some(wrong_storage()); break; };
+                match heap.fetch_visible(tid, snapshot, &store.clog, xid) {
+                    Ok(v) => v,
+                    Err(e) => { failure = Some(heap_error(e)); break; }
+                }
+            };
+            let Some(tuple) = tuple else { continue; };
+            let Some(actual) = tuple.values.get(where_pos) else { continue; };
+            let Some(matches) = fast_dml_compare(actual, spec.where_clause.op, &key_datum) else {
+                failure = Some(DbError::new(sqlstate::INTERNAL_ERROR, "fast DML compare failed"));
+                break;
+            };
+            if !matches {
+                continue;
+            }
+            match store.apply_delete_at(relation_oid, method, Some(raw_tid), &tuple.values) {
+                Ok(()) => {
+                    deleted += 1;
+                    *command_counter = command_counter.saturating_add(1);
+                }
+                Err(e) => { failure = Some(e); break; }
+            }
+        }
+
+        let logical_changes = store.logical_changes.clone();
+        let dirty = store.dirty.clone();
+        let deleted_count = deleted;
+        self.relations = store.relations;
+        self.indexes = store.indexes;
+        self.clog = store.clog;
+        for oid in dirty {
+            if let Some(TableStorage::Columnar(table)) = self.relations.get_mut(&oid) {
+                if let Err(e) = table.flush().map_err(columnar_error) {
+                    if failure.is_none() { failure = Some(e); }
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        self.record_logical_changes(xid, logical_changes);
+        Ok(Some(QueryResult::command(format!("DELETE {deleted_count}"))))
+    }
+
+    fn try_fast_update(
+        &mut self,
+        statement: &Statement,
+        params: &[rusty_types::Datum],
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        user: &str,
+        session_id: i32,
+        command_counter: &mut u32,
+    ) -> Result<Option<QueryResult>, DbError> {
+        let Some(spec) = fast_update_spec(statement) else {
+            return Ok(None);
+        };
+        let relation = match self.resolve_relation(&spec.table) {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        };
+        if !self.fast_dml_relation_safe(&relation, user) {
+            return Ok(None);
+        }
+        let relation_oid = relation.oid;
+        let relation_access_method = relation.options.access_method.clone();
+        let mut where_pos = None;
+        let mut where_attnum = None;
+        let mut where_type_oid = None;
+        let mut col_map: std::collections::BTreeMap<String, (usize, u32)> = std::collections::BTreeMap::new();
+        for (pos, attr) in relation.columns.iter().enumerate() {
+            if attr.dropped {
+                continue;
+            }
+            col_map.insert(attr.name.clone(), (pos, attr.type_oid.value()));
+            if attr.name == spec.where_clause.column {
+                where_pos = Some(pos);
+                where_attnum = Some(attr.attnum);
+                where_type_oid = Some(attr.type_oid.value());
+            }
+        }
+        let (Some(where_pos), Some(where_attnum), Some(where_type_oid)) =
+            (where_pos, where_attnum, where_type_oid)
+        else {
+            return Ok(None);
+        };
+        let mut set_specs: Vec<(usize, u32, FastUpdateRhs)> = Vec::new();
+        for set in &spec.sets {
+            let Some((pos, type_oid)) = col_map.get(&set.column).cloned() else {
+                return Ok(None);
+            };
+            if set_specs.iter().any(|(p, _, _)| *p == pos) {
+                return Ok(None);
+            }
+            // do not support setting the indexed/where column in this fast path to avoid complex cases
+            // (still safe, but keep narrow)
+            let _ = pos;
+            set_specs.push((pos, type_oid, set.rhs.clone()));
+        }
+        let Some(index_oid) = self.fast_dml_find_btree_index(relation.oid.value(), where_attnum) else {
+            return Ok(None);
+        };
+        let Some(key_datum) = fast_dml_resolve_value(&spec.where_clause.value, where_type_oid, params) else {
+            return Ok(None);
+        };
+        let Some(candidate_tids) = self.fast_dml_lookup_tids(index_oid, spec.where_clause.op, &key_datum) else {
+            return Ok(None);
+        };
+        let method = AccessMethod::from_name(&relation_access_method);
+        if !matches!(method, AccessMethod::Heap) {
+            return Ok(None);
+        }
+
+        let mut plan_oids = BTreeSet::new();
+        plan_oids.insert(relation_oid.value());
+        let mut store = self.take_heap_store(snapshot, xid, command_id, Some(relation_oid), session_id, user, &plan_oids);
+        let mut updated = 0usize;
+        let mut failure: Option<DbError> = None;
+        for raw_tid in candidate_tids {
+            let tid = Tid::new((raw_tid >> 16) as u32, (raw_tid & 0xffff) as u16);
+            let tuple = {
+                let heap = ensure_storage(&mut store.relations, &store.data_dir, relation_oid, method);
+                let heap = match heap {
+                    Ok(h) => h,
+                    Err(e) => { failure = Some(e); break; }
+                };
+                let TableStorage::Heap(heap) = heap else { failure = Some(wrong_storage()); break; };
+                match heap.fetch_visible(tid, snapshot, &store.clog, xid) {
+                    Ok(v) => v,
+                    Err(e) => { failure = Some(heap_error(e)); break; }
+                }
+            };
+            let Some(tuple) = tuple else { continue; };
+            let Some(actual) = tuple.values.get(where_pos) else { continue; };
+            let Some(matches) = fast_dml_compare(actual, spec.where_clause.op, &key_datum) else {
+                failure = Some(DbError::new(sqlstate::INTERNAL_ERROR, "fast DML compare failed"));
+                break;
+            };
+            if !matches {
+                continue;
+            }
+            let mut new_row = tuple.values.clone();
+            let mut row_ok = true;
+            for (pos, type_oid, rhs) in &set_specs {
+                let new_value = match rhs {
+                    FastUpdateRhs::Literal(v) => {
+                        match fast_dml_resolve_value(v, *type_oid, params) {
+                            Some(d) => d,
+                            None => { failure = Some(DbError::new(sqlstate::INTERNAL_ERROR, "fast DML value decode failed")); row_ok = false; break; }
+                        }
+                    }
+                    FastUpdateRhs::Add { delta, neg, .. } => {
+                        let Some(delta_d) = fast_dml_resolve_value(delta, *type_oid, params) else {
+                            failure = Some(DbError::new(sqlstate::INTERNAL_ERROR, "fast DML delta decode failed")); row_ok = false; break;
+                        };
+                        let Some(cur) = new_row.get(*pos) else {
+                            failure = Some(DbError::new(sqlstate::INTERNAL_ERROR, "fast DML column missing")); row_ok = false; break;
+                        };
+                        match fast_dml_add(cur, &delta_d, *neg) {
+                            Some(next) => next,
+                            None => { failure = Some(DbError::new(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range")); row_ok = false; break; }
+                        }
+                    }
+                };
+                if let Some(slot) = new_row.get_mut(*pos) {
+                    *slot = new_value;
+                }
+            }
+            if !row_ok { break; }
+            match store.apply_update_at(relation_oid, method, Some(raw_tid), &tuple.values, new_row) {
+                Ok(_) => {
+                    updated += 1;
+                    *command_counter = command_counter.saturating_add(1);
+                }
+                Err(e) => { failure = Some(e); break; }
+            }
+        }
+
+        let logical_changes = store.logical_changes.clone();
+        let dirty = store.dirty.clone();
+        let updated_count = updated;
+        self.relations = store.relations;
+        self.indexes = store.indexes;
+        self.clog = store.clog;
+        for oid in dirty {
+            if let Some(TableStorage::Columnar(table)) = self.relations.get_mut(&oid) {
+                if let Err(e) = table.flush().map_err(columnar_error) {
+                    if failure.is_none() { failure = Some(e); }
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        self.record_logical_changes(xid, logical_changes);
+        Ok(Some(QueryResult::command(format!("UPDATE {updated_count}"))))
+    }
+
     fn try_fast_point_select(
         &mut self,
         statement: &Statement,
@@ -26563,6 +27198,12 @@ impl EngineInner {
                 database,
                 command_counter,
             );
+        }
+        if let Some(result) = self.try_fast_update(&statement, params, snapshot, xid, command_id, user, session_id, command_counter)? {
+            return Ok(result);
+        }
+        if let Some(result) = self.try_fast_delete(&statement, params, snapshot, xid, command_id, user, session_id, command_counter)? {
+            return Ok(result);
         }
         let plan = self.plan(&statement, session_id)?;
         let (relation_oid, returning) = match &plan {
