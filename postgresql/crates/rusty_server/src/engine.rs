@@ -7351,6 +7351,9 @@ impl EngineInner {
                 xid
             }
         };
+        // A prepared transaction must survive a crash, so its heap WAL has to
+        // be durable before the prepared-transaction record is published.
+        self.flush_heap_wal()?;
         let mut entry = PreparedEntry::new(gid, xid.as_u32(), context.isolation)
             .with_owner(context.user.clone())
             .with_database(context.database.clone());
@@ -7397,6 +7400,7 @@ impl EngineInner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .commit(xid);
         }
+        self.flush_heap_wal()?;
         self.clog
             .set_status(xid, TransactionStatus::Committed)
             .map_err(mvcc_error)?;
@@ -8144,8 +8148,27 @@ impl EngineInner {
         }
     }
 
+    /// Flushes the WAL writer of every open heap relation to its current end.
+    ///
+    /// Heap row changes append WAL records without syncing per record; the
+    /// commit path invokes this once so all records of the transaction are
+    /// durable before the commit status in `pg_xact` becomes durable and before
+    /// `COMMIT` is reported. Relations without WAL or without new records make
+    /// this a lock-and-compare no-op.
+    fn flush_heap_wal(&self) -> Result<(), DbError> {
+        for storage in self.relations.values() {
+            if let TableStorage::Heap(table) = storage {
+                table.flush_wal().map_err(heap_error)?;
+            }
+        }
+        Ok(())
+    }
+
     fn commit(&mut self, context: &TxnContext) -> Result<(), DbError> {
         self.stats.release_locks(context.backend_pid);
+        // WAL-before-commit: make every heap record appended by this
+        // transaction durable before the clog commit bit is synced.
+        self.flush_heap_wal()?;
         let commit_time = crate::stat_helpers::now_pg_micros();
         let mut logical_end = None;
         if let Some(xid) = context.xid {

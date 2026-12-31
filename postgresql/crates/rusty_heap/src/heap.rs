@@ -17,7 +17,7 @@
 //! their snapshot.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
@@ -522,6 +522,9 @@ pub struct HeapTable {
     nblocks: AtomicU32,
     toast_threshold: AtomicUsize,
     wal: Mutex<Option<WalWriter>>,
+    /// Blocks that have already contributed a full-page image to the current
+    /// WAL generation, so later tuple changes log delta records only.
+    page_images: Mutex<HashSet<u32>>,
     index: Mutex<Option<Box<dyn IndexMaintenance>>>,
     checksums: AtomicBool,
     fillfactor: AtomicU8,
@@ -562,6 +565,7 @@ impl HeapTable {
             nblocks: AtomicU32::new(0),
             toast_threshold: AtomicUsize::new(DEFAULT_TOAST_THRESHOLD),
             wal: Mutex::new(None),
+            page_images: Mutex::new(HashSet::new()),
             index: Mutex::new(None),
             checksums: AtomicBool::new(false),
             fillfactor: AtomicU8::new(100),
@@ -596,6 +600,7 @@ impl HeapTable {
             nblocks: AtomicU32::new(nblocks),
             toast_threshold: AtomicUsize::new(DEFAULT_TOAST_THRESHOLD),
             wal: Mutex::new(None),
+            page_images: Mutex::new(HashSet::new()),
             index: Mutex::new(None),
             checksums: AtomicBool::new(false),
             fillfactor: AtomicU8::new(100),
@@ -1100,18 +1105,46 @@ impl HeapTable {
     pub fn enable_wal(&self, dir: impl AsRef<Path>) -> Result<(), HeapError> {
         let writer = WalWriter::create(dir, WalConfig::default())?;
         *lock(&self.wal) = Some(writer);
+        // A fresh WAL starts a new redo horizon, so every page may image once.
+        lock(&self.page_images).clear();
         Ok(())
     }
 
     /// Stops writing WAL records.
     pub fn disable_wal(&self) {
         *lock(&self.wal) = None;
+        lock(&self.page_images).clear();
     }
 
     /// Returns the WAL write position, or `None` when WAL is disabled.
     #[must_use]
     pub fn wal_write_lsn(&self) -> Option<Lsn> {
         lock(&self.wal).as_ref().map(WalWriter::write_lsn)
+    }
+
+    /// Returns the highest WAL LSN known durable, or `None` when WAL is off.
+    #[must_use]
+    pub fn wal_flushed_lsn(&self) -> Option<Lsn> {
+        lock(&self.wal).as_ref().map(WalWriter::flushed_lsn)
+    }
+
+    /// Flushes every buffered WAL record up to the current write position.
+    ///
+    /// Heap mutations append their records without flushing per record; the
+    /// transaction commit path calls this once per relation so the whole
+    /// transaction's WAL is durable before the commit is acknowledged.
+    /// Returns the flushed LSN, or `None` when WAL is disabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError::Wal`] when the WAL cannot be synced.
+    pub fn flush_wal(&self) -> Result<Option<Lsn>, HeapError> {
+        let mut wal = lock(&self.wal);
+        let Some(writer) = wal.as_mut() else {
+            return Ok(None);
+        };
+        let lsn = writer.flush()?;
+        Ok(Some(lsn))
     }
 
     /// Flushes the FSM and any cached pages.
@@ -1483,7 +1516,7 @@ impl HeapTable {
             if flags & PAGE_FLAG_ALL_VISIBLE != 0 {
                 page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
             }
-            self.log_page_image(tid.block, page, abort_xid)?;
+            self.force_log_page_image(tid.block, page, abort_xid)?;
             Ok(())
         })?;
         lock(&self.vm).clear(tid.block);
@@ -1527,7 +1560,7 @@ impl HeapTable {
             if flags & PAGE_FLAG_ALL_VISIBLE != 0 {
                 page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
             }
-            self.log_page_image(tid.block, page, xid)?;
+            self.force_log_page_image(tid.block, page, xid)?;
             Ok(())
         })?;
         lock(&self.vm).clear(tid.block);
@@ -2510,7 +2543,7 @@ impl HeapTable {
                 } else {
                     page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
                 }
-                self.log_page_image(block, page, current_xid)?;
+                self.force_log_page_image(block, page, current_xid)?;
                 Ok((free, redirects_left, all_visible))
             })?;
             lock(&self.fsm).set(block, to_u16(free));
@@ -2748,16 +2781,48 @@ impl HeapTable {
             return Ok(None);
         };
         let payload = record.encode()?;
+        // Append only: the transaction commit flushes the writer once, so a
+        // batch of row changes shares a single fsync.
         let lsn = writer.append(record.xid, HEAP_RMID, record.info(), &payload)?;
-        writer.flush()?;
         Ok(Some(lsn))
     }
 
+    /// Logs a full-page image for `block` unless this WAL generation already
+    /// has one. The first modification of a page after the WAL start/checkpoint
+    /// horizon carries an image (the standard full-page-write rule); later
+    /// modifications rely on their delta records.
     fn log_page_image(&self, block: u32, page: &Page, xid: TransactionId) -> Result<(), HeapError> {
+        self.append_page_image(block, page, xid, false)
+    }
+
+    /// Logs a full-page image even when `block` already supplied one.
+    ///
+    /// Image-only maintenance changes (undo restoration and vacuum) write no
+    /// delta record, so their image is their only WAL presence and must not be
+    /// suppressed by the first-image dedup.
+    fn force_log_page_image(
+        &self,
+        block: u32,
+        page: &Page,
+        xid: TransactionId,
+    ) -> Result<(), HeapError> {
+        self.append_page_image(block, page, xid, true)
+    }
+
+    fn append_page_image(
+        &self,
+        block: u32,
+        page: &Page,
+        xid: TransactionId,
+        force: bool,
+    ) -> Result<(), HeapError> {
         let mut wal = lock(&self.wal);
         let Some(writer) = wal.as_mut() else {
             return Ok(());
         };
+        if !force && lock(&self.page_images).contains(&block) {
+            return Ok(());
+        }
         let mut logged = page.clone();
         if self.checksums() {
             logged.update_checksum();
@@ -2767,7 +2832,7 @@ impl HeapTable {
             page: logged.as_bytes().to_vec(),
         };
         writer.append(xid.as_u32(), PAGE_IMAGE_RMID, 0, &image.encode())?;
-        writer.flush()?;
+        lock(&self.page_images).insert(block);
         Ok(())
     }
 
@@ -3546,6 +3611,7 @@ mod tests {
     use rusty_types::numeric::Numeric;
     use rusty_wal::{Lsn, PAGE_IMAGE_RMID, PageImage, TimelineId, WalReader};
     use std::cmp::Ordering;
+    use std::collections::BTreeMap;
 
     fn xid(raw: u32) -> TransactionId {
         TransactionId::from_u32(raw)
@@ -4695,6 +4761,41 @@ mod tests {
         }
     }
 
+    /// Replays a relation WAL exactly like the server does during crash
+    /// recovery: heap delta records and full-page images in log order.
+    /// Returns `(heap records applied, page images applied)`.
+    fn replay_heap_wal_full(
+        wal_dir: &std::path::Path,
+        table: &std::sync::Arc<HeapTable>,
+    ) -> (usize, usize) {
+        use rusty_wal::ResourceManager;
+        let mut heap_redo = crate::wal::HeapRedo::new(std::sync::Arc::clone(table));
+        let mut image_redo = crate::wal::HeapPageImageRedo::new(std::sync::Arc::clone(table));
+        let mut reader = WalReader::open(
+            wal_dir,
+            TimelineId::FIRST,
+            rusty_wal::DEFAULT_SEGMENT_SIZE,
+            Lsn::ZERO,
+        )
+        .unwrap();
+        let mut heap_records = 0;
+        let mut images = 0;
+        while let Some(record) = reader.next_record().unwrap() {
+            match record.rmid {
+                crate::wal::HEAP_RMID => {
+                    heap_redo.redo(&record).unwrap();
+                    heap_records += 1;
+                }
+                PAGE_IMAGE_RMID => {
+                    image_redo.redo(&record).unwrap();
+                    images += 1;
+                }
+                _ => {}
+            }
+        }
+        (heap_records, images)
+    }
+
     #[test]
     fn hot_update_creates_a_redirect_and_history() {
         let dir = TempDir::new("heap_hot_redirect");
@@ -5117,6 +5218,272 @@ mod tests {
             })
             .collect();
         assert_eq!(values, vec![0, 1, 2, 3]);
+    }
+
+    fn count_page_images_by_block(wal_dir: &std::path::Path) -> BTreeMap<u32, usize> {
+        let mut reader = WalReader::open(
+            wal_dir,
+            TimelineId::FIRST,
+            rusty_wal::DEFAULT_SEGMENT_SIZE,
+            Lsn::ZERO,
+        )
+        .unwrap();
+        let mut counts = BTreeMap::new();
+        while let Some(record) = reader.next_record().unwrap() {
+            if record.rmid == PAGE_IMAGE_RMID {
+                let image = PageImage::decode(&record.payload).unwrap();
+                *counts.entry(image.block).or_default() += 1;
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn full_page_image_is_logged_once_per_block_per_wal_generation() {
+        let dir = TempDir::new("heap_fpw_once");
+        let wal_dir = dir.join("wal");
+        let table = HeapTable::create(dir.join("heap")).unwrap();
+        table.enable_wal(&wal_dir).unwrap();
+
+        // Small rows pack into the first pages; repeated changes to the same
+        // blocks must not emit another image.
+        let mut tids = Vec::new();
+        for id in 0..40i32 {
+            let tid = table
+                .insert(
+                    HeapTupleHeader::new(xid(100), cid(0)),
+                    &[Datum::Int4(id)],
+                )
+                .unwrap();
+            tids.push(tid);
+        }
+        for (index, tid) in tids.iter().copied().enumerate().take(10) {
+            table
+                .update(
+                    tid,
+                    xid(200),
+                    cid(1),
+                    &[Datum::Int4(index as i32 + 1000)],
+                )
+                .unwrap();
+        }
+        for tid in tids.iter().copied().skip(20).take(10) {
+            table.delete(tid, xid(300), cid(2)).unwrap();
+        }
+        table.flush_wal().unwrap();
+
+        let images = count_page_images_by_block(&wal_dir);
+        assert!(!images.is_empty(), "the first touch must log an image");
+        for (block, count) in &images {
+            assert_eq!(
+                *count, 1,
+                "block {block} logged {count} images, expected exactly one"
+            );
+        }
+        assert_eq!(
+            images.len(),
+            table.nblocks() as usize,
+            "every touched block images once"
+        );
+
+        // Re-enabling WAL starts a new generation and rearms imaging.
+        let wal_dir_two = dir.join("wal2");
+        table.enable_wal(&wal_dir_two).unwrap();
+        table
+            .insert(
+                HeapTupleHeader::new(xid(400), cid(0)),
+                &[Datum::Int4(1)],
+            )
+            .unwrap();
+        table.flush_wal().unwrap();
+        let images_two = count_page_images_by_block(&wal_dir_two);
+        assert_eq!(images_two.get(&0), Some(&1));
+    }
+
+    #[test]
+    fn wal_records_append_without_flush_and_commit_flush_covers_all() {
+        let dir = TempDir::new("heap_commit_flush");
+        let wal_dir = dir.join("wal");
+        let table = HeapTable::create(dir.join("heap")).unwrap();
+        table.enable_wal(&wal_dir).unwrap();
+        for id in 0..20i32 {
+            table
+                .insert(
+                    HeapTupleHeader::new(xid(100), cid(0)),
+                    &[Datum::Int4(id)],
+                )
+                .unwrap();
+        }
+        assert!(table.wal_write_lsn().unwrap().as_u64() > 0);
+        assert_eq!(table.wal_flushed_lsn(), Some(Lsn::ZERO));
+
+        let flushed = table.flush_wal().unwrap().unwrap();
+        assert_eq!(flushed, table.wal_write_lsn().unwrap());
+        assert_eq!(
+            table.wal_flushed_lsn(),
+            Some(table.wal_write_lsn().unwrap())
+        );
+        // A second flush has nothing left to sync and reports the same LSN.
+        assert_eq!(table.flush_wal().unwrap().unwrap(), flushed);
+    }
+
+    #[test]
+    fn crash_batch_recovers_committed_insert_update_delete() {
+        let dir = TempDir::new("heap_crash_batch");
+        let wal_dir = dir.join("wal");
+        let path = dir.join("heap");
+        let row_count = 120i32;
+        let mut expected: BTreeMap<i32, String> = BTreeMap::new();
+        {
+            let table = HeapTable::create(&path).unwrap();
+            table.enable_wal(&wal_dir).unwrap();
+            let mut tids: BTreeMap<i32, Tid> = BTreeMap::new();
+            for id in 0..row_count {
+                let text = format!("value-{id:04}-padding");
+                let tid = table
+                    .insert(
+                        HeapTupleHeader::new(xid(100), cid(0)),
+                        &[Datum::Int4(id), Datum::Text(text.clone())],
+                    )
+                    .unwrap();
+                tids.insert(id, tid);
+                expected.insert(id, text);
+            }
+            for id in 20..40i32 {
+                let text = format!("updated-{id:04}");
+                table
+                    .update(
+                        tids[&id],
+                        xid(200),
+                        cid(1),
+                        &[Datum::Int4(id), Datum::Text(text.clone())],
+                    )
+                    .unwrap();
+                expected.insert(id, text);
+            }
+            for id in 60..80i32 {
+                table.delete(tids[&id], xid(300), cid(2)).unwrap();
+                expected.remove(&id);
+            }
+            // The commit barrier flushes the whole batch exactly once.
+            table.flush_wal().unwrap();
+        }
+
+        // Simulate a crash that lost every data page while WAL survived.
+        RelationFile::create(&path).unwrap();
+        let recovered = std::sync::Arc::new(HeapTable::open(&path).unwrap());
+        assert_eq!(recovered.nblocks(), 0);
+        let (heap_records, images) = replay_heap_wal_full(&wal_dir, &recovered);
+        assert!(heap_records >= row_count as usize);
+        assert!(images >= 1);
+        assert!(images <= recovered.nblocks() as usize);
+
+        // Every recovered page validates: no torn or partially applied state.
+        for block in 0..recovered.nblocks() {
+            recovered.read_main(block).unwrap().validate().unwrap();
+        }
+
+        let clog = clog_with(&[
+            (100, TransactionStatus::Committed),
+            (200, TransactionStatus::Committed),
+            (300, TransactionStatus::Committed),
+        ]);
+        let scan = || {
+            recovered
+                .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+                .unwrap()
+        };
+        let rows = scan();
+        assert_eq!(rows.len(), expected.len());
+        let mut seen: BTreeMap<i32, String> = BTreeMap::new();
+        let mut tids = std::collections::HashSet::new();
+        for row in &rows {
+            let id = match &row.values[0] {
+                Datum::Int4(value) => *value,
+                other => panic!("unexpected id datum {other:?}"),
+            };
+            let text = match &row.values[1] {
+                Datum::Text(value) => value.clone(),
+                other => panic!("unexpected text datum {other:?}"),
+            };
+            assert!(tids.insert(row.tid), "duplicate tid {}", row.tid);
+            seen.insert(id, text);
+        }
+        assert_eq!(seen, expected);
+
+        // Replaying the same WAL again converges to the identical state.
+        let pages_before = all_pages(&recovered);
+        replay_heap_wal_full(&wal_dir, &recovered);
+        assert_eq!(all_pages(&recovered), pages_before);
+        assert_eq!(scan().len(), expected.len());
+    }
+
+    #[test]
+    fn crash_batch_rollback_leaves_no_rows() {
+        // An aborted transaction's batch is replayed physically but hidden by
+        // the aborted clog status.
+        let dir = TempDir::new("heap_crash_rollback");
+        let wal_dir = dir.join("wal");
+        let path = dir.join("heap");
+        {
+            let table = HeapTable::create(&path).unwrap();
+            table.enable_wal(&wal_dir).unwrap();
+            for id in 0..40i32 {
+                table
+                    .insert(
+                        HeapTupleHeader::new(xid(410), cid(0)),
+                        &[Datum::Int4(id)],
+                    )
+                    .unwrap();
+            }
+            table.flush_wal().unwrap();
+        }
+        RelationFile::create(&path).unwrap();
+        let recovered = std::sync::Arc::new(HeapTable::open(&path).unwrap());
+        replay_heap_wal_full(&wal_dir, &recovered);
+        let clog = clog_with(&[(410, TransactionStatus::Aborted)]);
+        let rows = recovered
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert!(rows.is_empty(), "aborted batch must not survive recovery");
+
+        // Savepoint rollback physically rewrites xmin to an aborted undo xid;
+        // the forced undo images must survive the crash and keep rows hidden.
+        let dir_two = TempDir::new("heap_crash_savepoint_undo");
+        let wal_dir_two = dir_two.join("wal");
+        let path_two = dir_two.join("heap");
+        {
+            let table = HeapTable::create(&path_two).unwrap();
+            table.enable_wal(&wal_dir_two).unwrap();
+            let mut tids = Vec::new();
+            for id in 0..12i32 {
+                let tid = table
+                    .insert(
+                        HeapTupleHeader::new(xid(420), cid(0)),
+                        &[Datum::Int4(id)],
+                    )
+                    .unwrap();
+                tids.push(tid);
+            }
+            for tid in tids {
+                table.abort_version_family(tid, xid(421)).unwrap();
+            }
+            table.flush_wal().unwrap();
+        }
+        RelationFile::create(&path_two).unwrap();
+        let recovered = std::sync::Arc::new(HeapTable::open(&path_two).unwrap());
+        replay_heap_wal_full(&wal_dir_two, &recovered);
+        let clog = clog_with(&[
+            (420, TransactionStatus::Committed),
+            (421, TransactionStatus::Aborted),
+        ]);
+        let rows = recovered
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert!(
+            rows.is_empty(),
+            "savepoint-undone rows must stay hidden after recovery"
+        );
     }
 
     #[derive(Debug, Clone, PartialEq)]
@@ -6554,23 +6921,11 @@ btree fill factor        70.00
 
         let replay = std::sync::Arc::new(HeapTable::create(dir.join("replay")).unwrap());
         replay.set_page_compression(PageCompression::Lz4);
-        let mut redo = crate::wal::HeapPageImageRedo::new(std::sync::Arc::clone(&replay));
-        let mut reader = WalReader::open(
-            &wal_dir,
-            TimelineId::FIRST,
-            rusty_wal::DEFAULT_SEGMENT_SIZE,
-            Lsn::ZERO,
-        )
-        .unwrap();
-        let mut images = 0;
-        use rusty_wal::ResourceManager;
-        while let Some(record) = reader.next_record().unwrap() {
-            if record.rmid == PAGE_IMAGE_RMID {
-                redo.redo(&record).unwrap();
-                images += 1;
-            }
-        }
-        assert!(images > 0);
+        // Recovery replays delta records and first-touch images together;
+        // images alone only describe each page's state after its first change.
+        let (heap_records, images) = replay_heap_wal_full(&wal_dir, &replay);
+        assert!(images > 0, "at least one full-page image must be logged");
+        assert!(heap_records > 0, "heap delta records must be replayed");
         assert_eq!(all_pages(&replay), original);
     }
 
