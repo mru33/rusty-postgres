@@ -442,11 +442,11 @@ fn gcd_lcm_min_int_overflow_matches_postgres() {
     );
     assert_eq!(
         call_err(&registry, "gcd", &[Datum::Int8(i64::MIN), Datum::Int8(0)]),
-        FuncError::Overflow
+        FuncError::BigintOverflow
     );
     assert_eq!(
         call_err(&registry, "lcm", &[Datum::Int8(i64::MIN), Datum::Int8(1)]),
-        FuncError::Overflow
+        FuncError::BigintOverflow
     );
 }
 
