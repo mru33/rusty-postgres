@@ -1146,30 +1146,13 @@ impl<C: KeyComparator> BTreeIndex<C> {
     pub fn delete(&mut self, key: &[u8], tid: Tid) -> Result<bool, IndexError> {
         Self::check_key(key)?;
         let outcome = self.delete_at(self.meta.root, key, tid)?;
-        let mut collapsed = false;
-        while self.meta.level > 0 {
-            let page = self.store.read(self.meta.root)?;
-            let header = layout::read_header(&page)?;
-            if header.kind != PageKind::Internal {
-                break;
-            }
-            let entries = layout::read_internal_entries(&page)?;
-            if entries.len() != 1 {
-                break;
-            }
-            let child = entries[0].child;
-            let root = self.meta.root;
-            self.free_block(root)?;
-            self.meta.root = child;
-            self.meta.level -= 1;
-            collapsed = true;
+        if !outcome.deleted {
+            return Ok(false);
         }
-        let _ = collapsed;
+        self.collapse_root_links()?;
         write_meta(&mut self.store, &self.meta)?;
-        if outcome.deleted {
-            self.log_snapshot(BTreeWalOp::Delete)?;
-        }
-        Ok(outcome.deleted)
+        self.log_snapshot(BTreeWalOp::Delete)?;
+        Ok(true)
     }
 
     /// Removes every entry whose tuple identifier is in `dead_tids`.
@@ -1319,45 +1302,107 @@ impl<C: KeyComparator> BTreeIndex<C> {
         key: &[u8],
         tid: Tid,
     ) -> Result<DeleteOutcome, IndexError> {
-        let mut postings = layout::read_leaf_postings(&page)?;
-        let position = postings
-            .partition_point(|posting| C::compare(&posting.key, key) == std::cmp::Ordering::Less);
-        let mut deleted = false;
-        if position < postings.len()
-            && C::compare(&postings[position].key, key) == std::cmp::Ordering::Equal
-        {
-            if self.meta.unique() {
-                postings.remove(position);
-                deleted = true;
-            } else {
-                let tid_position = postings[position]
-                    .tids
-                    .iter()
-                    .position(|entry| *entry == tid);
-                if let Some(tid_position) = tid_position {
-                    postings[position].tids.remove(tid_position);
-                    postings[position].payloads.remove(tid_position);
-                    deleted = true;
-                    if postings[position].tids.is_empty() {
-                        postings.remove(position);
-                    }
-                }
+        let count = page.item_count();
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match C::compare(layout::leaf_key(&page, mid)?, key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                _ => hi = mid,
             }
         }
-        if !deleted {
+        let position = lo;
+        let found = position < count
+            && C::compare(layout::leaf_key(&page, position)?, key) == std::cmp::Ordering::Equal;
+        if !found {
+            let high_key = if count == 0 {
+                Separator::empty()
+            } else {
+                posting_separator(&layout::read_leaf_posting(&page, count - 1)?)
+            };
             return Ok(DeleteOutcome {
                 deleted: false,
-                high_key: last_posting_separator(&postings),
+                high_key,
                 underflow: false,
             });
         }
-        let items = encode_postings(&postings);
+
+        if self.meta.unique() {
+            let mut items = Vec::with_capacity(count.saturating_sub(1));
+            for index in 0..count {
+                if index == position {
+                    continue;
+                }
+                let payload = page
+                    .get_item(index)
+                    .map_err(|err| IndexError::Corrupt(format!("posting item {index}: {err}")))?;
+                items.push(payload.to_vec());
+            }
+            let high_key = if items.is_empty() {
+                Separator::empty()
+            } else if position == count - 1 {
+                posting_separator(&layout::read_leaf_posting(&page, count - 2)?)
+            } else {
+                posting_separator(&layout::read_leaf_posting(&page, count - 1)?)
+            };
+            let underflow = underflows(&items);
+            layout::rebuild(&mut page, &header, &items)?;
+            self.store.write(block, &mut page)?;
+            return Ok(DeleteOutcome {
+                deleted: true,
+                high_key,
+                underflow,
+            });
+        }
+
+        let mut posting = layout::read_leaf_posting(&page, position)?;
+        let Some(tid_position) = posting.tids.iter().position(|entry| *entry == tid) else {
+            let high_key = posting_separator(&layout::read_leaf_posting(&page, count - 1)?);
+            return Ok(DeleteOutcome {
+                deleted: false,
+                high_key,
+                underflow: false,
+            });
+        };
+        posting.tids.remove(tid_position);
+        posting.payloads.remove(tid_position);
+
+        let mut items = Vec::with_capacity(count);
+        for index in 0..count {
+            if index == position {
+                if posting.tids.is_empty() {
+                    continue;
+                }
+                items.push(layout::encode_leaf_posting_with(
+                    &posting.key,
+                    &posting.tids,
+                    &posting.payloads,
+                ));
+            } else {
+                let payload = page
+                    .get_item(index)
+                    .map_err(|err| IndexError::Corrupt(format!("posting item {index}: {err}")))?;
+                items.push(payload.to_vec());
+            }
+        }
+        let high_key = if items.is_empty() {
+            Separator::empty()
+        } else if position == count - 1 {
+            if posting.tids.is_empty() {
+                posting_separator(&layout::read_leaf_posting(&page, count - 2)?)
+            } else {
+                posting_separator(&posting)
+            }
+        } else {
+            posting_separator(&layout::read_leaf_posting(&page, count - 1)?)
+        };
         let underflow = underflows(&items);
         layout::rebuild(&mut page, &header, &items)?;
         self.store.write(block, &mut page)?;
         Ok(DeleteOutcome {
             deleted: true,
-            high_key: last_posting_separator(&postings),
+            high_key,
             underflow,
         })
     }

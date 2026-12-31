@@ -349,20 +349,25 @@ pub(crate) fn leaf_key(page: &Page, index: usize) -> Result<&[u8], IndexError> {
     Ok(&payload[2..end])
 }
 
+/// Reads one deduplicated leaf item from `page`.
+pub(crate) fn read_leaf_posting(page: &Page, index: usize) -> Result<LeafPosting, IndexError> {
+    let payload = page
+        .get_item(index)
+        .map_err(|err| IndexError::Corrupt(format!("posting item {index}: {err}")))?;
+    let posting = decode_leaf_posting(payload)?;
+    if posting.tids.is_empty() {
+        return Err(IndexError::Corrupt(format!(
+            "posting item {index} has no tuple identifiers"
+        )));
+    }
+    Ok(posting)
+}
+
 /// Reads every deduplicated leaf item from `page`.
 pub(crate) fn read_leaf_postings(page: &Page) -> Result<Vec<LeafPosting>, IndexError> {
     let mut postings = Vec::with_capacity(page.item_count());
     for index in 0..page.item_count() {
-        let payload = page
-            .get_item(index)
-            .map_err(|err| IndexError::Corrupt(format!("posting item {index}: {err}")))?;
-        let posting = decode_leaf_posting(payload)?;
-        if posting.tids.is_empty() {
-            return Err(IndexError::Corrupt(format!(
-                "posting item {index} has no tuple identifiers"
-            )));
-        }
-        postings.push(posting);
+        postings.push(read_leaf_posting(page, index)?);
     }
     Ok(postings)
 }
