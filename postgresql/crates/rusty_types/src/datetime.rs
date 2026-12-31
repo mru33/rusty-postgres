@@ -132,22 +132,27 @@ impl Date {
     ///
     /// # Errors
     ///
-    /// Returns [`TypeError::OutOfRange`] when the year is outside 1..=9999,
-    /// the month is outside 1..=12, the day is outside the month, or the day
-    /// number does not fit in an `i32`.
+    /// Returns [`TypeError::OutOfRange`] when the year is zero, the month is
+    /// outside 1..=12, the day is outside the month, or the day number does
+    /// not fit in an `i32`.
     pub fn from_ymd(year: i32, month: u32, day: u32) -> Result<Self, TypeError> {
-        if !(1..=9999).contains(&year) {
+        if year == 0 {
             return Err(TypeError::OutOfRange(format!("year {year}")));
         }
         if !(1..=12).contains(&month) {
             return Err(TypeError::OutOfRange(format!("month {month}")));
         }
-        if day == 0 || day > days_in_month(i64::from(year), month) {
+        let astro_year = if year < 0 {
+            i64::from(year) + 1
+        } else {
+            i64::from(year)
+        };
+        if day == 0 || day > days_in_month(astro_year, month) {
             return Err(TypeError::OutOfRange(format!(
                 "day {day} of {year:04}-{month:02}"
             )));
         }
-        let days = days_from_civil(i64::from(year), month, day) - UNIX_TO_POSTGRES_DAYS;
+        let days = days_from_civil(astro_year, month, day) - UNIX_TO_POSTGRES_DAYS;
         i32::try_from(days)
             .map(Self)
             .map_err(|_| TypeError::OutOfRange(format!("date {year:04}-{month:02}-{day:02}")))
@@ -167,7 +172,8 @@ impl Date {
             );
         }
         let (year, month, day) = civil_from_days(i64::from(self.0) + UNIX_TO_POSTGRES_DAYS);
-        (year as i32, month, day)
+        let pg_year = if year <= 0 { year - 1 } else { year };
+        (pg_year as i32, month, day)
     }
 
     /// Returns the number of days since 1970-01-01.
@@ -189,7 +195,7 @@ impl Date {
             .0
             .checked_add(days)
             .ok_or_else(|| TypeError::OutOfRange(format!("date plus {days} days")))?;
-        if !(1..=9999).contains(&Self(sum).to_ymd().0) {
+        if sum == i32::MIN || sum == i32::MAX {
             return Err(TypeError::OutOfRange(format!("date plus {days} days")));
         }
         Ok(Self(sum))
@@ -207,7 +213,7 @@ impl fmt::Display for Date {
         }
         let (year, month, day) = self.to_ymd();
         if year < 0 {
-            write!(f, "-{:04}-{month:02}-{day:02}", -year)
+            write!(f, "{:04}-{month:02}-{day:02} BC", -year)
         } else {
             write!(f, "{year:04}-{month:02}-{day:02}")
         }
@@ -850,13 +856,18 @@ fn add_months_days_micros(
         .and_then(|value| value.checked_add(i64::from(month) - 1))
         .and_then(|value| value.checked_add(i64::from(months)))
         .ok_or(TypeError::NumericOverflow)?;
-    let new_year =
+    let mut new_year =
         i32::try_from(total_months.div_euclid(12)).map_err(|_| TypeError::NumericOverflow)?;
-    if !(1..=9999).contains(&new_year) {
-        return Err(TypeError::OutOfRange("timestamp out of range".into()));
-    }
     let new_month =
         u32::try_from(total_months.rem_euclid(12) + 1).map_err(|_| TypeError::NumericOverflow)?;
+    if year < 0 && new_year >= 0 {
+        new_year = new_year.checked_add(1).ok_or(TypeError::NumericOverflow)?;
+    } else if year > 0 && new_year <= 0 {
+        new_year = new_year.checked_sub(1).ok_or(TypeError::NumericOverflow)?;
+    }
+    if new_year == 0 {
+        return Err(TypeError::OutOfRange("timestamp out of range".into()));
+    }
     let new_day = day.min(days_in_month(i64::from(new_year), new_month));
     let date = Date::from_ymd(new_year, new_month, new_day)?;
     let base = Timestamp::from_date_time(date, timestamp.time())?;

@@ -1065,6 +1065,22 @@ fn make_date_time_and_timestamp() {
         ),
         date(2024, 2, 29)
     );
+    assert_eq!(
+        call(
+            &registry,
+            "make_date",
+            &[Datum::Int4(-1), Datum::Int4(1), Datum::Int4(1)]
+        ),
+        date(-1, 1, 1)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "make_date",
+            &[Datum::Int4(10000), Datum::Int4(1), Datum::Int4(1)]
+        ),
+        date(10000, 1, 1)
+    );
     assert!(matches!(
         call_err(
             &registry,
