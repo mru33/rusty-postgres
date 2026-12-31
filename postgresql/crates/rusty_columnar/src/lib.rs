@@ -54,6 +54,7 @@ pub mod table;
 pub mod varint;
 pub mod worker;
 
+pub use aggregate::{ChunkAggregate, ChunkAggregator};
 pub use bitmap::DeleteVector;
 pub use bloom::{BloomFilter, DEFAULT_FALSE_POSITIVE_RATE};
 pub use column::{ColumnKind, CompressionPolicy, Recipe, ZoneMap, ZoneValue};
@@ -75,10 +76,10 @@ pub use statistics::{
 };
 pub use stats_view::{PartStatsRow, StatsView};
 pub use table::{
-    AnalyzeStats, BulkStats, BulkWriter, ClogSnapshot, ColumnAnalysis, ColumnarTable,
-    CompactionOptions, CompactionStats, MvccScan, MvccVacuumStats, NullsOrder, Row, RowBatch,
-    RowId, RowVersion, ScanRequest, ScanStats, SortDirection, SortKey, TableAm, TableOptions,
-    TableScan, TransactionStatusSource, VacuumStats,
+    AggregateScanResult, AnalyzeStats, BulkStats, BulkWriter, ClogSnapshot, ColumnAnalysis,
+    ColumnarTable, CompactionOptions, CompactionStats, MvccScan, MvccVacuumStats, NullsOrder, Row,
+    RowBatch, RowId, RowVersion, ScanRequest, ScanStats, SortDirection, SortKey, TableAm,
+    TableOptions, TableScan, TransactionStatusSource, VacuumStats,
 };
 pub use token::{TokenIndex, TokenQuery, tokenize};
 pub use wal::{COLUMNAR_RMID, ColumnarRecord, ColumnarRedo, ColumnarSnapshot, replay_columnar_wal};

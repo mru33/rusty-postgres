@@ -13,6 +13,7 @@ use rusty_storage::crc32c;
 use rusty_types::Datum;
 use rusty_wal::{Lsn, WalConfig, WalWriter};
 
+use crate::aggregate::{Aggregate, ChunkAggregate, ChunkAggregator};
 use crate::bitmap::DeleteVector;
 use crate::bloom::{BloomFilter, DEFAULT_FALSE_POSITIVE_RATE};
 use crate::column::{
@@ -461,6 +462,15 @@ pub struct ScanStats {
     pub estimated_chunks_read: u64,
     /// Rows a scan expects to examine after pruning.
     pub estimated_rows_read: u64,
+}
+
+/// Result of [`ColumnarTable::aggregate_column_mvcc`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggregateScanResult {
+    /// Aggregated value over the visible rows.
+    pub value: ChunkAggregate,
+    /// Pruning and decoding counters gathered while aggregating.
+    pub stats: ScanStats,
 }
 
 /// Iterator of row batches.
@@ -1006,7 +1016,9 @@ impl ColumnarTable {
         self.row_id_map.reset(next_stable);
         for (stable, version) in &snapshot.rows {
             if self.row_id_map.get(*stable).is_some() {
-                return Err(TableError::corrupt("duplicate stable row id in WAL snapshot"));
+                return Err(TableError::corrupt(
+                    "duplicate stable row id in WAL snapshot",
+                ));
             }
             let index = u32::try_from(self.row_store.rows.len())
                 .map_err(|_| TableError::corrupt("too many rows in WAL snapshot"))?;
@@ -1727,41 +1739,7 @@ impl ColumnarTable {
             let mut row_base = 0u64;
             for group in &footer.row_groups {
                 stats.row_groups_scanned += 1;
-                let mut pruned = false;
-                let mut bloom_pruned = false;
-                let mut token_pruned = false;
-                if let Some(filter) = &request.zone_filter {
-                    for &column in &request.columns {
-                        let Some(chunk) = group.chunks.get(column) else {
-                            return Err(TableError::corrupt("missing chunk in row group"));
-                        };
-                        if !filter(column, &chunk.zone_map) {
-                            pruned = true;
-                            break;
-                        }
-                    }
-                }
-                if !pruned && predicates_prune_zone(group, request) {
-                    pruned = true;
-                }
-                if !pruned && token_prunes(group, request) {
-                    pruned = true;
-                    token_pruned = true;
-                }
-                if !pruned && bloom_prunes(group, request) {
-                    pruned = true;
-                    bloom_pruned = true;
-                }
-                if pruned {
-                    stats.row_groups_pruned += 1;
-                    let chunks = request.columns.len() as u64;
-                    if bloom_pruned {
-                        stats.bloom_pruned_chunks += chunks;
-                    } else if token_pruned {
-                        stats.token_index_pruned_chunks += chunks;
-                    } else {
-                        stats.zone_map_pruned_chunks += chunks;
-                    }
+                if prune_row_group(group, request, &mut stats)? {
                     row_base += group.row_count;
                     continue;
                 }
@@ -1843,9 +1821,9 @@ impl ColumnarTable {
                     }
                     let mut values = Vec::with_capacity(request.columns.len());
                     let mut keep = true;
-                    for column_values in &decoded {
-                        match &column_values[row_index] {
-                            Some(value) => values.push(value.clone()),
+                    for column_values in &mut decoded {
+                        match column_values[row_index].take() {
+                            Some(value) => values.push(value),
                             None => {
                                 keep = false;
                                 break;
@@ -1952,6 +1930,122 @@ impl ColumnarTable {
             batches: batches.into_iter(),
             stats,
         }))
+    }
+
+    /// Aggregates one column over rows visible to `context`.
+    ///
+    /// Each row group contributes a single column chunk folded by the
+    /// vectorized aggregate kernel, so no row vector is built. Groups are
+    /// pruned with the same zone maps, Bloom filters and token indexes as
+    /// [`scan_mvcc`](Self::scan_mvcc). A group whose rows are all visible and
+    /// unfiltered is folded directly from its encoded value codes; other
+    /// groups decode one column and fold only visible, predicate-matching
+    /// cells. The optional `filter` is evaluated per row and also drives
+    /// zone-map pruning.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range column, a corrupt chunk or an
+    /// aggregate undefined for the column type.
+    pub fn aggregate_column_mvcc(
+        &self,
+        column: usize,
+        op: Aggregate,
+        filter: Option<&Predicate>,
+        context: &MvccScan<'_>,
+    ) -> Result<AggregateScanResult, TableError> {
+        if column >= self.column_count {
+            return Err(TableError::invalid_row(format!(
+                "aggregate column {column} is out of range"
+            )));
+        }
+        let mut request = ScanRequest::project(&[column]);
+        if let Some(predicate) = filter {
+            request = request.with_predicate(column, predicate.clone());
+        }
+        let mut stats = ScanStats::default();
+        let mut aggregator = ChunkAggregator::new(op);
+
+        for part in &self.parts {
+            let blob = part.read_blob()?;
+            let footer = part.footer();
+            let mut row_base = 0u64;
+            for group in &footer.row_groups {
+                stats.row_groups_scanned += 1;
+                if prune_row_group(group, &request, &mut stats)? {
+                    row_base += group.row_count;
+                    continue;
+                }
+                stats.estimated_chunks_read += 1;
+                stats.estimated_rows_read += group.row_count;
+
+                let visibility =
+                    group_visibility(&blob, group, &footer.delete_vector, row_base, context)?;
+                let all_visible = visibility.iter().all(|visible| *visible);
+                let chunk = group
+                    .chunks
+                    .get(column)
+                    .ok_or_else(|| TableError::corrupt("missing chunk in row group"))?;
+                let meta = column::ChunkMeta {
+                    column,
+                    kind: chunk.kind,
+                    recipe: chunk.recipe,
+                    block_lz4: chunk.lz4,
+                    null_count: chunk.null_count as usize,
+                    row_count: group.row_count as usize,
+                    payload: chunk_bytes(&blob, chunk)?,
+                };
+
+                if filter.is_none() && all_visible {
+                    let result = column::aggregate_encoded_chunk(meta, op)?;
+                    aggregator.merge(result)?;
+                } else {
+                    let decoded = column::decode_chunk(meta, None, &[])?;
+                    for (row_index, cell) in decoded.into_iter().enumerate() {
+                        if !visibility[row_index] {
+                            stats.rows_filtered += 1;
+                            continue;
+                        }
+                        if let Some(predicate) = filter {
+                            let candidate = cell.as_ref().unwrap_or(&Datum::Null);
+                            if !predicate.matches(candidate) {
+                                stats.rows_filtered += 1;
+                                continue;
+                            }
+                        }
+                        if let Some(value) = cell {
+                            aggregator.add_value(&value)?;
+                        }
+                    }
+                }
+                stats.chunks_decoded += 1;
+                stats.columns_decoded.push(column);
+                row_base += group.row_count;
+            }
+        }
+
+        for (_, _, version) in self.row_store.versions() {
+            if !version_visible(version, context) {
+                stats.rows_filtered += 1;
+                continue;
+            }
+            let value = version
+                .row
+                .get(column)
+                .ok_or_else(|| TableError::corrupt("row store row is too short"))?;
+            if let Some(predicate) = filter {
+                if !predicate.matches(value) {
+                    stats.rows_filtered += 1;
+                    continue;
+                }
+            }
+            aggregator.add_value(value)?;
+        }
+
+        Ok(AggregateScanResult {
+            value: aggregator.finish(),
+            stats,
+        })
     }
 
     /// Returns the identifiers of rows visible to a snapshot.
@@ -2426,41 +2520,7 @@ impl TableAm for ColumnarTable {
             let mut row_base = 0u64;
             for group in &footer.row_groups {
                 stats.row_groups_scanned += 1;
-                let mut pruned = false;
-                let mut bloom_pruned = false;
-                let mut token_pruned = false;
-                if let Some(filter) = &request.zone_filter {
-                    for &column in &request.columns {
-                        let Some(chunk) = group.chunks.get(column) else {
-                            return Err(TableError::corrupt("missing chunk in row group"));
-                        };
-                        if !filter(column, &chunk.zone_map) {
-                            pruned = true;
-                            break;
-                        }
-                    }
-                }
-                if !pruned && predicates_prune_zone(group, request) {
-                    pruned = true;
-                }
-                if !pruned && token_prunes(group, request) {
-                    pruned = true;
-                    token_pruned = true;
-                }
-                if !pruned && bloom_prunes(group, request) {
-                    pruned = true;
-                    bloom_pruned = true;
-                }
-                if pruned {
-                    stats.row_groups_pruned += 1;
-                    let chunks = request.columns.len() as u64;
-                    if bloom_pruned {
-                        stats.bloom_pruned_chunks += chunks;
-                    } else if token_pruned {
-                        stats.token_index_pruned_chunks += chunks;
-                    } else {
-                        stats.zone_map_pruned_chunks += chunks;
-                    }
+                if prune_row_group(group, request, &mut stats)? {
                     row_base += group.row_count;
                     continue;
                 }
@@ -2513,9 +2573,9 @@ impl TableAm for ColumnarTable {
                     }
                     let mut values = Vec::with_capacity(request.columns.len());
                     let mut keep = true;
-                    for column_values in &decoded {
-                        match &column_values[row_index] {
-                            Some(value) => values.push(value.clone()),
+                    for column_values in &mut decoded {
+                        match column_values[row_index].take() {
+                            Some(value) => values.push(value),
                             None => {
                                 keep = false;
                                 break;
@@ -2965,6 +3025,55 @@ fn zone_may_match(predicate: &Predicate, zone: &ZoneMap) -> bool {
     }
 }
 
+/// Applies zone-map, token-index and Bloom pruning to one row group.
+///
+/// Updates the matching counters in `stats` and returns `true` when the whole
+/// group can be skipped. The counter attribution (Bloom versus token versus
+/// zone map) follows the order in which the prune reasons are evaluated.
+fn prune_row_group(
+    group: &RowGroupDirectory,
+    request: &ScanRequest,
+    stats: &mut ScanStats,
+) -> Result<bool, TableError> {
+    let mut pruned = false;
+    let mut bloom_pruned = false;
+    let mut token_pruned = false;
+    if let Some(filter) = &request.zone_filter {
+        for &column in &request.columns {
+            let Some(chunk) = group.chunks.get(column) else {
+                return Err(TableError::corrupt("missing chunk in row group"));
+            };
+            if !filter(column, &chunk.zone_map) {
+                pruned = true;
+                break;
+            }
+        }
+    }
+    if !pruned && predicates_prune_zone(group, request) {
+        pruned = true;
+    }
+    if !pruned && token_prunes(group, request) {
+        pruned = true;
+        token_pruned = true;
+    }
+    if !pruned && bloom_prunes(group, request) {
+        pruned = true;
+        bloom_pruned = true;
+    }
+    if pruned {
+        stats.row_groups_pruned += 1;
+        let chunks = request.columns.len() as u64;
+        if bloom_pruned {
+            stats.bloom_pruned_chunks += chunks;
+        } else if token_pruned {
+            stats.token_index_pruned_chunks += chunks;
+        } else {
+            stats.zone_map_pruned_chunks += chunks;
+        }
+    }
+    Ok(pruned)
+}
+
 fn predicates_prune_zone(group: &RowGroupDirectory, request: &ScanRequest) -> bool {
     for &column in &request.columns {
         let Some(chunk) = group.chunks.get(column) else {
@@ -3208,6 +3317,51 @@ pub(crate) fn read_group_versions(
         ));
     }
     Ok(versions)
+}
+
+/// Computes MVCC visibility for every row of a row group.
+///
+/// The delete vector's `xmax` is reconciled with the stored metadata exactly
+/// as in [`ColumnarTable::scan_mvcc`], including the corruption check when the
+/// two disagree.
+fn group_visibility(
+    blob: &[u8],
+    group: &RowGroupDirectory,
+    delete_vector: &DeleteVector,
+    row_base: u64,
+    context: &MvccScan<'_>,
+) -> Result<Vec<bool>, TableError> {
+    let mvcc = group
+        .mvcc
+        .as_ref()
+        .ok_or_else(|| TableError::corrupt("row group has no MVCC metadata"))?;
+    let row_count = group.row_count as usize;
+    let xmin = decode_meta(blob, &mvcc.xmin, row_count)?;
+    let xmax = decode_meta(blob, &mvcc.xmax, row_count)?;
+    let cid = decode_meta(blob, &mvcc.cid, row_count)?;
+    let mut visible = Vec::with_capacity(row_count);
+    for row_index in 0..row_count {
+        let global_row = row_base + row_index as u64;
+        let mut row_xmax = TransactionId::from_u32(xmax[row_index]);
+        if let Some(delete_xmax) = delete_vector.xmax(global_row as usize) {
+            if row_xmax.is_valid() && row_xmax.as_u32() != delete_xmax {
+                return Err(TableError::corrupt(
+                    "delete vector xmax disagrees with row metadata",
+                ));
+            }
+            if !row_xmax.is_valid() {
+                row_xmax = TransactionId::from_u32(delete_xmax);
+            }
+        }
+        let version = RowVersion::new(
+            Vec::new(),
+            TransactionId::from_u32(xmin[row_index]),
+            row_xmax,
+            CommandId::from_u32(cid[row_index]),
+        );
+        visible.push(version_visible(&version, context));
+    }
+    Ok(visible)
 }
 
 fn version_visible(version: &RowVersion, context: &MvccScan<'_>) -> bool {

@@ -918,7 +918,84 @@ pub(crate) fn decode_chunk(
         }
     };
 
-    if decoded.len() != non_null {
+    aggregate_decoded(
+        column, decoded, nulls, null_count, row_count, predicates, filter,
+    )
+}
+
+/// Aggregates an encoded chunk directly.
+///
+/// Numeric chunks are folded from their decoded value codes (the integer sum
+/// uses the SIMD kernel) without building one [`Datum`] per cell. Text and
+/// bytea recipes fall back to a full decode and the borrowed chunk kernel.
+/// The null bitmap is validated but never expanded into values.
+pub(crate) fn aggregate_encoded_chunk(
+    meta: ChunkMeta<'_>,
+    op: crate::aggregate::Aggregate,
+) -> Result<crate::aggregate::ChunkAggregate, TableError> {
+    let ChunkMeta {
+        kind,
+        recipe,
+        block_lz4,
+        null_count,
+        row_count,
+        payload,
+        ..
+    } = meta;
+    if null_count > row_count {
+        return Err(TableError::corrupt("null count exceeds row count"));
+    }
+    let non_null = row_count - null_count;
+    let decompressed;
+    let payload = if block_lz4 {
+        decompressed = lz4::decompress(payload)?;
+        decompressed.as_slice()
+    } else {
+        payload
+    };
+    let bitmap_len = if null_count > 0 {
+        row_count.div_ceil(8)
+    } else {
+        0
+    };
+    let bitmap_bytes = payload
+        .get(..bitmap_len)
+        .ok_or_else(|| TableError::corrupt("truncated null bitmap"))?;
+    if null_count > 0 {
+        let bitmap = crate::bitmap::Bitmap::from_bytes(row_count, bitmap_bytes)?;
+        if bitmap.count_ones() != null_count {
+            return Err(TableError::corrupt("null bitmap disagrees with null count"));
+        }
+    }
+    let body = &payload[bitmap_len..];
+
+    if op == crate::aggregate::Aggregate::Count {
+        return Ok(crate::aggregate::ChunkAggregate::Count(non_null as u64));
+    }
+
+    if let Some(codec) = recipe.inner_codec() {
+        let codes = codec.decode(body)?;
+        if codes.len() != non_null {
+            return Err(TableError::corrupt("column chunk value count mismatch"));
+        }
+        return crate::aggregate::aggregate_codes(kind, &codes, op);
+    }
+
+    let values = decode_all(kind, recipe, body, non_null)?;
+    let chunk: Vec<Option<Datum>> = values.into_iter().map(Some).collect();
+    crate::aggregate::aggregate_chunk(&chunk, op)
+}
+
+fn aggregate_decoded(
+    column: usize,
+    decoded: Vec<Option<Datum>>,
+    nulls: crate::bitmap::Bitmap,
+    null_count: usize,
+    row_count: usize,
+    predicates: &[Predicate],
+    filter: Option<&DatumFilter<'_>>,
+) -> Result<Vec<Option<Datum>>, TableError> {
+    if decoded.len() != row_count - null_count {
         return Err(TableError::corrupt("column chunk value count mismatch"));
     }
     let null_keep = predicates.iter().all(|p| p.matches(&Datum::Null));
