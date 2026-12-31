@@ -257,6 +257,17 @@ pub fn redirect_chain(page: &Page, index: usize) -> Result<Option<RedirectChain>
 /// Returns [`HeapError::Corrupt`] when a redirect points outside the page or
 /// the chain loops.
 pub fn resolve_item(page: &Page, index: usize) -> Result<usize, HeapError> {
+    Ok(resolve_item_id(page, index)?.0)
+}
+
+/// Follows redirect stubs starting at `index` and returns the final line
+/// pointer index and its item id.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] when a redirect points outside the page or
+/// the chain loops.
+pub fn resolve_item_id(page: &Page, index: usize) -> Result<(usize, ItemId), HeapError> {
     page.validate()?;
     let count = page.item_count();
     if index >= count {
@@ -268,7 +279,7 @@ pub fn resolve_item(page: &Page, index: usize) -> Result<usize, HeapError> {
     for _ in 0..count {
         let id = page.item_id(current)?;
         if id.flags() != LP_REDIRECT {
-            return Ok(current);
+            return Ok((current, id));
         }
         let raw = usize::from(id.offset());
         if raw < PAGE_HEADER_SIZE {
