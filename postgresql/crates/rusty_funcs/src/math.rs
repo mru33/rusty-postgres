@@ -944,8 +944,54 @@ fn width_bucket_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
             "lower bound cannot equal upper bound".into(),
         ));
     }
-    let as_f64 = |value: &Numeric| value.to_string().parse::<f64>().unwrap_or(f64::NAN);
-    bucket_value(as_f64(&operand), as_f64(&low), as_f64(&high), count)
+    let count_numeric = Numeric::from_i64(i64::from(count));
+    let bucket = if low < high {
+        if operand < low {
+            0i64
+        } else if operand >= high {
+            i64::from(count) + 1
+        } else {
+            width_bucket_numeric_inner(&operand, &low, &high, &count_numeric, false)?
+        }
+    } else if operand > low {
+        0i64
+    } else if operand <= high {
+        i64::from(count) + 1
+    } else {
+        width_bucket_numeric_inner(&operand, &low, &high, &count_numeric, true)?
+    };
+    i32::try_from(bucket)
+        .map(Datum::Int4)
+        .map_err(|_| FuncError::Overflow)
+}
+
+fn width_bucket_numeric_inner(
+    operand: &Numeric,
+    low: &Numeric,
+    high: &Numeric,
+    count: &Numeric,
+    reversed: bool,
+) -> Result<i64, FuncError> {
+    let (numerator_base, denominator) = if reversed {
+        (low.checked_sub(operand), low.checked_sub(high))
+    } else {
+        (operand.checked_sub(low), high.checked_sub(low))
+    };
+    let numerator = numerator_base
+        .and_then(|value| value.checked_mul(count))
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    let denominator = denominator.map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    let quotient = numerator
+        .checked_div(&denominator)
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    let floored = quotient
+        .floor()
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    let bucket = floored
+        .to_i128()
+        .and_then(|value| i64::try_from(value).ok())
+        .ok_or(FuncError::Overflow)?;
+    Ok(bucket + 1)
 }
 
 /// `width_bucket(int4, int4, int4, int4)`.
