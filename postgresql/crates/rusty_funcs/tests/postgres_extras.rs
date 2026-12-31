@@ -942,7 +942,7 @@ fn factorial_computes_arbitrary_precision() {
     assert_eq!(err.sqlstate(), "22003");
     assert_eq!(
         err.to_string(),
-        "factorial of a negative number is not defined"
+        "factorial of a negative number is undefined"
     );
 }
 
