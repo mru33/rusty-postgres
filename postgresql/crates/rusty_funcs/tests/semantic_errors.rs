@@ -74,10 +74,10 @@ fn make_datetime_out_of_range_reports_datetime_field_overflow_sqlstate() {
     let err = call_err(
         &registry,
         "make_time",
-        &[Datum::Int4(24), Datum::Int4(0), Datum::Float8(0.0)],
+        &[Datum::Int4(24), Datum::Int4(0), Datum::Float8(1.0)],
     );
     assert_eq!(err.sqlstate(), "22008");
-    assert_eq!(err.to_string(), "time field value out of range: 24:00:00");
+    assert_eq!(err.to_string(), "time field value out of range: 24:00:01");
 
     let err = call_err(
         &registry,

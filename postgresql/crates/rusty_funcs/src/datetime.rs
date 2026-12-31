@@ -2101,25 +2101,22 @@ fn format_time_seconds(second: f64) -> String {
 
 /// Builds a time from fields, rounding the seconds to microseconds.
 fn checked_time(hour: i32, minute: i32, second: f64) -> Result<Time, FuncError> {
-    let valid = (0..=23).contains(&hour)
-        && (0..=59).contains(&minute)
-        && second.is_finite()
-        && (0.0..60.0).contains(&second);
-    if !valid {
-        let sec = format_time_seconds(second);
-        return Err(FuncError::DateTimeFieldOutOfRange(format!(
-            "time field value out of range: {hour}:{minute:02}:{sec}"
-        )));
-    }
-    let total_micros = i64::from(hour) * 3_600_000_000
-        + i64::from(minute) * 60_000_000
-        + (second * 1_000_000.0).round() as i64;
-    Time::from_micros(total_micros).map_err(|_| {
-        let sec = format_time_seconds(second);
+    let sec = format_time_seconds(second);
+    let out_of_range = || {
         FuncError::DateTimeFieldOutOfRange(format!(
             "time field value out of range: {hour}:{minute:02}:{sec}"
         ))
-    })
+    };
+    let valid = (0..=24).contains(&hour)
+        && (0..=59).contains(&minute)
+        && second.is_finite()
+        && (0.0..=60.0).contains(&second);
+    if !valid {
+        return Err(out_of_range());
+    }
+    let total_micros =
+        i64::from(hour) * 3_600_000_000 + i64::from(minute) * 60_000_000 + (second * 1_000_000.0).round() as i64;
+    Time::from_micros(total_micros).map_err(|_| out_of_range())
 }
 
 /// `make_time(hour, minute, second)`.
