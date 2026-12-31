@@ -642,7 +642,9 @@ impl<C: KeyComparator> BTreeIndex<C> {
             self.meta.root = new_root;
             self.meta.level = new_level;
         }
-        write_meta(&mut self.store, &self.meta)?;
+        if split {
+            write_meta(&mut self.store, &self.meta)?;
+        }
         if inserted {
             if split {
                 self.log_snapshot(BTreeWalOp::Split)?;
@@ -683,6 +685,47 @@ impl<C: KeyComparator> BTreeIndex<C> {
         tid: Tid,
         payload: Option<&[u8]>,
     ) -> Result<InsertOutcome, IndexError> {
+        let count = page.item_count();
+        if count == 0
+            || C::compare(layout::leaf_key(&page, count - 1)?, key) == std::cmp::Ordering::Less
+        {
+            let new_posting = LeafPosting {
+                key: key.to_vec(),
+                tids: vec![tid],
+                payloads: vec![payload.map(<[u8]>::to_vec)],
+            };
+            let encoded = layout::encode_leaf_posting_with(
+                &new_posting.key,
+                &new_posting.tids,
+                &new_posting.payloads,
+            );
+            if layout::item_cost(encoded.len()) <= page.free_space() {
+                page.insert_item(&encoded).map_err(|err| {
+                    IndexError::Corrupt(format!("failed to insert item: {err}"))
+                })?;
+                let mut header = header;
+                header.nentries = page.item_count() as u32;
+                layout::write_header(&mut page, &header)?;
+                self.store.write(block, &mut page)?;
+                return Ok(InsertOutcome::Done {
+                    inserted: true,
+                    high_key: posting_separator(&new_posting),
+                });
+            }
+            let mut postings = layout::read_leaf_postings(&page)?;
+            postings.push(new_posting);
+            let items = encode_postings(&postings);
+            if layout::fits(&items) {
+                layout::rebuild(&mut page, &header, &items)?;
+                self.store.write(block, &mut page)?;
+                return Ok(InsertOutcome::Done {
+                    inserted: true,
+                    high_key: last_posting_separator(&postings),
+                });
+            }
+            return self.split_leaf(block, &header, postings);
+        }
+
         let mut postings = layout::read_leaf_postings(&page)?;
         let position = postings
             .partition_point(|posting| C::compare(&posting.key, key) == std::cmp::Ordering::Less);
@@ -833,6 +876,13 @@ impl<C: KeyComparator> BTreeIndex<C> {
         let child = entries[position].child;
         let outcome = self.insert_at(child, key, tid, payload)?;
         let inserted = outcome.inserted();
+        let split = matches!(&outcome, InsertOutcome::Split { .. });
+        if !inserted && !split {
+            return Ok(InsertOutcome::Done {
+                inserted: false,
+                high_key: last_internal_separator(&entries),
+            });
+        }
         match outcome {
             InsertOutcome::Done { high_key, .. } => entries[position].high = high_key,
             InsertOutcome::Split {
@@ -1294,14 +1344,19 @@ impl<C: KeyComparator> BTreeIndex<C> {
                 }
             }
         }
+        if !deleted {
+            return Ok(DeleteOutcome {
+                deleted: false,
+                high_key: last_posting_separator(&postings),
+                underflow: false,
+            });
+        }
         let items = encode_postings(&postings);
         let underflow = underflows(&items);
-        if deleted {
-            layout::rebuild(&mut page, &header, &items)?;
-            self.store.write(block, &mut page)?;
-        }
+        layout::rebuild(&mut page, &header, &items)?;
+        self.store.write(block, &mut page)?;
         Ok(DeleteOutcome {
-            deleted,
+            deleted: true,
             high_key: last_posting_separator(&postings),
             underflow,
         })
@@ -1327,6 +1382,13 @@ impl<C: KeyComparator> BTreeIndex<C> {
             find_child_full::<C>(&entries, key, tid)
         };
         let outcome = self.delete_at(entries[position].child, key, tid)?;
+        if !outcome.deleted && !outcome.underflow {
+            return Ok(DeleteOutcome {
+                deleted: false,
+                high_key: last_internal_separator(&entries),
+                underflow: false,
+            });
+        }
         entries[position].high = outcome.high_key.clone();
         if outcome.underflow {
             self.try_merge(&mut entries, position)?;
