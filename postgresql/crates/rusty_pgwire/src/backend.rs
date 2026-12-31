@@ -4,7 +4,7 @@
 //! length header, ready to be written to the socket.
 
 use crate::format::FormatCode;
-use crate::util::{frame, push_cstr};
+use crate::util::{frame, frame_into, push_cstr};
 
 /// Description of one result column, used by [`row_description`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -348,9 +348,16 @@ pub fn backend_key_data(process_id: i32, secret_key: i32) -> Vec<u8> {
     frame(b'K', &payload)
 }
 
+/// Appends `ReadyForQuery` (`'Z'`) with the current transaction status.
+pub fn ready_for_query_into(out: &mut Vec<u8>, status: TransactionStatus) {
+    frame_into(out, b'Z', &[status.as_byte()]);
+}
+
 /// Builds `ReadyForQuery` (`'Z'`) with the current transaction status.
 pub fn ready_for_query(status: TransactionStatus) -> Vec<u8> {
-    frame(b'Z', &[status.as_byte()])
+    let mut out = Vec::with_capacity(6);
+    ready_for_query_into(&mut out, status);
+    out
 }
 
 /// Builds `NotificationResponse` (`'A'`) for an asynchronous LISTEN/NOTIFY
@@ -376,10 +383,46 @@ pub fn notification_response(process_id: i32, channel: &str, payload: &str) -> V
 /// rows still grow through the normal amortized path.
 const ROW_DESCRIPTION_HEADROOM: usize = 128;
 
+/// Resolves the effective format code for one result column.
+///
+/// An empty list means every column uses text (`0`); a single entry applies to
+/// every column; otherwise each column has its own code and missing entries
+/// default to text.
+fn result_format_code(result_formats: &[i16], index: usize) -> i16 {
+    match result_formats.len() {
+        0 => 0,
+        1 => result_formats[0],
+        _ => result_formats.get(index).copied().unwrap_or(0),
+    }
+}
+
 /// Appends a `RowDescription` (`'T'`) message to `out`.
 ///
 /// At most [`i16::MAX`] fields are encoded.
 pub fn row_description_into(out: &mut Vec<u8>, fields: &[FieldDescription]) {
+    encode_row_description(out, fields, None);
+}
+
+/// Appends a `RowDescription` (`'T'`) message whose per-column format codes
+/// come from `result_formats` instead of each field's stored `format_code`.
+///
+/// This lets a portal's bind-time result formats be applied while encoding
+/// without cloning the whole field list. The format list follows the same
+/// rules as `Bind`: empty means all text, one entry applies to every column,
+/// otherwise one code per column.
+pub fn row_description_with_formats_into(
+    out: &mut Vec<u8>,
+    fields: &[FieldDescription],
+    result_formats: &[i16],
+) {
+    encode_row_description(out, fields, Some(result_formats));
+}
+
+fn encode_row_description(
+    out: &mut Vec<u8>,
+    fields: &[FieldDescription],
+    result_formats: Option<&[i16]>,
+) {
     let count = fields.len().min(i16::MAX as usize);
     // Upper bound on the frame size: tag(1) + length(4) + count(2), then per
     // field the NUL-terminated name (<= name.len() + 1) plus 18 fixed bytes.
@@ -396,8 +439,12 @@ pub fn row_description_into(out: &mut Vec<u8>, fields: &[FieldDescription]) {
     out.push(b'T');
     out.extend_from_slice(&0i32.to_be_bytes()); // length placeholder
     out.extend_from_slice(&(count as i16).to_be_bytes());
-    for field in &fields[..count] {
+    for (index, field) in fields[..count].iter().enumerate() {
         push_cstr(out, &field.name);
+        let format_code = match result_formats {
+            Some(formats) => result_format_code(formats, index),
+            None => field.format_code,
+        };
         // Pack the six fixed-width fields into one 18-byte tail so the loop
         // performs a single bounds-checked append instead of six.
         let mut fixed = [0u8; 18];
@@ -406,7 +453,7 @@ pub fn row_description_into(out: &mut Vec<u8>, fields: &[FieldDescription]) {
         fixed[6..10].copy_from_slice(&field.type_oid.to_be_bytes());
         fixed[10..12].copy_from_slice(&field.type_size.to_be_bytes());
         fixed[12..16].copy_from_slice(&field.type_modifier.to_be_bytes());
-        fixed[16..18].copy_from_slice(&field.format_code.to_be_bytes());
+        fixed[16..18].copy_from_slice(&format_code.to_be_bytes());
         out.extend_from_slice(&fixed);
     }
     let msg_len = i32::try_from(out.len() - start - 1).unwrap_or(i32::MAX);
@@ -491,9 +538,24 @@ pub fn notice_response(fields: &ErrorFields) -> Vec<u8> {
     frame(b'N', &encode_error_fields(fields))
 }
 
+/// Appends a tag-only backend message (tag byte plus the length header).
+fn tag_message_into(out: &mut Vec<u8>, tag: u8) {
+    frame_into(out, tag, &[]);
+}
+
+/// Appends `EmptyQueryResponse` (`'I'`).
+pub fn empty_query_response_into(out: &mut Vec<u8>) {
+    tag_message_into(out, b'I');
+}
+
 /// Builds `EmptyQueryResponse` (`'I'`).
 pub fn empty_query_response() -> Vec<u8> {
     frame(b'I', &[])
+}
+
+/// Appends `ParseComplete` (`'1'`).
+pub fn parse_complete_into(out: &mut Vec<u8>) {
+    tag_message_into(out, b'1');
 }
 
 /// Builds `ParseComplete` (`'1'`).
@@ -501,9 +563,19 @@ pub fn parse_complete() -> Vec<u8> {
     frame(b'1', &[])
 }
 
+/// Appends `BindComplete` (`'2'`).
+pub fn bind_complete_into(out: &mut Vec<u8>) {
+    tag_message_into(out, b'2');
+}
+
 /// Builds `BindComplete` (`'2'`).
 pub fn bind_complete() -> Vec<u8> {
     frame(b'2', &[])
+}
+
+/// Appends `CloseComplete` (`'3'`).
+pub fn close_complete_into(out: &mut Vec<u8>) {
+    tag_message_into(out, b'3');
 }
 
 /// Builds `CloseComplete` (`'3'`).
@@ -511,9 +583,19 @@ pub fn close_complete() -> Vec<u8> {
     frame(b'3', &[])
 }
 
+/// Appends `NoData` (`'n'`).
+pub fn no_data_into(out: &mut Vec<u8>) {
+    tag_message_into(out, b'n');
+}
+
 /// Builds `NoData` (`'n'`).
 pub fn no_data() -> Vec<u8> {
     frame(b'n', &[])
+}
+
+/// Appends `PortalSuspended` (`'s'`).
+pub fn portal_suspended_into(out: &mut Vec<u8>) {
+    tag_message_into(out, b's');
 }
 
 /// Builds `PortalSuspended` (`'s'`).
@@ -521,17 +603,29 @@ pub fn portal_suspended() -> Vec<u8> {
     frame(b's', &[])
 }
 
+/// Appends `ParameterDescription` (`'t'`) from parameter type OIDs.
+///
+/// At most [`i16::MAX`] OIDs are encoded.
+pub fn parameter_description_into(out: &mut Vec<u8>, type_oids: &[i32]) {
+    let count = type_oids.len().min(i16::MAX as usize);
+    let start = out.len();
+    out.push(b't');
+    out.extend_from_slice(&0i32.to_be_bytes()); // length placeholder
+    out.extend_from_slice(&(count as i16).to_be_bytes());
+    for oid in &type_oids[..count] {
+        out.extend_from_slice(&oid.to_be_bytes());
+    }
+    let msg_len = i32::try_from(out.len() - start - 1).unwrap_or(i32::MAX);
+    out[start + 1..start + 5].copy_from_slice(&msg_len.to_be_bytes());
+}
+
 /// Builds `ParameterDescription` (`'t'`) from parameter type OIDs.
 ///
 /// At most [`i16::MAX`] OIDs are encoded.
 pub fn parameter_description(type_oids: &[i32]) -> Vec<u8> {
-    let count = type_oids.len().min(i16::MAX as usize);
-    let mut payload = Vec::with_capacity(2 + count * 4);
-    payload.extend_from_slice(&(count as i16).to_be_bytes());
-    for oid in &type_oids[..count] {
-        payload.extend_from_slice(&oid.to_be_bytes());
-    }
-    frame(b't', &payload)
+    let mut out = Vec::with_capacity(7 + type_oids.len().min(i16::MAX as usize) * 4);
+    parameter_description_into(&mut out, type_oids);
+    out
 }
 
 fn copy_response(tag: u8, format: CopyFormat, column_formats: &[i16]) -> Vec<u8> {
@@ -733,5 +827,78 @@ mod tests {
         assert_eq!(close_complete(), &b"3\0\0\0\x04"[..]);
         assert_eq!(no_data(), &b"n\0\0\0\x04"[..]);
         assert_eq!(portal_suspended(), &b"s\0\0\0\x04"[..]);
+    }
+
+    #[test]
+    fn into_builders_match_allocating_ones_and_append() {
+        let mut out = b"prefix".to_vec();
+        parse_complete_into(&mut out);
+        assert_eq!(&out[..6], b"prefix");
+        assert_eq!(&out[6..], &parse_complete()[..]);
+
+        let mut out = Vec::new();
+        bind_complete_into(&mut out);
+        assert_eq!(out, bind_complete());
+
+        let mut out = Vec::new();
+        close_complete_into(&mut out);
+        assert_eq!(out, close_complete());
+
+        let mut out = Vec::new();
+        no_data_into(&mut out);
+        assert_eq!(out, no_data());
+
+        let mut out = Vec::new();
+        portal_suspended_into(&mut out);
+        assert_eq!(out, portal_suspended());
+
+        let mut out = Vec::new();
+        empty_query_response_into(&mut out);
+        assert_eq!(out, empty_query_response());
+
+        let mut out = Vec::new();
+        ready_for_query_into(&mut out, TransactionStatus::InTransaction);
+        assert_eq!(out, ready_for_query(TransactionStatus::InTransaction));
+
+        let mut out = b"x".to_vec();
+        parameter_description_into(&mut out, &[23, 25]);
+        assert_eq!(&out[..1], b"x");
+        assert_eq!(&out[1..], &parameter_description(&[23, 25])[..]);
+    }
+
+    #[test]
+    fn row_description_with_formats_applies_without_mutating_fields() {
+        let fields = vec![
+            FieldDescription::new("a").with_type_oid(23),
+            FieldDescription::new("bb").with_type_oid(25),
+        ];
+
+        // One format code per column.
+        let mut expected = fields.clone();
+        expected[0].format_code = 1;
+        expected[1].format_code = 0;
+        let mut out = Vec::new();
+        row_description_with_formats_into(&mut out, &fields, &[1, 0]);
+        assert_eq!(out, row_description(&expected));
+
+        // A single code applies to every column.
+        let mut expected = fields.clone();
+        for field in &mut expected {
+            field.format_code = 1;
+        }
+        let mut out = Vec::new();
+        row_description_with_formats_into(&mut out, &fields, &[1]);
+        assert_eq!(out, row_description(&expected));
+
+        // An empty list means all text, matching the stored codes.
+        let mut out = Vec::new();
+        row_description_with_formats_into(&mut out, &fields, &[]);
+        let mut plain = Vec::new();
+        row_description_into(&mut plain, &fields);
+        assert_eq!(out, plain);
+
+        // The shared field list is not modified by encoding.
+        assert_eq!(fields[0].format_code, 0);
+        assert_eq!(fields[1].format_code, 0);
     }
 }
