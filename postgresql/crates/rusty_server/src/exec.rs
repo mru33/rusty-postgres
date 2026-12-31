@@ -519,7 +519,12 @@ fn eval_unary(op: UnaryOp, value: Value) -> Result<Value, DbError> {
     }
     match op {
         UnaryOp::Plus => match value.datum {
-            Datum::Int2(_) | Datum::Int4(_) | Datum::Int8(_) | Datum::Numeric(_) => Ok(value),
+            Datum::Int2(_)
+            | Datum::Int4(_)
+            | Datum::Int8(_)
+            | Datum::Numeric(_)
+            | Datum::Float4(_)
+            | Datum::Float8(_) => Ok(value),
             _ => Err(operator_error("+", &value)),
         },
         UnaryOp::Minus => match value.datum {
@@ -533,6 +538,8 @@ fn eval_unary(op: UnaryOp, value: Value) -> Result<Value, DbError> {
                 None => negate_numeric(number),
             },
             Datum::Numeric(number) => negate_numeric_text(&number),
+            Datum::Float4(number) => Ok(Value::from_datum(Datum::Float4(-number))),
+            Datum::Float8(number) => Ok(Value::from_datum(Datum::Float8(-number))),
             _ => Err(operator_error("-", &value)),
         },
         UnaryOp::Not => match value.datum {
@@ -2160,6 +2167,65 @@ mod tests {
             eval("SELECT 2147483648").unwrap().datum,
             Datum::Int8(2_147_483_648)
         );
+    }
+
+    #[test]
+    fn unary_minus_and_plus_float() {
+        assert_eq!(
+            eval("SELECT -1.5::float8").unwrap().datum,
+            Datum::Float8(-1.5)
+        );
+        assert_eq!(
+            eval("SELECT -1.5::float4").unwrap().datum,
+            Datum::Float4(-1.5)
+        );
+        assert_eq!(
+            eval("SELECT -(-1.5::float8)").unwrap().datum,
+            Datum::Float8(1.5)
+        );
+        assert_eq!(
+            eval("SELECT -abs(-2.5::float8)").unwrap().datum,
+            Datum::Float8(-2.5)
+        );
+        assert_eq!(
+            eval("SELECT +1.5::float8").unwrap().datum,
+            Datum::Float8(1.5)
+        );
+        assert_eq!(
+            eval("SELECT +1.5::float4").unwrap().datum,
+            Datum::Float4(1.5)
+        );
+        assert_eq!(
+            eval("SELECT - 'Infinity'::float8").unwrap().datum,
+            Datum::Float8(f64::NEG_INFINITY)
+        );
+        assert_eq!(
+            eval("SELECT - '-Infinity'::float8").unwrap().datum,
+            Datum::Float8(f64::INFINITY)
+        );
+        let nan = eval("SELECT - 'NaN'::float8").unwrap().datum;
+        match nan {
+            Datum::Float8(v) => assert!(v.is_nan()),
+            other => panic!("expected float8 NaN, got {other:?}"),
+        }
+        let neg_zero = eval("SELECT -0.0::float8").unwrap().datum;
+        match neg_zero {
+            Datum::Float8(v) => {
+                assert_eq!(v, 0.0);
+                assert!(v.is_sign_negative());
+            }
+            other => panic!("expected float8 -0.0, got {other:?}"),
+        }
+        let neg_zero_f4 = eval("SELECT -0.0::float4").unwrap().datum;
+        match neg_zero_f4 {
+            Datum::Float4(v) => {
+                assert_eq!(v, 0.0);
+                assert!(v.is_sign_negative());
+            }
+            other => panic!("expected float4 -0.0, got {other:?}"),
+        }
+        let err = eval("SELECT - 'abc'::text").unwrap_err();
+        assert_eq!(err.code, "42883");
     }
 
     #[test]
