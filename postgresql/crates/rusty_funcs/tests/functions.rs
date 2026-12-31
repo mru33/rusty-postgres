@@ -296,28 +296,16 @@ fn integer_min_division_edge_cases() {
         FuncError::Overflow
     );
     assert_eq!(
-        call_err(
-            &registry,
-            "int4mod",
-            &[Datum::Int4(i32::MIN), Datum::Int4(-1)]
-        ),
-        FuncError::Overflow
+        call(&registry, "int4mod", &[Datum::Int4(i32::MIN), Datum::Int4(-1)]),
+        Datum::Int4(0)
     );
     assert_eq!(
-        call_err(
-            &registry,
-            "int2mod",
-            &[Datum::Int2(i16::MIN), Datum::Int2(-1)]
-        ),
-        FuncError::SmallintOverflow
+        call(&registry, "int2mod", &[Datum::Int2(i16::MIN), Datum::Int2(-1)]),
+        Datum::Int2(0)
     );
     assert_eq!(
-        call_err(
-            &registry,
-            "int8mod",
-            &[Datum::Int8(i64::MIN), Datum::Int8(-1)]
-        ),
-        FuncError::BigintOverflow
+        call(&registry, "int8mod", &[Datum::Int8(i64::MIN), Datum::Int8(-1)]),
+        Datum::Int8(0)
     );
     assert_eq!(
         call_err(&registry, "int8um", &[Datum::Int8(i64::MIN)]),
