@@ -1305,6 +1305,81 @@ fn fast_update_spec(statement: &Statement) -> Option<FastUpdateSpec> {
     })
 }
 
+#[derive(Clone)]
+enum FastInsertValue {
+    Literal(rusty_sql::ast::Literal),
+    Param(u32),
+    Cast {
+        value: Box<FastInsertValue>,
+        type_name: rusty_sql::ast::TypeName,
+    },
+    UnaryMinus(Box<FastInsertValue>),
+}
+
+#[derive(Clone)]
+struct FastInsertSpec {
+    table: ObjectName,
+    columns: Vec<String>,
+    rows: Vec<Vec<FastInsertValue>>,
+}
+
+fn fast_insert_value(expr: &rusty_sql::ast::Expr) -> Option<FastInsertValue> {
+    match &expr.kind {
+        rusty_sql::ast::ExprKind::Literal(lit) => Some(FastInsertValue::Literal(lit.clone())),
+        rusty_sql::ast::ExprKind::Parameter(n) => Some(FastInsertValue::Param(*n)),
+        rusty_sql::ast::ExprKind::Cast { expr, type_name } => Some(FastInsertValue::Cast {
+            value: Box::new(fast_insert_value(expr)?),
+            type_name: type_name.clone(),
+        }),
+        rusty_sql::ast::ExprKind::Unary { op: rusty_sql::ast::UnaryOp::Minus, expr } => {
+            Some(FastInsertValue::UnaryMinus(Box::new(fast_insert_value(expr)?)))
+        }
+        rusty_sql::ast::ExprKind::Unary { op: rusty_sql::ast::UnaryOp::Plus, expr } => {
+            fast_insert_value(expr)
+        }
+        _ => None,
+    }
+}
+
+fn fast_insert_spec(statement: &Statement) -> Option<FastInsertSpec> {
+    let Statement::Insert(insert) = statement else {
+        return None;
+    };
+    if insert.with.is_some()
+        || insert.alias.is_some()
+        || !insert.returning.is_empty()
+        || insert.on_conflict.is_some()
+        || insert.overriding.is_some()
+    {
+        return None;
+    }
+    let InsertSource::Values(rows) = &insert.source else {
+        return None;
+    };
+    if rows.is_empty() {
+        return None;
+    }
+    let columns = if insert.columns.is_empty() {
+        // positional insert; caller will map by relation order
+        Vec::new()
+    } else {
+        insert.columns.iter().map(|c| c.value.clone()).collect()
+    };
+    let mut out_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut out = Vec::with_capacity(row.len());
+        for expr in row {
+            out.push(fast_insert_value(expr)?);
+        }
+        out_rows.push(out);
+    }
+    Some(FastInsertSpec {
+        table: insert.table.clone(),
+        columns,
+        rows: out_rows,
+    })
+}
+
 fn fast_delete_spec(statement: &Statement) -> Option<FastDeleteSpec> {
     let Statement::Delete(delete) = statement else {
         return None;
@@ -26203,6 +26278,204 @@ impl EngineInner {
         true
     }
 
+    fn fast_insert_relation_safe(&self, relation: &Relation, user: &str) -> bool {
+        if relation.is_partitioned() || relation.is_system() {
+            return false;
+        }
+        if relation.row_security
+            || self
+                .ddl
+                .policies
+                .values()
+                .any(|p| p.relation == relation.oid.value())
+        {
+            return false;
+        }
+        if self.has_triggers(relation.oid.value(), "INSERT") {
+            return false;
+        }
+        // bail if relation participates in foreign keys (incoming or outgoing)
+        if self.ddl.foreign_keys.values().any(|fk| {
+            fk.relation == relation.oid.value() || fk.referenced_relation == relation.oid.value()
+        }) {
+            return false;
+        }
+        // keep shape narrow: no generated/identity/sequence defaults needing full eval
+        if relation.columns.iter().any(|a| {
+            !a.dropped
+                && a.default_expr.as_deref().is_some_and(|d| {
+                    let l = d.to_lowercase();
+                    l.contains("nextval") || l.contains("generated")
+                })
+        }) {
+            return false;
+        }
+        if relation.columns.iter().any(|a| a.dropped) {
+            return false;
+        }
+        // respect relation privileges as currently enforced elsewhere is minimal; keep existing behavior.
+        let _ = user;
+        true
+    }
+
+    fn fast_insert_resolve_value(
+        &self,
+        value: &FastInsertValue,
+        target_type_oid: u32,
+        params: &[Datum],
+    ) -> Option<Datum> {
+        match value {
+            FastInsertValue::Literal(lit) => literal_to_datum_for_type(lit, target_type_oid),
+            FastInsertValue::Param(n) => {
+                let idx0 = (*n as usize).saturating_sub(1);
+                let d = params.get(idx0)?.clone();
+                coerce_fast_param_datum(d, target_type_oid)
+            }
+            FastInsertValue::Cast { value, type_name } => {
+                let (_, exec_oid) = self.resolve_declared_type_name(type_name).ok()?;
+                let inner = self.fast_insert_resolve_value(value, exec_oid, params)?;
+                // If cast target differs from column target, coerce through text/known cases.
+                if exec_oid == target_type_oid {
+                    Some(inner)
+                } else {
+                    coerce_fast_param_datum(inner, target_type_oid)
+                }
+            }
+            FastInsertValue::UnaryMinus(inner) => {
+                let d = self.fast_insert_resolve_value(inner, target_type_oid, params)?;
+                match d {
+                    Datum::Int2(v) => Some(Datum::Int2(-v)),
+                    Datum::Int4(v) => Some(Datum::Int4(-v)),
+                    Datum::Int8(v) => Some(Datum::Int8(-v)),
+                    Datum::Float4(v) => Some(Datum::Float4(-v)),
+                    Datum::Float8(v) => Some(Datum::Float8(-v)),
+                    Datum::Numeric(n) => rusty_types::Numeric::parse(&format!("-{n}")).ok().map(Datum::Numeric),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn try_fast_insert(
+        &mut self,
+        statement: &Statement,
+        params: &[rusty_types::Datum],
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        user: &str,
+        session_id: i32,
+        command_counter: &mut u32,
+    ) -> Result<Option<QueryResult>, DbError> {
+        let Some(spec) = fast_insert_spec(statement) else {
+            return Ok(None);
+        };
+        let relation = match self.resolve_relation(&spec.table) {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        };
+        if !self.fast_insert_relation_safe(&relation, user) {
+            return Ok(None);
+        }
+        let relation_oid = relation.oid;
+        let relation_access_method = relation.options.access_method.clone();
+        let method = AccessMethod::from_name(&relation_access_method);
+        if !matches!(method, AccessMethod::Heap) {
+            return Ok(None);
+        }
+
+        let visible_attrs: Vec<_> = relation.visible_attributes().cloned().collect();
+        let col_names: Vec<String> = if spec.columns.is_empty() {
+            visible_attrs.iter().map(|a| a.name.clone()).collect()
+        } else {
+            spec.columns.clone()
+        };
+        if col_names.is_empty() {
+            return Ok(None);
+        }
+
+        // Map target columns to physical positions and type oids.
+        let mut targets: Vec<(usize, u32)> = Vec::with_capacity(col_names.len());
+        for name in &col_names {
+            let mut found = None;
+            for (pos, attr) in relation.columns.iter().enumerate() {
+                if attr.dropped {
+                    continue;
+                }
+                if attr.name == *name {
+                    found = Some((pos, attr.type_oid.value()));
+                    break;
+                }
+            }
+            let Some(t) = found else {
+                return Ok(None);
+            };
+            // reject duplicate target columns
+            if targets.iter().any(|(p, _)| *p == t.0) {
+                return Ok(None);
+            }
+            targets.push(t);
+        }
+
+        // Ensure every visible column is provided (normalize_insert should have done this).
+        if targets.len() != visible_attrs.len() {
+            return Ok(None);
+        }
+
+        // Build full rows.
+        let mut rows: Vec<Vec<Datum>> = Vec::with_capacity(spec.rows.len());
+        for src_row in &spec.rows {
+            if src_row.len() != targets.len() {
+                return Ok(None);
+            }
+            let mut row = vec![Datum::Null; relation.columns.len()];
+            for (value, (pos, type_oid)) in src_row.iter().zip(targets.iter()) {
+                let Some(datum) = self.fast_insert_resolve_value(value, *type_oid, params) else {
+                    return Ok(None);
+                };
+                row[*pos] = datum;
+            }
+            // any dropped column stays null (we bailed above if dropped existed)
+            rows.push(row);
+        }
+
+        let mut store = self.take_heap_store(snapshot, xid, command_id, Some(relation_oid), session_id, user, &std::iter::once(relation_oid.value()).collect());
+        let mut failure: Option<DbError> = None;
+        let mut inserted: usize = 0;
+        for row in &rows {
+            match store.apply_insert_row(relation_oid, method, row) {
+                Ok(_) => {
+                    inserted += 1;
+                    *command_counter = command_counter.saturating_add(1);
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+
+        let logical_changes = store.logical_changes.clone();
+        let dirty = store.dirty.clone();
+        self.relations = store.relations;
+        self.indexes = store.indexes;
+        self.clog = store.clog;
+        for oid in dirty {
+            if let Some(TableStorage::Columnar(table)) = self.relations.get_mut(&oid) {
+                if let Err(e) = table.flush().map_err(columnar_error) {
+                    if failure.is_none() {
+                        failure = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        self.record_logical_changes(xid, logical_changes);
+        Ok(Some(QueryResult::command(format!("INSERT 0 {inserted}"))))
+    }
+
     fn try_fast_delete(
         &mut self,
         statement: &Statement,
@@ -27198,6 +27471,9 @@ impl EngineInner {
                 database,
                 command_counter,
             );
+        }
+        if let Some(result) = self.try_fast_insert(&statement, params, snapshot, xid, command_id, user, session_id, command_counter)? {
+            return Ok(result);
         }
         if let Some(result) = self.try_fast_update(&statement, params, snapshot, xid, command_id, user, session_id, command_counter)? {
             return Ok(result);
