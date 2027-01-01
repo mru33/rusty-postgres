@@ -553,23 +553,111 @@ fn map_int_overflow(err: FuncError, target: u32) -> FuncError {
 /// Parses an integer literal in PostgreSQL's integer input syntax.
 fn parse_integer_text(text: &str, target: u32) -> Result<i128, FuncError> {
     let trimmed = text.trim();
-    match trimmed.parse::<i128>() {
-        Ok(parsed) => Ok(parsed),
-        Err(_) => {
-            // A syntactically valid integer that does not fit i128 is out of
-            // range for every PostgreSQL integer type (SQLSTATE 22003), not an
-            // invalid-text-syntax error.
-            let digits = trimmed
-                .strip_prefix('+')
-                .or_else(|| trimmed.strip_prefix('-'))
-                .unwrap_or(trimmed);
-            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                Err(integer_text_out_of_range(text, target))
-            } else {
-                Err(invalid_text(integer_type_name(target), text))
-            }
+    let (sign, unsigned) = match trimmed.as_bytes().first() {
+        Some(b'+') => (1i8, &trimmed[1..]),
+        Some(b'-') => (-1i8, &trimmed[1..]),
+        _ => (1i8, trimmed),
+    };
+    let (radix, digits, prefixed) = integer_radix_prefix(unsigned);
+    if !is_valid_integer_digits(digits, radix, prefixed) {
+        return Err(invalid_text(integer_type_name(target), text));
+    }
+    let mut magnitude: u128 = 0;
+    for &byte in digits.as_bytes() {
+        if byte == b'_' {
+            continue;
+        }
+        let digit = integer_digit_value(byte, radix)
+            .ok_or_else(|| invalid_text(integer_type_name(target), text))?;
+        magnitude = magnitude
+            .checked_mul(u128::from(radix))
+            .and_then(|value| value.checked_add(u128::from(digit)))
+            .ok_or_else(|| integer_text_out_of_range(text, target))?;
+    }
+    let signed = if sign < 0 {
+        let limit = (i128::MAX as u128) + 1;
+        if magnitude > limit {
+            return Err(integer_text_out_of_range(text, target));
+        }
+        if magnitude == limit {
+            i128::MIN
+        } else {
+            -(magnitude as i128)
+        }
+    } else {
+        if magnitude > i128::MAX as u128 {
+            return Err(integer_text_out_of_range(text, target));
+        }
+        magnitude as i128
+    };
+    Ok(signed)
+}
+
+/// Splits an unsigned integer literal into radix, digit text, and whether a
+/// non-decimal prefix was present.
+fn integer_radix_prefix(text: &str) -> (u32, &str, bool) {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'0' {
+        match bytes[1] {
+            b'x' | b'X' => return (16, &text[2..], true),
+            b'o' | b'O' => return (8, &text[2..], true),
+            b'b' | b'B' => return (2, &text[2..], true),
+            _ => {}
         }
     }
+    (10, text, false)
+}
+
+/// Validates integer digit syntax for the given radix.
+fn is_valid_integer_digits(digits: &str, radix: u32, prefixed: bool) -> bool {
+    if digits.is_empty() {
+        return false;
+    }
+    let bytes = digits.as_bytes();
+    let mut saw_digit = false;
+    let mut prev_underscore = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == b'_' {
+            if prev_underscore || index + 1 >= bytes.len() {
+                return false;
+            }
+            if index == 0 {
+                if !prefixed || !is_digit_for_radix(bytes[index + 1], radix) {
+                    return false;
+                }
+            } else {
+                if !is_digit_for_radix(bytes[index - 1], radix)
+                    || !is_digit_for_radix(bytes[index + 1], radix)
+                {
+                    return false;
+                }
+            }
+            prev_underscore = true;
+            continue;
+        }
+        if !is_digit_for_radix(byte, radix) {
+            return false;
+        }
+        saw_digit = true;
+        prev_underscore = false;
+    }
+    saw_digit && !prev_underscore
+}
+
+/// Returns whether `byte` is a valid digit for `radix`.
+fn is_digit_for_radix(byte: u8, radix: u32) -> bool {
+    integer_digit_value(byte, radix).is_some()
+}
+
+/// Converts an ASCII digit to its numeric value for `radix`.
+fn integer_digit_value(byte: u8, radix: u32) -> Option<u32> {
+    let value = match byte {
+        b'0'..=b'9' => (byte - b'0') as u32,
+        b'a'..=b'f' => (byte - b'a' + 10) as u32,
+        b'A'..=b'F' => (byte - b'A' + 10) as u32,
+        _ => return None,
+    };
+    (value < radix).then_some(value)
 }
 
 /// Returns PostgreSQL's out-of-range error for an integer text input.
