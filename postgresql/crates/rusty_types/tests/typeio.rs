@@ -563,3 +563,48 @@ fn type_io_error_is_std_error() {
     let error: Box<dyn std::error::Error> = Box::new(TypeIoError::new("22003", "overflow"));
     assert_eq!(error.to_string(), "overflow");
 }
+
+#[test]
+fn integer_text_accepts_underscore_separators() {
+    assert_eq!(TypeIo::from_text(OID_INT2, "1_000").unwrap(), Datum::Int2(1000));
+    assert_eq!(TypeIo::from_text(OID_INT4, "1_000_000").unwrap(), Datum::Int4(1_000_000));
+    assert_eq!(
+        TypeIo::from_text(OID_INT8, "9_223_372_036_854_775_807").unwrap(),
+        Datum::Int8(i64::MAX)
+    );
+    assert_eq!(TypeIo::from_text(OID_INT4, "-1_0").unwrap(), Datum::Int4(-10));
+    assert_eq!(TypeIo::from_text(OID_INT4, "+1_0").unwrap(), Datum::Int4(10));
+    assert_eq!(TypeIo::from_text(OID_INT4, "  1_000  ").unwrap(), Datum::Int4(1000));
+}
+
+#[test]
+fn integer_text_rejects_invalid_underscore_separators() {
+    for input in ["_100", "100_", "+_100", "1__000", "1_"] {
+        let error = TypeIo::from_text(OID_INT4, input).unwrap_err();
+        assert_eq!(error.sqlstate(), "22P02", "{input}");
+    }
+}
+
+#[test]
+fn numeric_text_accepts_underscore_separators() {
+    assert_eq!(
+        TypeIo::from_text(OID_NUMERIC, "1_234.567_89").unwrap(),
+        Datum::Numeric("1234.56789".parse().unwrap())
+    );
+    assert_eq!(
+        TypeIo::from_text(OID_NUMERIC, "-1_2.3_4").unwrap(),
+        Datum::Numeric("-12.34".parse().unwrap())
+    );
+    assert_eq!(
+        TypeIo::from_text(OID_NUMERIC, "1_2e1_0").unwrap(),
+        Datum::Numeric("120000000000".parse().unwrap())
+    );
+}
+
+#[test]
+fn numeric_text_rejects_invalid_underscore_separators() {
+    for input in ["_1.2", "1._2", "1_.2", "1.2_", "1__2", "1e_10", "1e10_"] {
+        let error = TypeIo::from_text(OID_NUMERIC, input).unwrap_err();
+        assert_eq!(error.sqlstate(), "22P02", "{input}");
+    }
+}

@@ -334,19 +334,40 @@ impl Numeric {
 
         let mut digits = String::new();
         let mut saw_digit = false;
-        while index < bytes.len() && bytes[index].is_ascii_digit() {
-            digits.push(bytes[index] as char);
-            index += 1;
-            saw_digit = true;
+        while index < bytes.len() {
+            if bytes[index].is_ascii_digit() {
+                digits.push(bytes[index] as char);
+                index += 1;
+                saw_digit = true;
+            } else if bytes[index] == b'_'
+                && index > 0
+                && bytes[index - 1].is_ascii_digit()
+                && bytes.get(index + 1).is_some_and(|b| b.is_ascii_digit())
+            {
+                index += 1;
+            } else {
+                break;
+            }
         }
         let mut fractional_digits: i64 = 0;
         if index < bytes.len() && bytes[index] == b'.' {
             index += 1;
-            while index < bytes.len() && bytes[index].is_ascii_digit() {
-                digits.push(bytes[index] as char);
-                index += 1;
-                fractional_digits += 1;
-                saw_digit = true;
+            let mut saw_frac_digit = false;
+            while index < bytes.len() {
+                if bytes[index].is_ascii_digit() {
+                    digits.push(bytes[index] as char);
+                    index += 1;
+                    fractional_digits += 1;
+                    saw_digit = true;
+                    saw_frac_digit = true;
+                } else if bytes[index] == b'_'
+                    && saw_frac_digit
+                    && bytes.get(index + 1).is_some_and(|b| b.is_ascii_digit())
+                {
+                    index += 1;
+                } else {
+                    break;
+                }
             }
         }
         if !saw_digit {
@@ -361,14 +382,24 @@ impl Numeric {
                 exponent_negative = bytes[index] == b'-';
                 index += 1;
             }
-            let start = index;
-            while index < bytes.len() && bytes[index].is_ascii_digit() {
-                index += 1;
+            let mut exponent_digits = String::new();
+            while index < bytes.len() {
+                if bytes[index].is_ascii_digit() {
+                    exponent_digits.push(bytes[index] as char);
+                    index += 1;
+                } else if bytes[index] == b'_'
+                    && !exponent_digits.is_empty()
+                    && bytes.get(index + 1).is_some_and(|b| b.is_ascii_digit())
+                {
+                    index += 1;
+                } else {
+                    break;
+                }
             }
-            if start == index {
+            if exponent_digits.is_empty() {
                 return Err(invalid(input));
             }
-            let magnitude: i64 = text[start..index]
+            let magnitude: i64 = exponent_digits
                 .parse()
                 .map_err(|_| TypeError::OutOfRange(format!("exponent in {input:?}")))?;
             exponent = if exponent_negative {
