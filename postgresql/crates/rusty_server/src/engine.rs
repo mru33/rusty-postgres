@@ -5058,33 +5058,87 @@ impl HeapStore {
         if rows.is_empty() {
             return Ok(0);
         }
+        let rel_index_oids: Vec<u32> = self
+            .indexes
+            .iter()
+            .filter_map(|(index_oid, index)| {
+                if index.entry.relation == oid {
+                    Some(*index_oid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let has_virtual = self.has_virtual_generated_columns(oid);
+        let has_generated = self
+            .generated_columns
+            .get(&oid.value())
+            .is_some_and(|defs| !defs.is_empty());
+        let has_constraints = self
+            .check_constraints
+            .get(&oid.value())
+            .is_some_and(|defs| !defs.is_empty())
+            || self
+                .domain_constraints
+                .get(&oid.value())
+                .is_some_and(|defs| !defs.is_empty())
+            || self
+                .view_checks
+                .iter()
+                .any(|check| check.relation_oid == oid.value());
+
         let mut stored_rows: Vec<Vec<Datum>> = Vec::with_capacity(rows.len());
-        let mut seen: BTreeMap<u32, BTreeSet<Vec<u8>>> = BTreeMap::new();
+        let mut row_index_keys: Vec<Vec<(u32, Vec<Datum>)>> = if rel_index_oids.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(rows.len())
+        };
+        let mut seen: std::collections::BTreeMap<u32, std::collections::BTreeSet<Vec<u8>>> =
+            std::collections::BTreeMap::new();
+
         for row in rows {
             let mut row = row.clone();
-            self.compute_generated_columns(oid, &mut row)?;
-            self.compute_virtual_generated_columns(oid, &mut row)?;
-            self.check_rls_with_check(oid, &row, RlsCommand::Insert)?;
-            self.check_row_constraints(oid, &row)?;
-            self.check_unique(oid, &row, &[])?;
-            for (index_oid, index) in &self.indexes {
-                if index.entry.relation != oid || !index.entry.unique {
-                    continue;
-                }
-                if !index_row_matches(index, &row)? {
-                    continue;
-                }
-                let key = index_key(index, &row)?;
-                let key_bytes = IndexStorage::key_bytes(&key);
-                let bucket = seen.entry(*index_oid).or_default();
-                if !bucket.insert(key_bytes) {
-                    return Err(unique_violation(&index.entry.name));
-                }
+            if has_generated {
+                self.compute_generated_columns(oid, &mut row)?;
             }
-            self.check_row_foreign_keys(oid, &row)?;
-            let mut stored = row;
-            self.clear_virtual_generated_columns(oid, &mut stored);
-            stored_rows.push(stored);
+            if has_virtual {
+                self.compute_virtual_generated_columns(oid, &mut row)?;
+            }
+            // Caller (fast_insert_relation_safe) guarantees no RLS/FK/triggers.
+            if has_constraints {
+                self.check_row_constraints(oid, &row)?;
+            }
+
+            if !rel_index_oids.is_empty() {
+                let mut keys_for_row: Vec<(u32, Vec<Datum>)> =
+                    Vec::with_capacity(rel_index_oids.len());
+                for index_oid in &rel_index_oids {
+                    let Some(index) = self.indexes.get(index_oid) else {
+                        continue;
+                    };
+                    if !index_row_matches(index, &row)? {
+                        continue;
+                    }
+                    let key = index_key(index, &row)?;
+                    if index.entry.unique {
+                        if unique_key_conflict(index, &key, &[], &self.clog) {
+                            return Err(unique_violation(&index.entry.name));
+                        }
+                        let key_bytes = IndexStorage::key_bytes(&key);
+                        let bucket = seen.entry(*index_oid).or_default();
+                        if !bucket.insert(key_bytes) {
+                            return Err(unique_violation(&index.entry.name));
+                        }
+                    }
+                    keys_for_row.push((*index_oid, key));
+                }
+                row_index_keys.push(keys_for_row);
+            }
+
+            if has_virtual {
+                self.clear_virtual_generated_columns(oid, &mut row);
+            }
+            stored_rows.push(row);
         }
 
         let xid = self.xid;
@@ -5103,29 +5157,59 @@ impl HeapStore {
             table.insert_batch(&batch).map_err(heap_error)?
         };
 
-        for (row, tid) in stored_rows.iter().zip(tids.into_iter()) {
-            let raw_tid = encode_heap_tid(tid);
-            self.index_add(oid, row, raw_tid, xid)?;
-            if self.track_undo && xid.is_normal() {
-                self.undo.borrow_mut().record(
-                    xid.as_u32(),
-                    command_id.as_u32(),
-                    UndoEntry::Insert {
-                        oid: oid.value(),
-                        tid: raw_tid,
-                    },
-                );
-            }
-            self.logical_changes.push(CapturedDmlChange {
-                relation_oid: oid.value(),
-                old_tid: None,
-                new_tid: Some(raw_tid),
-                kind: CapturedDmlKind::Insert {
-                    tuple: row.clone(),
-                },
-            });
-        }
+        let track_undo = self.track_undo && xid.is_normal();
+        let oid_value = oid.value();
         let count = stored_rows.len();
+        if rel_index_oids.is_empty() {
+            for (row, tid) in stored_rows.into_iter().zip(tids.into_iter()) {
+                let raw_tid = encode_heap_tid(tid);
+                if track_undo {
+                    self.undo.borrow_mut().record(
+                        xid.as_u32(),
+                        command_id.as_u32(),
+                        UndoEntry::Insert {
+                            oid: oid_value,
+                            tid: raw_tid,
+                        },
+                    );
+                }
+                self.logical_changes.push(CapturedDmlChange {
+                    relation_oid: oid_value,
+                    old_tid: None,
+                    new_tid: Some(raw_tid),
+                    kind: CapturedDmlKind::Insert { tuple: row },
+                });
+            }
+        } else {
+            for ((row, keys_for_row), tid) in stored_rows
+                .into_iter()
+                .zip(row_index_keys.into_iter())
+                .zip(tids.into_iter())
+            {
+                let raw_tid = encode_heap_tid(tid);
+                for (index_oid, key) in keys_for_row {
+                    if let Some(index) = self.indexes.get_mut(&index_oid) {
+                        index.insert(key, raw_tid, xid)?;
+                    }
+                }
+                if track_undo {
+                    self.undo.borrow_mut().record(
+                        xid.as_u32(),
+                        command_id.as_u32(),
+                        UndoEntry::Insert {
+                            oid: oid_value,
+                            tid: raw_tid,
+                        },
+                    );
+                }
+                self.logical_changes.push(CapturedDmlChange {
+                    relation_oid: oid_value,
+                    old_tid: None,
+                    new_tid: Some(raw_tid),
+                    kind: CapturedDmlKind::Insert { tuple: row },
+                });
+            }
+        }
         self.dirty.insert(oid.value());
         self.stats
             .record_modification(oid.value(), count as u64, 0, 0);
