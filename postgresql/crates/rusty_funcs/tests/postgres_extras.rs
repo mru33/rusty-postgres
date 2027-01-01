@@ -821,6 +821,14 @@ fn make_interval_combines_fields() {
 }
 
 #[test]
+fn make_interval_defaults_to_zero() {
+    let registry = Registry::bootstrap();
+    let interval = call(&registry, "make_interval", &[]);
+    assert_eq!(interval, Datum::Interval(Interval::new(0, 0, 0)));
+    assert_eq!(interval.to_string(), "00:00:00");
+}
+
+#[test]
 fn justify_functions_normalize_intervals() {
     let registry = Registry::bootstrap();
     assert_eq!(
