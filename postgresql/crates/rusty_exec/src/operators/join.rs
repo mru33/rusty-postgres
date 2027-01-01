@@ -105,6 +105,7 @@ impl HashJoinNode {
 
     /// Drains the build side into the hash table.
     fn build_side(&mut self) -> Result<(), ExecError> {
+        let mut key_scratch: Vec<HashKey> = Vec::new();
         loop {
             let batch = match self.build.next_batch() {
                 Some(Ok(batch)) => batch,
@@ -119,19 +120,28 @@ impl HashJoinNode {
                 .iter()
                 .map(|(_, build)| build.eval_ref(&batch))
                 .collect::<Result<Vec<_>, _>>()?;
+            if key_scratch.capacity() < key_vectors.len() {
+                key_scratch.reserve(key_vectors.len() - key_scratch.capacity());
+            }
             for (index, row) in rows.into_iter().enumerate() {
-                let key: Vec<HashKey> = key_vectors
-                    .iter()
-                    .map(|vector| HashKey::from_datum(&vector.get(index).unwrap_or(Datum::Null)))
-                    .collect();
-                if key.iter().any(|key| matches!(key, HashKey::Null)) {
+                key_scratch.clear();
+                key_scratch.extend(
+                    key_vectors
+                        .iter()
+                        .map(|vector| HashKey::from_vector(vector, index)),
+                );
+                if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
                     self.build_has_null_key = true;
                 }
                 let position = self.build_rows.len();
                 self.build_rows.push(row);
                 self.build_tids
                     .push(batch.tid(index).unwrap_or(Tid::INVALID));
-                self.hash.entry(key).or_default().push(position);
+                if let Some(bucket) = self.hash.get_mut(key_scratch.as_slice()) {
+                    bucket.push(position);
+                } else {
+                    self.hash.insert(key_scratch.clone(), vec![position]);
+                }
             }
         }
         self.matched_build = vec![false; self.build_rows.len()];
@@ -157,6 +167,7 @@ impl HashJoinNode {
         } else {
             preservation.right
         };
+        let mut key_scratch: Vec<HashKey> = Vec::with_capacity(key_vectors.len());
 
         // Fast path: no join filter. Avoid materializing candidate batches and
         // emit matches directly.
@@ -167,16 +178,19 @@ impl HashJoinNode {
                     return Ok(());
                 }
                 for row in 0..batch.len() {
-                    let key: Vec<HashKey> = key_vectors
-                        .iter()
-                        .map(|vector| {
-                            HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null))
-                        })
-                        .collect();
-                    if key.iter().any(|key| matches!(key, HashKey::Null)) {
+                    key_scratch.clear();
+                    key_scratch.extend(
+                        key_vectors
+                            .iter()
+                            .map(|vector| HashKey::from_vector(vector, row)),
+                    );
+                    if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
                         continue;
                     }
-                    let has_match = self.hash.get(&key).is_some_and(|m| !m.is_empty());
+                    let has_match = self
+                        .hash
+                        .get(key_scratch.as_slice())
+                        .is_some_and(|m| !m.is_empty());
                     let keep = if anti { !has_match } else { has_match };
                     if keep {
                         self.output.push(batch.row(row).unwrap_or_default());
@@ -188,11 +202,13 @@ impl HashJoinNode {
             }
 
             for row in 0..batch.len() {
-                let key: Vec<HashKey> = key_vectors
-                    .iter()
-                    .map(|vector| HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null)))
-                    .collect();
-                if key.iter().any(|key| matches!(key, HashKey::Null)) {
+                key_scratch.clear();
+                key_scratch.extend(
+                    key_vectors
+                        .iter()
+                        .map(|vector| HashKey::from_vector(vector, row)),
+                );
+                if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
                     if preserve_probe {
                         let probe_row = batch.row(row).unwrap_or_default();
                         self.output.push(self.probe_only(probe_row));
@@ -200,7 +216,7 @@ impl HashJoinNode {
                     }
                     continue;
                 }
-                let Some(matches) = self.hash.get(&key) else {
+                let Some(matches) = self.hash.get(key_scratch.as_slice()) else {
                     if preserve_probe {
                         let probe_row = batch.row(row).unwrap_or_default();
                         self.output.push(self.probe_only(probe_row));
@@ -250,15 +266,17 @@ impl HashJoinNode {
         let mut build_index: Vec<usize> = Vec::new();
         let mut probe_has_null_key = vec![false; batch.len()];
         for row in 0..batch.len() {
-            let key: Vec<HashKey> = key_vectors
-                .iter()
-                .map(|vector| HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null)))
-                .collect();
-            if key.iter().any(|key| matches!(key, HashKey::Null)) {
+            key_scratch.clear();
+            key_scratch.extend(
+                key_vectors
+                    .iter()
+                    .map(|vector| HashKey::from_vector(vector, row)),
+            );
+            if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
                 probe_has_null_key[row] = true;
                 continue;
             }
-            let Some(matches) = self.hash.get(&key) else {
+            let Some(matches) = self.hash.get(key_scratch.as_slice()) else {
                 continue;
             };
             let probe_row = batch.row(row).unwrap_or_default();
