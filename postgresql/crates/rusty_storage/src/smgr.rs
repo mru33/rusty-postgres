@@ -202,7 +202,7 @@ pub struct RelationFile {
     /// under-estimate the real length; the extension path re-queries before
     /// truncating, and `pwrite` itself extends a short file, so correctness of
     /// the written block never depends on the cache being exact.
-    known_sizes: BTreeMap<u32, u64>,
+    known_sizes: Vec<Option<u64>>,
     advice: CacheAdvice,
     advice_calls: u64,
     advice_failures: u64,
@@ -248,9 +248,9 @@ impl RelationFile {
         fsync_directory(parent_dir(&base))?;
         let mut segments = BTreeMap::new();
         segments.insert(0, fd);
-        let mut known_sizes = BTreeMap::new();
+        let mut known_sizes = Vec::new();
         // O_TRUNC above guarantees the fresh segment is empty.
-        known_sizes.insert(0, 0);
+        known_sizes.push(Some(0));
         Ok(Self {
             base,
             segments,
@@ -311,7 +311,7 @@ impl RelationFile {
         Ok(Self {
             base,
             segments,
-            known_sizes: BTreeMap::new(),
+            known_sizes: Vec::new(),
             advice: CacheAdvice::Normal,
             advice_calls: 0,
             advice_failures: 0,
@@ -349,7 +349,7 @@ impl RelationFile {
         Self {
             base: base.as_ref().to_path_buf(),
             segments,
-            known_sizes: BTreeMap::new(),
+            known_sizes: Vec::new(),
             advice: CacheAdvice::Normal,
             advice_calls: 0,
             advice_failures: 0,
@@ -446,12 +446,16 @@ impl RelationFile {
     /// the cache suggests growth, the authoritative size is re-checked before
     /// truncating so an externally extended file is never shrunk.
     fn ensure_capacity(&mut self, segment: u32, needed: u64) -> Result<(), StorageError> {
-        let cached = self.known_sizes.get(&segment).copied();
+        let idx = segment as usize;
+        let cached = self.known_sizes.get(idx).copied().flatten();
         let size = match cached {
             Some(size) => size,
             None => {
                 let size = self.ensure_segment(segment)?.size()?;
-                self.known_sizes.insert(segment, size);
+                if self.known_sizes.len() <= idx {
+                    self.known_sizes.resize(idx + 1, None);
+                }
+                self.known_sizes[idx] = Some(size);
                 size
             }
         };
@@ -463,11 +467,17 @@ impl RelationFile {
         // shrunk by an `ftruncate` to `needed`.
         let actual = self.ensure_segment(segment)?.size()?;
         if actual >= needed {
-            self.known_sizes.insert(segment, actual);
+            if self.known_sizes.len() <= idx {
+                self.known_sizes.resize(idx + 1, None);
+            }
+            self.known_sizes[idx] = Some(actual);
             return Ok(());
         }
         self.ensure_segment(segment)?.truncate(needed)?;
-        self.known_sizes.insert(segment, needed);
+        if self.known_sizes.len() <= idx {
+            self.known_sizes.resize(idx + 1, None);
+        }
+        self.known_sizes[idx] = Some(needed);
         Ok(())
     }
 
@@ -557,7 +567,9 @@ impl RelationFile {
         let mut fallback = false;
         self.ensure_capacity(segment, offset + PAGE_SIZE as u64)?;
         {
-            let disk = self.ensure_segment(segment)?;
+            let disk = self.segments.get_mut(&segment).ok_or_else(|| {
+                StorageError::Corrupt(format!("segment {segment} missing after ensure_capacity"))
+            })?;
             if advice != CacheAdvice::Normal {
                 if let Some(fd) = disk.raw_fd() {
                     advice_failed =
@@ -579,11 +591,10 @@ impl RelationFile {
         }
         if fallback {
             self.reopen_segment_buffered(segment)?;
-            write_all_disk(
-                self.ensure_segment(segment)?.as_mut(),
-                page.as_bytes(),
-                offset,
-            )?;
+            let disk = self.segments.get_mut(&segment).ok_or_else(|| {
+                StorageError::Corrupt(format!("segment {segment} missing after reopen"))
+            })?;
+            write_all_disk(disk.as_mut(), page.as_bytes(), offset)?;
         }
         if advice != CacheAdvice::Normal {
             self.advice_calls += 1;
@@ -751,7 +762,11 @@ impl RelationFile {
             let length = blocks_in_segment * PAGE_SIZE as u64;
             self.ensure_segment(segment)?.truncate(length)?;
             // Record the new length so subsequent writes skip the size query.
-            self.known_sizes.insert(segment, length);
+            let idx = segment as usize;
+            if self.known_sizes.len() <= idx {
+                self.known_sizes.resize(idx + 1, None);
+            }
+            self.known_sizes[idx] = Some(length);
         }
         Ok(())
     }
