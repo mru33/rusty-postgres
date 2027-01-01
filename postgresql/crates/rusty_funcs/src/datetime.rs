@@ -414,6 +414,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(
         registry,
         "make_interval",
+        &[],
+        OID_INTERVAL,
+        true,
+        make_interval,
+    )?;
+    scalar(
+        registry,
+        "make_interval",
         &[OID_INT4],
         OID_INTERVAL,
         true,
