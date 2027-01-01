@@ -711,11 +711,14 @@ fn trigonometric_and_hyperbolic_functions() {
         call(&registry, "atanh", &[Datum::Float8(0.0)]),
         Datum::Float8(0.0)
     );
-    for argument in [1.0, -1.0] {
-        let err = call_err(&registry, "atanh", &[Datum::Float8(argument)]);
-        assert_eq!(err.sqlstate(), "22003");
-        assert_eq!(err.to_string(), "input is out of range");
-    }
+    assert_eq!(
+        call(&registry, "atanh", &[Datum::Float8(1.0)]),
+        Datum::Float8(f64::INFINITY)
+    );
+    assert_eq!(
+        call(&registry, "atanh", &[Datum::Float8(-1.0)]),
+        Datum::Float8(f64::NEG_INFINITY)
+    );
     assert_eq!(
         call(&registry, "sinh", &[Datum::Float8(f64::INFINITY)]),
         Datum::Float8(f64::INFINITY)
