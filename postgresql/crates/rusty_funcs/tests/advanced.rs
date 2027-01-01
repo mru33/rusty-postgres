@@ -811,21 +811,24 @@ fn array_fill_rejects_invalid_dimensions() {
         "array_fill",
         &[Datum::Int4(7), Datum::Array(vec![Datum::Null])],
     );
-    assert_eq!(err.sqlstate(), "22023");
+    assert_eq!(err.sqlstate(), "22004");
     assert_eq!(err.to_string(), "dimension values cannot be null");
 
-    assert_eq!(
-        call(&registry, "array_fill", &[Datum::Int4(7), Datum::Null]),
-        Datum::Null
+    let err = call_err(
+        &registry,
+        "array_fill",
+        &[Datum::Int4(7), Datum::Null],
     );
-    assert_eq!(
-        call(
-            &registry,
-            "array_fill",
-            &[Datum::Int4(7), int_array(&[2]), Datum::Null]
-        ),
-        Datum::Null
+    assert_eq!(err.sqlstate(), "22004");
+    assert_eq!(err.to_string(), "dimension array or low bound array cannot be null");
+
+    let err = call_err(
+        &registry,
+        "array_fill",
+        &[Datum::Int4(7), int_array(&[2]), Datum::Null],
     );
+    assert_eq!(err.sqlstate(), "22004");
+    assert_eq!(err.to_string(), "dimension array or low bound array cannot be null");
 
     // Lower bounds may be negative in PostgreSQL.
     assert_eq!(

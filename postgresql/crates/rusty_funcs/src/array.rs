@@ -622,12 +622,15 @@ const MAX_ARRAY_ELEMENTS: usize = 134_217_727;
 
 /// `array_fill(value, dimensions)`.
 ///
-/// PostgreSQL is not strict on the fill value, but a NULL dimension array
-/// yields NULL.
+/// PostgreSQL rejects a NULL dimension array with 22004 and accepts an empty
+/// dimension array as a zero-dimensional result.
 fn array_fill(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = args.first().cloned().unwrap_or(Datum::Null);
     if matches!(args.get(1), None | Some(Datum::Null)) {
-        return Ok(Datum::Null);
+        return Err(FuncError::Runtime {
+            sqlstate: "22004",
+            message: "dimension array or low bound array cannot be null".into(),
+        });
     }
     let dimensions = int_array_arg(args, 1, false)?;
     build_filled(&value, &dimensions)
@@ -636,20 +639,24 @@ fn array_fill(args: &[Datum]) -> Result<Datum, FuncError> {
 /// `array_fill(value, dimensions, lower_bounds)`.
 ///
 /// The array carries no lower-bound metadata, so the lower bounds are only
-/// validated for length.
+/// validated for presence and length.
 fn array_fill_with_lower(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = args.first().cloned().unwrap_or(Datum::Null);
     if matches!(args.get(1), None | Some(Datum::Null))
         || matches!(args.get(2), None | Some(Datum::Null))
     {
-        return Ok(Datum::Null);
+        return Err(FuncError::Runtime {
+            sqlstate: "22004",
+            message: "dimension array or low bound array cannot be null".into(),
+        });
     }
     let dimensions = int_array_arg(args, 1, false)?;
     let lower = int_array_arg(args, 2, true)?;
     if lower.len() != dimensions.len() {
-        return Err(FuncError::InvalidArgument(
-            "wrong number of array subscripts".into(),
-        ));
+        return Err(FuncError::Runtime {
+            sqlstate: "2202E",
+            message: "wrong number of array subscripts".into(),
+        });
     }
     build_filled(&value, &dimensions)
 }
@@ -657,16 +664,12 @@ fn array_fill_with_lower(args: &[Datum]) -> Result<Datum, FuncError> {
 /// Extracts an array of integer dimensions or lower bounds.
 fn int_array_arg(args: &[Datum], index: usize, allow_negative: bool) -> Result<Vec<i64>, FuncError> {
     if matches!(args.get(index), Some(Datum::Null)) {
-        return Err(FuncError::InvalidArgument(
-            "dimension array or low bound array cannot be null".into(),
-        ));
+        return Err(FuncError::Runtime {
+            sqlstate: "22004",
+            message: "dimension array or low bound array cannot be null".into(),
+        });
     }
     let items = array_arg(args, index)?;
-    if items.is_empty() {
-        return Err(FuncError::InvalidArgument(
-            "dimension array or low bound array cannot be empty".into(),
-        ));
-    }
     if items.len() > 6 {
         return Err(FuncError::Runtime {
             sqlstate: "54000",
@@ -683,9 +686,10 @@ fn int_array_arg(args: &[Datum], index: usize, allow_negative: bool) -> Result<V
             Datum::Int2(value) => i64::from(*value),
             Datum::Int8(value) => *value,
             Datum::Null => {
-                return Err(FuncError::InvalidArgument(
-                    "dimension values cannot be null".into(),
-                ));
+                return Err(FuncError::Runtime {
+                    sqlstate: "22004",
+                    message: "dimension values cannot be null".into(),
+                });
             }
             _ => {
                 return Err(FuncError::InvalidArgument(
@@ -706,6 +710,9 @@ fn int_array_arg(args: &[Datum], index: usize, allow_negative: bool) -> Result<V
 
 /// Builds a possibly nested array filled with `value`.
 fn build_filled(value: &Datum, dimensions: &[i64]) -> Result<Datum, FuncError> {
+    if dimensions.is_empty() {
+        return Ok(Datum::Array(Vec::new()));
+    }
     let mut total: usize = 1;
     for dimension in dimensions {
         let dimension = usize::try_from(*dimension).map_err(|_| FuncError::Overflow)?;
@@ -1177,5 +1184,73 @@ mod tests {
     fn array_append_null_element_to_null_array_creates_null_singleton() {
         let result = array_append(&[Datum::Null, Datum::Null]).unwrap();
         assert_eq!(result, Datum::Array(vec![Datum::Null]));
+    }
+
+    #[test]
+    fn array_fill_null_dimensions_is_error() {
+        let err = array_fill(&[Datum::Int4(1), Datum::Null]).unwrap_err();
+        match err {
+            FuncError::Runtime { sqlstate, message } => {
+                assert_eq!(sqlstate, "22004");
+                assert_eq!(message, "dimension array or low bound array cannot be null");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn array_fill_null_lower_bounds_is_error() {
+        let err = array_fill_with_lower(&[
+            Datum::Int4(1),
+            Datum::Array(vec![Datum::Int4(1)]),
+            Datum::Null,
+        ])
+        .unwrap_err();
+        match err {
+            FuncError::Runtime { sqlstate, message } => {
+                assert_eq!(sqlstate, "22004");
+                assert_eq!(message, "dimension array or low bound array cannot be null");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn array_fill_null_dimension_value_is_error() {
+        let err = array_fill(&[
+            Datum::Int4(1),
+            Datum::Array(vec![Datum::Null]),
+        ])
+        .unwrap_err();
+        match err {
+            FuncError::Runtime { sqlstate, message } => {
+                assert_eq!(sqlstate, "22004");
+                assert_eq!(message, "dimension values cannot be null");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn array_fill_empty_dimensions_returns_empty_array() {
+        let result = array_fill(&[Datum::Int4(1), Datum::Array(vec![])]).unwrap();
+        assert_eq!(result, Datum::Array(vec![]));
+    }
+
+    #[test]
+    fn array_fill_lower_bounds_length_mismatch_uses_pg_sqlstate() {
+        let err = array_fill_with_lower(&[
+            Datum::Int4(1),
+            Datum::Array(vec![Datum::Int4(2), Datum::Int4(3)]),
+            Datum::Array(vec![Datum::Int4(1)]),
+        ])
+        .unwrap_err();
+        match err {
+            FuncError::Runtime { sqlstate, message } => {
+                assert_eq!(sqlstate, "2202E");
+                assert_eq!(message, "wrong number of array subscripts");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }
