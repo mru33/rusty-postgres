@@ -1238,13 +1238,17 @@ fn parse_int<T>(text: &str, oid: u32) -> Result<T, TypeIoError>
 where
     T: FromStr,
 {
-    text.trim().parse::<T>().map_err(|_| {
-        let trimmed = text.trim();
+    let trimmed = text.trim();
+    let normalized = normalize_integer_separators(trimmed);
+    let candidate = normalized.as_deref().unwrap_or(trimmed);
+    candidate.parse::<T>().map_err(|_| {
         let digits = trimmed
             .strip_prefix('+')
             .or_else(|| trimmed.strip_prefix('-'))
             .unwrap_or(trimmed);
-        if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        let is_digits = !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit() || byte == b'_');
+        if is_digits && has_valid_digit_separators(digits) {
             TypeIoError::out_of_range(format!(
                 "value {trimmed:?} is out of range for type {}",
                 type_label(oid)
@@ -1253,6 +1257,49 @@ where
             invalid_for(oid, text)
         }
     })
+}
+
+/// Removes valid underscore digit separators from an integer literal.
+fn normalize_integer_separators(text: &str) -> Option<String> {
+    if !text.as_bytes().contains(&b'_') {
+        return None;
+    }
+    let digits = text
+        .strip_prefix('+')
+        .or_else(|| text.strip_prefix('-'))
+        .unwrap_or(text);
+    if !has_valid_digit_separators(digits) {
+        return None;
+    }
+    Some(text.chars().filter(|ch| *ch != '_').collect())
+}
+
+/// Validates underscore placement: only between ASCII digits.
+fn has_valid_digit_separators(digits: &str) -> bool {
+    if digits.is_empty() {
+        return false;
+    }
+    let bytes = digits.as_bytes();
+    let mut saw_digit = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'0'..=b'9' => {
+                saw_digit = true;
+                index += 1;
+            }
+            b'_' => {
+                let prev_digit = index > 0 && bytes[index - 1].is_ascii_digit();
+                let next_digit = bytes.get(index + 1).is_some_and(|b| b.is_ascii_digit());
+                if !prev_digit || !next_digit {
+                    return false;
+                }
+                index += 1;
+            }
+            _ => return false,
+        }
+    }
+    saw_digit
 }
 
 fn is_float_infinity_literal(text: &str) -> bool {
