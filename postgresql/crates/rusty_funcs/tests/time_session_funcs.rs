@@ -726,3 +726,25 @@ fn make_time_and_timestamp_round_fractional_seconds() {
         )
     );
 }
+
+#[test]
+fn invalid_timezone_reports_pg_message() {
+    let registry = Registry::bootstrap();
+    let err = call_err(
+        &registry,
+        "make_timestamptz",
+        &[
+            Datum::Int4(2024),
+            Datum::Int4(1),
+            Datum::Int4(1),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Float8(0.0),
+            text("NoSuchZone"),
+        ],
+    );
+    assert_eq!(
+        err,
+        FuncError::InvalidArgument("time zone \"NoSuchZone\" not recognized".into())
+    );
+}
