@@ -26778,6 +26778,7 @@ impl EngineInner {
             .collect();
         let mut deleted = 0usize;
         let mut failure: Option<DbError> = None;
+        let mut to_delete: Vec<(u64, Vec<Datum>)> = Vec::with_capacity(candidate_tids.len());
         for raw_tid in candidate_tids {
             let tid = Tid::new((raw_tid >> 16) as u32, (raw_tid & 0xffff) as u16);
             let tuple_values = {
@@ -26807,22 +26808,115 @@ impl EngineInner {
             if !matches {
                 continue;
             }
-            match store.apply_delete_at_fast_safe(
-                relation_oid,
-                raw_tid,
-                &tuple_values,
-                has_virtual,
-                &index_oids,
-            ) {
-                Ok(()) => {
-                    deleted += 1;
-                    *command_counter = command_counter.saturating_add(1);
-                }
-                Err(e) => {
+            if has_virtual {
+                let mut old_row = tuple_values;
+                store.clear_virtual_generated_columns(relation_oid, &mut old_row);
+                if let Err(e) = store.acquire_row_lock(
+                    relation_oid,
+                    raw_tid,
+                    RowLockSpec {
+                        mode: TxnLockMode::Update,
+                        wait: WaitPolicy::Block,
+                    },
+                ) {
                     failure = Some(e);
                     break;
                 }
+                to_delete.push((raw_tid, old_row));
+            } else {
+                if let Err(e) = store.acquire_row_lock(
+                    relation_oid,
+                    raw_tid,
+                    RowLockSpec {
+                        mode: TxnLockMode::Update,
+                        wait: WaitPolicy::Block,
+                    },
+                ) {
+                    failure = Some(e);
+                    break;
+                }
+                to_delete.push((raw_tid, tuple_values));
             }
+        }
+        if failure.is_none() && !to_delete.is_empty() {
+            let track_undo = store.track_undo && store.xid.is_normal();
+            let xid_u32 = store.xid.as_u32();
+            let cmd_u32 = store.command_id.as_u32();
+            let mut pos = 0usize;
+            while pos < to_delete.len() {
+                let block = (to_delete[pos].0 >> 16) as u32;
+                let mut end = pos + 1;
+                while end < to_delete.len() && ((to_delete[end].0 >> 16) as u32) == block {
+                    end += 1;
+                }
+                let chunk = &to_delete[pos..end];
+                let tids: Vec<Tid> = chunk
+                    .iter()
+                    .map(|(raw_tid, _)| Tid::new((raw_tid >> 16) as u32, (raw_tid & 0xffff) as u16))
+                    .collect();
+                {
+                    let Some(TableStorage::Heap(table)) = store.relations.get_mut(&rel_oid_u32) else {
+                        failure = Some(wrong_storage());
+                        break;
+                    };
+                    if let Err(e) = table
+                        .delete_batch(&tids, store.xid, store.command_id)
+                        .map_err(heap_error)
+                    {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+                for (raw_tid, row) in chunk {
+                    let tid = Tid::new((*raw_tid >> 16) as u32, (*raw_tid & 0xffff) as u16);
+                    if !index_oids.is_empty() {
+                        let heap_anchors: Vec<u64> = {
+                            let Some(TableStorage::Heap(table)) = store.relations.get_mut(&rel_oid_u32) else {
+                                failure = Some(wrong_storage());
+                                break;
+                            };
+                            match table.index_anchor_tids(tid) {
+                                Ok(anchors) => anchors.into_iter().map(encode_heap_tid).collect(),
+                                Err(e) => {
+                                    failure = Some(heap_error(e));
+                                    break;
+                                }
+                            }
+                        };
+                        if let Err(e) = store.index_remove_anchored_precomputed(
+                            &index_oids,
+                            row,
+                            &heap_anchors,
+                            *raw_tid,
+                        ) {
+                            failure = Some(e);
+                            break;
+                        }
+                    }
+                    if track_undo {
+                        store.undo.borrow_mut().record(
+                            xid_u32,
+                            cmd_u32,
+                            UndoEntry::Delete {
+                                oid: relation_oid.value(),
+                                tid: *raw_tid,
+                            },
+                        );
+                    }
+                    store.logical_changes.push(CapturedDmlChange {
+                        relation_oid: relation_oid.value(),
+                        old_tid: Some(*raw_tid),
+                        new_tid: None,
+                        kind: CapturedDmlKind::Delete { tuple: row.clone() },
+                    });
+                    deleted += 1;
+                }
+                if failure.is_some() {
+                    break;
+                }
+                pos = end;
+            }
+            *command_counter = command_counter.saturating_add(deleted as u32);
         }
         if deleted > 0 {
             store.dirty.insert(relation_oid.value());
