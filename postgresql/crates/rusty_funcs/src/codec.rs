@@ -141,7 +141,7 @@ pub(crate) fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
         let value = BASE64_ALPHABET
             .iter()
             .position(|candidate| char::from(*candidate) == character)
-            .ok_or_else(|| format!("invalid base64 character: {character:?}"))?;
+            .ok_or_else(|| format!("invalid symbol \"{character}\" found while decoding base64 sequence"))?;
         values.push(value as u8);
     }
     if padding > 2 || (values.len() + padding) % 4 != 0 {
