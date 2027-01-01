@@ -800,10 +800,10 @@ fn array_fill_rejects_invalid_dimensions() {
         "array_fill",
         &[Datum::Int4(7), int_array(&[-1])],
     );
-    assert_eq!(err.sqlstate(), "22023");
+    assert_eq!(err.sqlstate(), "54000");
     assert_eq!(
         err.to_string(),
-        "dimension array or low bound array cannot contain negative values"
+        "array size exceeds the maximum allowed (134217727)"
     );
 
     let err = call_err(
@@ -825,6 +825,16 @@ fn array_fill_rejects_invalid_dimensions() {
             &[Datum::Int4(7), int_array(&[2]), Datum::Null]
         ),
         Datum::Null
+    );
+
+    // Lower bounds may be negative in PostgreSQL.
+    assert_eq!(
+        call(
+            &registry,
+            "array_fill",
+            &[Datum::Int4(1), int_array(&[2]), int_array(&[-1])]
+        ),
+        int_array(&[1, 1])
     );
 
     let err = call_err(

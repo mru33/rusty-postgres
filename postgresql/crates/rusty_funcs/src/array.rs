@@ -623,7 +623,7 @@ fn array_fill(args: &[Datum]) -> Result<Datum, FuncError> {
     if matches!(args.get(1), None | Some(Datum::Null)) {
         return Ok(Datum::Null);
     }
-    let dimensions = int_array_arg(args, 1)?;
+    let dimensions = int_array_arg(args, 1, false)?;
     build_filled(&value, &dimensions)
 }
 
@@ -638,8 +638,8 @@ fn array_fill_with_lower(args: &[Datum]) -> Result<Datum, FuncError> {
     {
         return Ok(Datum::Null);
     }
-    let dimensions = int_array_arg(args, 1)?;
-    let lower = int_array_arg(args, 2)?;
+    let dimensions = int_array_arg(args, 1, false)?;
+    let lower = int_array_arg(args, 2, true)?;
     if lower.len() != dimensions.len() {
         return Err(FuncError::InvalidArgument(
             "wrong number of array subscripts".into(),
@@ -648,8 +648,8 @@ fn array_fill_with_lower(args: &[Datum]) -> Result<Datum, FuncError> {
     build_filled(&value, &dimensions)
 }
 
-/// Extracts an array of integer dimensions.
-fn int_array_arg(args: &[Datum], index: usize) -> Result<Vec<usize>, FuncError> {
+/// Extracts an array of integer dimensions or lower bounds.
+fn int_array_arg(args: &[Datum], index: usize, allow_negative: bool) -> Result<Vec<i64>, FuncError> {
     if matches!(args.get(index), Some(Datum::Null)) {
         return Err(FuncError::InvalidArgument(
             "dimension array or low bound array cannot be null".into(),
@@ -670,7 +670,7 @@ fn int_array_arg(args: &[Datum], index: usize) -> Result<Vec<usize>, FuncError> 
             ),
         });
     }
-    let mut dimensions = Vec::with_capacity(items.len());
+    let mut values = Vec::with_capacity(items.len());
     for item in items {
         let value = match item {
             Datum::Int4(value) => i64::from(*value),
@@ -687,21 +687,23 @@ fn int_array_arg(args: &[Datum], index: usize) -> Result<Vec<usize>, FuncError> 
                 ));
             }
         };
-        if value < 0 {
-            return Err(FuncError::InvalidArgument(
-                "dimension array or low bound array cannot contain negative values".into(),
-            ));
+        if !allow_negative && value < 0 {
+            return Err(FuncError::Runtime {
+                sqlstate: "54000",
+                message: format!("array size exceeds the maximum allowed ({MAX_ARRAY_ELEMENTS})"),
+            });
         }
-        dimensions.push(usize::try_from(value).map_err(|_| FuncError::Overflow)?);
+        values.push(value);
     }
-    Ok(dimensions)
+    Ok(values)
 }
 
 /// Builds a possibly nested array filled with `value`.
-fn build_filled(value: &Datum, dimensions: &[usize]) -> Result<Datum, FuncError> {
+fn build_filled(value: &Datum, dimensions: &[i64]) -> Result<Datum, FuncError> {
     let mut total: usize = 1;
     for dimension in dimensions {
-        total = total.checked_mul(*dimension).ok_or(FuncError::Overflow)?;
+        let dimension = usize::try_from(*dimension).map_err(|_| FuncError::Overflow)?;
+        total = total.checked_mul(dimension).ok_or(FuncError::Overflow)?;
         if total > MAX_ARRAY_ELEMENTS {
             return Err(FuncError::Runtime {
                 sqlstate: "54000",
@@ -711,11 +713,12 @@ fn build_filled(value: &Datum, dimensions: &[usize]) -> Result<Datum, FuncError>
             });
         }
     }
-    fn build(value: &Datum, dimensions: &[usize]) -> Datum {
+    fn build(value: &Datum, dimensions: &[i64]) -> Datum {
         match dimensions {
             [] => value.clone(),
             [count, rest @ ..] => {
-                Datum::Array((0..*count).map(|_| build(value, rest)).collect::<Vec<_>>())
+                let count = usize::try_from(*count).unwrap_or(0);
+                Datum::Array((0..count).map(|_| build(value, rest)).collect::<Vec<_>>())
             }
         }
     }
