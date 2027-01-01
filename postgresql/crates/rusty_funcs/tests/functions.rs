@@ -1491,3 +1491,23 @@ fn age_between_timestamps() {
     assert_eq!(result, Datum::Interval(Interval::new(2, 5, 0)));
     assert_eq!(result.to_string(), "2 mons 5 days");
 }
+
+#[test]
+fn decode_reports_postgres_error_messages() {
+    let registry = Registry::bootstrap();
+    let err = call_err(&registry, "decode", &[text("zz"), text("hex")]);
+    assert_eq!(
+        err,
+        FuncError::InvalidArgument("invalid hexadecimal digit: \"z\"".into())
+    );
+    assert_eq!(err.sqlstate(), "22023");
+
+    let err = call_err(&registry, "decode", &[text("!"), text("base64")]);
+    assert_eq!(
+        err,
+        FuncError::InvalidArgument(
+            "invalid symbol \"!\" found while decoding base64 sequence".into()
+        )
+    );
+    assert_eq!(err.sqlstate(), "22023");
+}
