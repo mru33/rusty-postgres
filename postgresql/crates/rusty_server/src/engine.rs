@@ -5050,6 +5050,90 @@ impl HeapStore {
             .is_some_and(|defs| !defs.is_empty())
     }
 
+    fn apply_insert_rows_bulk_heap(
+        &mut self,
+        oid: Oid,
+        rows: &[Vec<Datum>],
+    ) -> Result<usize, DbError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut stored_rows: Vec<Vec<Datum>> = Vec::with_capacity(rows.len());
+        let mut seen: BTreeMap<u32, BTreeSet<Vec<u8>>> = BTreeMap::new();
+        for row in rows {
+            let mut row = row.clone();
+            self.compute_generated_columns(oid, &mut row)?;
+            self.compute_virtual_generated_columns(oid, &mut row)?;
+            self.check_rls_with_check(oid, &row, RlsCommand::Insert)?;
+            self.check_row_constraints(oid, &row)?;
+            self.check_unique(oid, &row, &[])?;
+            for (index_oid, index) in &self.indexes {
+                if index.entry.relation != oid || !index.entry.unique {
+                    continue;
+                }
+                if !index_row_matches(index, &row)? {
+                    continue;
+                }
+                let key = index_key(index, &row)?;
+                let key_bytes = IndexStorage::key_bytes(&key);
+                let bucket = seen.entry(*index_oid).or_default();
+                if !bucket.insert(key_bytes) {
+                    return Err(unique_violation(&index.entry.name));
+                }
+            }
+            self.check_row_foreign_keys(oid, &row)?;
+            let mut stored = row;
+            self.clear_virtual_generated_columns(oid, &mut stored);
+            stored_rows.push(stored);
+        }
+
+        let xid = self.xid;
+        let command_id = self.command_id;
+        let tids = {
+            let table =
+                ensure_storage(&mut self.relations, &self.data_dir, oid, AccessMethod::Heap)?;
+            let TableStorage::Heap(table) = table else {
+                return Err(wrong_storage());
+            };
+            let batch: Vec<(HeapTupleHeader, Vec<Datum>)> = stored_rows
+                .iter()
+                .cloned()
+                .map(|row| (HeapTupleHeader::new(xid, command_id), row))
+                .collect();
+            table.insert_batch(&batch).map_err(heap_error)?
+        };
+
+        for (row, tid) in stored_rows.iter().zip(tids.into_iter()) {
+            let raw_tid = encode_heap_tid(tid);
+            self.index_add(oid, row, raw_tid, xid)?;
+            if self.track_undo && xid.is_normal() {
+                self.undo.borrow_mut().record(
+                    xid.as_u32(),
+                    command_id.as_u32(),
+                    UndoEntry::Insert {
+                        oid: oid.value(),
+                        tid: raw_tid,
+                    },
+                );
+            }
+            self.logical_changes.push(CapturedDmlChange {
+                relation_oid: oid.value(),
+                old_tid: None,
+                new_tid: Some(raw_tid),
+                kind: CapturedDmlKind::Insert {
+                    tuple: row.clone(),
+                },
+            });
+        }
+        let count = stored_rows.len();
+        self.dirty.insert(oid.value());
+        self.stats
+            .record_modification(oid.value(), count as u64, 0, 0);
+        self.stats
+            .acquire_relation_lock(self.backend_pid, oid.value(), "RowExclusiveLock");
+        Ok(count)
+    }
+
     fn apply_insert_row(
         &mut self,
         oid: Oid,
@@ -26574,17 +26658,32 @@ impl EngineInner {
         let mut store = self.take_heap_store(snapshot, xid, command_id, Some(relation_oid), session_id, user, &std::iter::once(relation_oid.value()).collect());
         let mut failure: Option<DbError> = None;
         let mut inserted: usize = 0;
-        for row in &rows {
-            match store.apply_insert_row(relation_oid, method, row) {
-                Ok(_) => {
-                    inserted += 1;
-                    *command_counter = command_counter.saturating_add(1);
-                }
-                Err(e) => {
-                    failure = Some(e);
-                    break;
+        let bulk_result = if method == AccessMethod::Heap {
+            store.apply_insert_rows_bulk_heap(relation_oid, &rows)
+        } else {
+            let mut n = 0usize;
+            for row in &rows {
+                match store.apply_insert_row(relation_oid, method, row) {
+                    Ok(_) => {
+                        n += 1;
+                        *command_counter = command_counter.saturating_add(1);
+                    }
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
                 }
             }
+            Ok(n)
+        };
+        match bulk_result {
+            Ok(n) => {
+                inserted = n;
+                if method == AccessMethod::Heap {
+                    *command_counter = command_counter.saturating_add(inserted as u32);
+                }
+            }
+            Err(e) => failure = Some(e),
         }
 
         let logical_changes = store.logical_changes.clone();

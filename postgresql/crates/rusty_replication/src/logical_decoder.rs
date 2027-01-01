@@ -1358,6 +1358,18 @@ impl LogicalDecoder {
                     self.push_change(xid, Change::Insert { relation_id, tuple }, lsn);
                 }
             }
+            HeapRecordKind::MultiInsert => {
+                let items = heap.multi_insert_items().map_err(map_heap_error)?;
+                for (offset, tuple_bytes) in items {
+                    let (_, values) = decode_tuple(tuple_bytes).map_err(map_heap_error)?;
+                    self.tuple_store
+                        .insert((heap.block, offset), values.clone());
+                    let columns = columns_for(relation.as_ref(), &values);
+                    if let Some(tuple) = self.publish(relation_id, ChangeOp::Insert, columns) {
+                        self.push_change(xid, Change::Insert { relation_id, tuple }, lsn);
+                    }
+                }
+            }
             HeapRecordKind::UpdateHot => {
                 let old_values = self.tuple_store.get(&(heap.block, heap.offset)).cloned();
                 let (_, new_values) = decode_tuple(&heap.tuple).map_err(map_heap_error)?;
