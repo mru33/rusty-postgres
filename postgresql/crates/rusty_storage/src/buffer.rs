@@ -1701,27 +1701,26 @@ impl BufferPool {
     {
         let mut flushed = 0;
 
-        let queued = self.lock_shard(shard).writeback.len();
-        for _ in 0..queued {
-            let entry = self.lock_shard(shard).writeback.pop_front();
-            let Some(mut entry) = entry else {
+        let queued_count = self.lock_shard(shard).writeback.len();
+        let mut queued_entries = Vec::with_capacity(queued_count);
+        for _ in 0..queued_count {
+            let Some(entry) = self.lock_shard(shard).writeback.pop_front() else {
                 break;
             };
-            if let Err(err) =
-                prepare_wal(wal, failpoint, entry.tag, &mut entry.page, &mut entry.lsn)
-            {
-                self.lock_shard(shard).writeback.push_front(entry);
+            queued_entries.push(entry);
+        }
+        for i in 0..queued_entries.len() {
+            let (tag, page, lsn) = {
+                let entry = &mut queued_entries[i];
+                (entry.tag, &mut entry.page, &mut entry.lsn)
+            };
+            if let Err(err) = ensure_wal_lsn(wal, tag, page, lsn) {
+                let mut inner = self.lock_shard(shard);
+                for entry in queued_entries.into_iter().rev() {
+                    inner.writeback.push_front(entry);
+                }
                 return Err(err);
             }
-            if let Err(err) = hit_failpoint(failpoint, FailpointKind::DuringDataWrite) {
-                self.lock_shard(shard).writeback.push_front(entry);
-                return Err(err);
-            }
-            if let Err(err) = writer(entry.tag, &entry.page) {
-                self.lock_shard(shard).writeback.push_front(entry);
-                return Err(err);
-            }
-            flushed += 1;
         }
 
         let jobs: Vec<(usize, BufferTag, Page, u64, u64)> = {
@@ -1737,14 +1736,75 @@ impl BufferPool {
             }
             jobs
         };
-        for (index, tag, mut page, mut lsn, version) in jobs {
+        let mut resident_jobs: Vec<(usize, BufferTag, Page, u64, u64)> = Vec::with_capacity(jobs.len());
+        for pos in 0..jobs.len() {
+            let (index, tag, mut page, mut lsn, version) = jobs[pos].clone();
+            if let Err(err) = ensure_wal_lsn(wal, tag, &mut page, &mut lsn) {
+                let mut inner = self.lock_shard(shard);
+                for entry in queued_entries.into_iter().rev() {
+                    inner.writeback.push_front(entry);
+                }
+                for (idx, _, _, _, _) in &jobs {
+                    release_pin(&inner.slots[*idx].pin_count);
+                }
+                return Err(err);
+            }
+            resident_jobs.push((index, tag, page, lsn, version));
+        }
+
+        let max_lsn = queued_entries
+            .iter()
+            .map(|e| e.lsn)
+            .chain(resident_jobs.iter().map(|(_, _, _, lsn, _)| *lsn))
+            .max()
+            .unwrap_or(0);
+        if let Err(err) = flush_wal_upto_max(wal, failpoint, max_lsn) {
+            let mut inner = self.lock_shard(shard);
+            for entry in queued_entries.into_iter().rev() {
+                inner.writeback.push_front(entry);
+            }
+            for (index, _, _, _, _) in &resident_jobs {
+                release_pin(&inner.slots[*index].pin_count);
+            }
+            return Err(err);
+        }
+
+        let mut queued_iter = queued_entries.into_iter();
+        while let Some(entry) = queued_iter.next() {
+            if let Err(err) = hit_failpoint(failpoint, FailpointKind::DuringDataWrite) {
+                let mut inner = self.lock_shard(shard);
+                let remaining: Vec<_> = queued_iter.collect();
+                for rest in remaining.into_iter().rev() {
+                    inner.writeback.push_front(rest);
+                }
+                inner.writeback.push_front(entry);
+                for (index, _, _, _, _) in &resident_jobs {
+                    release_pin(&inner.slots[*index].pin_count);
+                }
+                return Err(err);
+            }
+            if let Err(err) = writer(entry.tag, &entry.page) {
+                let mut inner = self.lock_shard(shard);
+                let remaining: Vec<_> = queued_iter.collect();
+                for rest in remaining.into_iter().rev() {
+                    inner.writeback.push_front(rest);
+                }
+                inner.writeback.push_front(entry);
+                for (index, _, _, _, _) in &resident_jobs {
+                    release_pin(&inner.slots[*index].pin_count);
+                }
+                return Err(err);
+            }
+            flushed += 1;
+        }
+
+        for (index, tag, page, lsn, version) in resident_jobs {
             let guard = PinnedBuffer {
                 pool: self,
                 shard,
                 slot: index,
             };
             let result: Result<(), StorageError> = (|| {
-                prepare_wal(wal, failpoint, tag, &mut page, &mut lsn)?;
                 hit_failpoint(failpoint, FailpointKind::DuringDataWrite)?;
                 writer(tag, &page)?;
                 Ok(())
@@ -1817,6 +1877,16 @@ fn prepare_wal(
     page: &mut Page,
     lsn: &mut u64,
 ) -> Result<(), StorageError> {
+    ensure_wal_lsn(wal, tag, page, lsn)?;
+    flush_wal_upto_max(wal, failpoint, *lsn)
+}
+
+fn ensure_wal_lsn(
+    wal: Option<&WalWriterHandle>,
+    tag: BufferTag,
+    page: &mut Page,
+    lsn: &mut u64,
+) -> Result<(), StorageError> {
     let Some(wal) = wal else {
         return Ok(());
     };
@@ -1825,7 +1895,21 @@ fn prepare_wal(
         *lsn = appended;
         page.set_lsn(appended);
     }
-    wal.flush_upto(*lsn)?;
+    Ok(())
+}
+
+fn flush_wal_upto_max(
+    wal: Option<&WalWriterHandle>,
+    failpoint: Option<&dyn Failpoint>,
+    max_lsn: u64,
+) -> Result<(), StorageError> {
+    let Some(wal) = wal else {
+        return Ok(());
+    };
+    if max_lsn == 0 {
+        return Ok(());
+    }
+    wal.flush_upto(max_lsn)?;
     hit_failpoint(failpoint, FailpointKind::AfterWalFlush)
 }
 #[cfg(test)]
