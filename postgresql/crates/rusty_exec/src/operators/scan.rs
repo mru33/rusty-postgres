@@ -229,8 +229,8 @@ impl ExecNode for ScanNode {
                     }
                     let filtered = match &self.filter {
                         None => batch.with_tids(tids),
-                        Some(filter) => match filter.eval(&batch) {
-                            Ok(predicate) => match predicate_mask_ex(&predicate) {
+                        Some(filter) => match filter.eval_ref(&batch) {
+                            Ok(predicate) => match predicate_mask_ex(predicate.as_ref()) {
                                 Ok(mask) => {
                                     if mask.all_true {
                                         batch.with_tids(tids)

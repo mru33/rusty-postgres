@@ -115,6 +115,10 @@ impl HashJoinNode {
             let rows = batch.rows();
             let bytes: usize = rows.iter().map(|row| row_width(row)).sum();
             self.memory.reserve(bytes)?;
+            let row_count = rows.len();
+            self.build_rows.reserve(row_count);
+            self.build_tids.reserve(row_count);
+            self.hash.reserve(row_count);
             let key_vectors = self
                 .hash_pairs
                 .iter()
@@ -154,7 +158,7 @@ impl HashJoinNode {
         let key_vectors = self
             .hash_pairs
             .iter()
-            .map(|(probe, _)| probe.eval(&batch))
+            .map(|(probe, _)| probe.eval_ref(&batch))
             .collect::<Result<Vec<_>, _>>()?;
         let (probe_is_left, preservation) = self.sides();
         let preserve_build = if probe_is_left {
@@ -502,18 +506,17 @@ impl ParallelHashJoinNode {
                 Some(Err(error)) => return Err(error),
                 None => break,
             };
-            let rows = batch.rows();
-            let bytes: usize = rows.iter().map(|row| row_width(row)).sum();
-            self.memory.reserve(bytes)?;
             let key_vectors = self
                 .hash_pairs
                 .iter()
                 .map(|(_, build)| build.eval_ref(&batch))
                 .collect::<Result<Vec<_>, _>>()?;
-            for (index, row) in rows.into_iter().enumerate() {
+            for index in 0..batch.len() {
+                let row = batch.row(index).unwrap_or_default();
+                self.memory.reserve(row_width(&row))?;
                 let key = key_vectors
                     .iter()
-                    .map(|vector| HashKey::from_datum(&vector.get(index).unwrap_or(Datum::Null)))
+                    .map(|vector| HashKey::from_vector(vector, index))
                     .collect();
                 build_rows.push(row);
                 build_keys.push(key);
@@ -529,18 +532,17 @@ impl ParallelHashJoinNode {
                 Some(Err(error)) => return Err(error),
                 None => break,
             };
-            let rows = batch.rows();
-            let bytes: usize = rows.iter().map(|row| row_width(row)).sum();
-            self.memory.reserve(bytes)?;
             let key_vectors = self
                 .hash_pairs
                 .iter()
                 .map(|(probe, _)| probe.eval_ref(&batch))
                 .collect::<Result<Vec<_>, _>>()?;
-            for (index, row) in rows.into_iter().enumerate() {
+            for index in 0..batch.len() {
+                let row = batch.row(index).unwrap_or_default();
+                self.memory.reserve(row_width(&row))?;
                 let key = key_vectors
                     .iter()
-                    .map(|vector| HashKey::from_datum(&vector.get(index).unwrap_or(Datum::Null)))
+                    .map(|vector| HashKey::from_vector(vector, index))
                     .collect();
                 probe_rows.push(row);
                 probe_keys.push(key);
