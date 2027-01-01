@@ -484,6 +484,8 @@ impl ShardInner {
 struct Shard {
     inner: RwLock<ShardInner>,
     stats: AtomicBufferStats,
+    prefetch_requests: Latch<VecDeque<BufferTag>>,
+    prefetch_stats: Latch<PrefetchStats>,
 }
 
 fn shard_read(inner: &RwLock<ShardInner>) -> RwLockReadGuard<'_, ShardInner> {
@@ -500,6 +502,8 @@ fn allocate_shard(slots: usize, numa: NumaConfig) -> (Shard, NumaOutcome) {
             Shard {
                 inner: RwLock::new(ShardInner::new(slots)),
                 stats: AtomicBufferStats::default(),
+                prefetch_requests: Latch::new(VecDeque::new()),
+                prefetch_stats: Latch::new(PrefetchStats::default()),
             },
             NumaOutcome::Local,
         );
@@ -534,6 +538,8 @@ fn allocate_shard(slots: usize, numa: NumaConfig) -> (Shard, NumaOutcome) {
     let shard = Shard {
         inner: RwLock::new(ShardInner::new(slots)),
         stats: AtomicBufferStats::default(),
+        prefetch_requests: Latch::new(VecDeque::new()),
+        prefetch_stats: Latch::new(PrefetchStats::default()),
     };
 
     if let Some(policy) = original_policy {
@@ -581,8 +587,6 @@ pub struct BufferPool {
     prefetch_policy: Latch<PrefetchPolicy>,
     prefetch_depth: Latch<usize>,
     prefetch_depth_hint: AtomicUsize,
-    prefetch_requests: Latch<VecDeque<BufferTag>>,
-    prefetch_stats: Latch<PrefetchStats>,
 }
 
 impl BufferPool {
@@ -658,8 +662,6 @@ impl BufferPool {
             prefetch_policy: Latch::new(PrefetchPolicy::Off),
             prefetch_depth: Latch::new(0),
             prefetch_depth_hint: AtomicUsize::new(0),
-            prefetch_requests: Latch::new(VecDeque::new()),
-            prefetch_stats: Latch::new(PrefetchStats::default()),
         }
     }
 
@@ -770,18 +772,31 @@ impl BufferPool {
     /// Returns the read-ahead hit/miss counters.
     #[must_use]
     pub fn prefetch_stats(&self) -> PrefetchStats {
-        *self.prefetch_stats.read()
+        let mut total = PrefetchStats::default();
+        for shard in &self.shards {
+            let stats = *shard.prefetch_stats.read();
+            total.hits += stats.hits;
+            total.misses += stats.misses;
+            total.loaded += stats.loaded;
+        }
+        total
     }
 
     /// Resets the read-ahead hit/miss counters.
     pub fn reset_prefetch_stats(&self) {
-        *self.prefetch_stats.write() = PrefetchStats::default();
+        for shard in &self.shards {
+            *shard.prefetch_stats.write() = PrefetchStats::default();
+        }
     }
 
     /// Returns the recorded read-ahead requests, oldest first.
     #[must_use]
     pub fn prefetch_requests(&self) -> Vec<BufferTag> {
-        self.prefetch_requests.read().iter().copied().collect()
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            out.extend(shard.prefetch_requests.read().iter().copied());
+        }
+        out
     }
 
     /// Returns the page-cache advice selected by the current policy.
@@ -792,7 +807,9 @@ impl BufferPool {
 
     /// Clears the recorded read-ahead requests.
     pub fn clear_prefetch_requests(&self) {
-        self.prefetch_requests.write().clear();
+        for shard in &self.shards {
+            shard.prefetch_requests.write().clear();
+        }
     }
 
     /// Returns the pool configuration.
@@ -966,7 +983,7 @@ impl BufferPool {
                     shard_ref.stats.hits.fetch_add(1, Ordering::Relaxed);
                     let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
                     if lookahead > 0 {
-                        self.note_prefetch(tag, lookahead);
+                        self.note_prefetch(shard, tag, lookahead);
                     }
                     return Ok(page);
                 }
@@ -992,7 +1009,7 @@ impl BufferPool {
                 shard_ref.stats.hits.fetch_add(1, Ordering::Relaxed);
                 let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
                 if lookahead > 0 {
-                    self.note_prefetch(tag, lookahead);
+                    self.note_prefetch(shard, tag, lookahead);
                 }
                 return Ok(page);
             }
@@ -1035,7 +1052,7 @@ impl BufferPool {
                 self.shards[shard].stats.hits.fetch_add(1, Ordering::Relaxed);
                 let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
                 if lookahead > 0 {
-                    self.note_prefetch(tag, lookahead);
+                    self.note_prefetch(shard, tag, lookahead);
                 }
                 return Ok(page);
             }
@@ -1056,7 +1073,7 @@ impl BufferPool {
                     drop(inner);
                     let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
                     if lookahead > 0 {
-                        self.note_prefetch(tag, lookahead);
+                        self.note_prefetch(shard, tag, lookahead);
                     }
                     return Ok(page);
                 }
@@ -1100,7 +1117,7 @@ impl BufferPool {
                 if record_prefetch {
                     let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
                     if lookahead > 0 {
-                        self.note_prefetch(tag, lookahead);
+                        self.note_prefetch(shard, tag, lookahead);
                     }
                 }
                 return Ok(id);
@@ -1133,7 +1150,7 @@ impl BufferPool {
                 if record_prefetch {
                     let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
                     if lookahead > 0 {
-                        self.note_prefetch(tag, lookahead);
+                        self.note_prefetch(shard, tag, lookahead);
                     }
                 }
                 return Ok(id);
@@ -1153,7 +1170,7 @@ impl BufferPool {
                 if record_prefetch {
                     let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
                     if lookahead > 0 {
-                        self.note_prefetch(tag, lookahead);
+                        self.note_prefetch(shard, tag, lookahead);
                     }
                 }
                 return Ok(id);
@@ -1177,7 +1194,7 @@ impl BufferPool {
                     if record_prefetch {
                         let lookahead = self.prefetch_depth_hint.load(Ordering::Relaxed);
                         if lookahead > 0 {
-                            self.note_prefetch(tag, lookahead);
+                            self.note_prefetch(shard, tag, lookahead);
                         }
                     }
                     return Ok(id);
@@ -1193,11 +1210,11 @@ impl BufferPool {
         }
     }
 
-    fn note_prefetch(&self, tag: BufferTag, lookahead: usize) {
+    fn note_prefetch(&self, shard: usize, tag: BufferTag, lookahead: usize) {
         if lookahead == 0 {
             return;
         }
-        let mut requests = self.prefetch_requests.write();
+        let mut requests = self.shards[shard].prefetch_requests.write();
         for delta in 1..=lookahead {
             if let Some(block) = tag.block.checked_add(delta as u32) {
                 requests.push_back(BufferTag::new(tag.rel, block));
@@ -1221,17 +1238,21 @@ impl BufferPool {
     where
         F: FnMut(BufferTag) -> Result<Page, StorageError>,
     {
-        let requests: Vec<BufferTag> = self.prefetch_requests.write().drain(..).collect();
+        let mut requests = Vec::new();
+        for shard in &self.shards {
+            requests.extend(shard.prefetch_requests.write().drain(..));
+        }
         let mut loaded = 0;
         for tag in requests {
+            let shard = self.shard_for(tag);
             if self.contains(tag) {
-                self.prefetch_stats.write().hits += 1;
+                self.shards[shard].prefetch_stats.write().hits += 1;
                 continue;
             }
             let id = self.read_inner(tag, &mut loader, false)?;
             self.unpin(id)?;
             {
-                let mut stats = self.prefetch_stats.write();
+                let mut stats = self.shards[shard].prefetch_stats.write();
                 stats.misses += 1;
                 stats.loaded += 1;
             }
@@ -1254,11 +1275,15 @@ impl BufferPool {
         relation: &mut RelationFile,
         io: &mut AsyncIo,
     ) -> Result<usize, StorageError> {
-        let requests: Vec<BufferTag> = self.prefetch_requests.write().drain(..).collect();
+        let mut requests = Vec::new();
+        for shard in &self.shards {
+            requests.extend(shard.prefetch_requests.write().drain(..));
+        }
         let mut loaded = 0;
         for tag in requests {
+            let shard = self.shard_for(tag);
             if self.contains(tag) {
-                self.prefetch_stats.write().hits += 1;
+                self.shards[shard].prefetch_stats.write().hits += 1;
                 continue;
             }
             let id = self.read_inner(
@@ -1272,7 +1297,7 @@ impl BufferPool {
             )?;
             self.unpin(id)?;
             {
-                let mut stats = self.prefetch_stats.write();
+                let mut stats = self.shards[shard].prefetch_stats.write();
                 stats.misses += 1;
                 stats.loaded += 1;
             }
