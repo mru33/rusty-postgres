@@ -2042,7 +2042,7 @@ impl ColumnarTable {
                         row_base += group.row_count;
                         continue;
                     }
-                    // Mixed visibility and nulls fall through to the generic path.
+                    // Mixed visibility and nulls: count without decoding values.
                 }
 
                 let meta = column::ChunkMeta {
@@ -2057,6 +2057,17 @@ impl ColumnarTable {
 
                 if filter.is_none() && all_visible {
                     let result = column::aggregate_encoded_chunk(meta, op)?;
+                    aggregator.merge(result)?;
+                } else if filter.is_none() {
+                    let result = column::aggregate_encoded_chunk_masked(meta, op, &visibility)?;
+                    if op == Aggregate::Count {
+                        if let ChunkAggregate::Count(n) = result {
+                            stats.rows_filtered += group.row_count - n;
+                        }
+                    } else {
+                        let visible_rows = visibility.iter().filter(|v| **v).count() as u64;
+                        stats.rows_filtered += group.row_count - visible_rows;
+                    }
                     aggregator.merge(result)?;
                 } else {
                     let predicates: Vec<Predicate> = filter.into_iter().cloned().collect();
