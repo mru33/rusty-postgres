@@ -2859,8 +2859,8 @@ fn current_epoch_seconds() -> i64 {
 /// Resolves a time zone name from the embedded database.
 fn resolve_timezone(name: &str) -> Result<rusty_types::timezone::TimeZone, FuncError> {
     let mut database = TimeZoneDatabase::embedded();
-    database.resolve(name).map_err(|error| {
-        FuncError::InvalidArgument(format!("time zone \"{name}\" not recognized: {error}"))
+    database.resolve(name).map_err(|_| {
+        FuncError::InvalidArgument(format!("time zone \"{name}\" not recognized"))
     })
 }
 
