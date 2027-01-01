@@ -316,6 +316,88 @@ fn interval_extract_fields() {
 }
 
 #[test]
+fn extract_date_part_common_fields() {
+    let registry = Registry::bootstrap();
+    let ts = timestamp("2001-02-16 20:38:40.123456");
+    let d = date("2001-02-16");
+    let tm = time("20:38:40.123456");
+
+    for (field, expected) in [
+        ("year", "2001"),
+        ("month", "2"),
+        ("day", "16"),
+        ("hour", "20"),
+        ("minute", "38"),
+        ("second", "40.123456"),
+        ("epoch", "982355920.123456"),
+    ] {
+        assert_eq!(
+            call(&registry, "extract", &[text(field), ts.clone()]).to_string(),
+            expected,
+            "extract {field} from timestamp"
+        );
+        assert_eq!(
+            call(&registry, "date_part", &[text(field), ts.clone()]),
+            Datum::Float8(expected.parse::<f64>().unwrap()),
+            "date_part {field} from timestamp"
+        );
+    }
+
+    for (field, expected) in [("year", "2001"), ("month", "2"), ("day", "16"), ("epoch", "982281600")] {
+        assert_eq!(
+            call(&registry, "extract", &[text(field), d.clone()]).to_string(),
+            expected,
+            "extract {field} from date"
+        );
+        assert_eq!(
+            call(&registry, "date_part", &[text(field), d.clone()]),
+            Datum::Float8(expected.parse::<f64>().unwrap()),
+            "date_part {field} from date"
+        );
+    }
+
+    for field in ["hour", "minute", "second"] {
+        let err = call_err(&registry, "extract", &[text(field), d.clone()]);
+        assert_eq!(err.sqlstate(), "0A000", "field {field} on date");
+        assert!(
+            err.to_string()
+                .contains(&format!("unit \"{field}\" not supported for type date")),
+            "unexpected error for date {field}: {err}"
+        );
+        let err = call_err(&registry, "date_part", &[text(field), d.clone()]);
+        assert_eq!(err.sqlstate(), "0A000");
+    }
+
+    for (field, expected) in [
+        ("hour", "20"),
+        ("minute", "38"),
+        ("second", "40.123456"),
+        ("epoch", "74320.123456"),
+    ] {
+        assert_eq!(
+            call(&registry, "extract", &[text(field), tm.clone()]).to_string(),
+            expected,
+            "extract {field} from time"
+        );
+        assert_eq!(
+            call(&registry, "date_part", &[text(field), tm.clone()]),
+            Datum::Float8(expected.parse::<f64>().unwrap()),
+            "date_part {field} from time"
+        );
+    }
+
+    for field in ["year", "month", "day"] {
+        let err = call_err(&registry, "extract", &[text(field), tm.clone()]);
+        assert_eq!(err.sqlstate(), "0A000", "field {field} on time");
+        assert!(
+            err.to_string()
+                .contains(&format!("unit \"{field}\" not supported for type time without time zone")),
+            "unexpected error for time {field}: {err}"
+        );
+    }
+}
+
+#[test]
 fn timezone_conversions() {
     let registry = Registry::bootstrap();
     assert_eq!(

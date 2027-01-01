@@ -1444,14 +1444,79 @@ fn numeric_scaled(coefficient: i128, scale: i16) -> Result<Datum, FuncError> {
         .map_err(|error| FuncError::InvalidArgument(error.to_string()))
 }
 
-/// Normalizes a field name: lowercases and drops a plural `s`.
+/// Normalizes an extract/date_part field name to PostgreSQL's canonical form.
 fn normalize_field(field: &str) -> String {
     let lower = field.trim().to_ascii_lowercase();
-    let lower = lower
-        .strip_suffix('s')
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&lower);
-    lower.to_owned()
+    match lower.as_str() {
+        "centuries" => "century".to_owned(),
+        "days" => "day".to_owned(),
+        "decades" | "dec" | "decs" => "decade".to_owned(),
+        "hours" | "hr" | "hrs" => "hour".to_owned(),
+        "microsecond" | "microseconds" | "usec" | "usecs" | "us" => "microsecond".to_owned(),
+        "millennium" | "millenniums" | "millennia" | "mil" | "mils" => "millennium".to_owned(),
+        "millisecond" | "milliseconds" | "msec" | "msecs" | "ms" => "millisecond".to_owned(),
+        "minutes" | "min" | "mins" => "minute".to_owned(),
+        "months" | "mon" | "mons" => "month".to_owned(),
+        "quarters" => "quarter".to_owned(),
+        "seconds" | "sec" | "secs" => "second".to_owned(),
+        "weeks" => "week".to_owned(),
+        "years" | "yr" | "yrs" => "year".to_owned(),
+        _ => lower,
+    }
+}
+
+/// Returns whether `field` is a recognized extract/date_part unit name.
+fn is_known_extract_unit(field: &str) -> bool {
+    matches!(
+        field,
+        "century"
+            | "day"
+            | "decade"
+            | "dow"
+            | "doy"
+            | "epoch"
+            | "hour"
+            | "isodow"
+            | "isoyear"
+            | "julian"
+            | "microsecond"
+            | "millennium"
+            | "millisecond"
+            | "minute"
+            | "month"
+            | "quarter"
+            | "second"
+            | "timezone"
+            | "timezone_hour"
+            | "timezone_minute"
+            | "week"
+            | "year"
+    )
+}
+
+/// Builds the "unit not recognized" error PostgreSQL reports.
+fn unknown_unit(field: &str, value: &Datum) -> FuncError {
+    FuncError::InvalidArgument(format!(
+        "unit \"{field}\" not recognized for type {}",
+        type_name(value.type_oid())
+    ))
+}
+
+/// Builds the "unit not supported" error PostgreSQL reports.
+fn unsupported_unit(field: &str, value: &Datum) -> FuncError {
+    FuncError::Unsupported(format!(
+        "unit \"{field}\" not supported for type {}",
+        type_name(value.type_oid())
+    ))
+}
+
+/// Reports an unknown or unsupported extract/date_part unit.
+fn invalid_extract_unit(field: &str, value: &Datum) -> FuncError {
+    if is_known_extract_unit(field) {
+        unsupported_unit(field, value)
+    } else {
+        unknown_unit(field, value)
+    }
 }
 
 /// `date_part(field, value)` and `extract(field, value)`.
@@ -1463,23 +1528,12 @@ fn date_part(args: &[Datum]) -> Result<Datum, FuncError> {
     match value {
         Datum::Date(date) => date_field(&field, *date, value),
         Datum::Timestamp(timestamp) => timestamp_field(&field, *timestamp, value),
-        Datum::TimestampTz(timestamp) => match field.as_str() {
-            "timezone" | "timezone_hour" | "timezone_minute" => Ok(numeric_int(0)),
-            _ => timestamp_field(&field, timestamp.as_timestamp(), value),
-        },
+        Datum::TimestampTz(timestamp) => timestamptz_field(&field, *timestamp, value),
         Datum::Time(time) => time_field(&field, *time, value),
         Datum::TimeTz(time) => timetz_field(&field, *time, value),
         Datum::Interval(interval) => interval_field(&field, interval, value),
         other => Err(wrong_type("date/time value", Some(other))),
     }
-}
-
-/// Builds the "unit not recognized" error PostgreSQL reports.
-fn unknown_unit(field: &str, value: &Datum) -> FuncError {
-    FuncError::InvalidArgument(format!(
-        "unit \"{field}\" not recognized for type {}",
-        type_name(value.type_oid())
-    ))
 }
 
 /// Returns days in `month` of `year`.
@@ -1537,53 +1591,93 @@ fn iso_year_week(date: Date) -> (i32, i64) {
     }
 }
 
+fn century_for_year(year: i32) -> i64 {
+    if year > 0 {
+        i64::from((year - 1) / 100 + 1)
+    } else {
+        -i64::from(((-year) - 1) / 100 + 1)
+    }
+}
+
+fn millennium_for_year(year: i32) -> i64 {
+    if year > 0 {
+        i64::from((year - 1) / 1000 + 1)
+    } else {
+        -i64::from(((-year) - 1) / 1000 + 1)
+    }
+}
+
+fn infinite_numeric(positive: bool) -> Datum {
+    Datum::Numeric(if positive {
+        Numeric::infinity()
+    } else {
+        Numeric::neg_infinity()
+    })
+}
+
 /// Extracts a field from a date.
 fn date_field(field: &str, date: Date, value: &Datum) -> Result<Datum, FuncError> {
+    if matches!(
+        field,
+        "hour" | "minute" | "second" | "millisecond" | "microsecond" | "timezone" | "timezone_hour" | "timezone_minute"
+    ) {
+        return Err(unsupported_unit(field, value));
+    }
     if !date.is_finite() {
-        if field == "epoch" {
-            return Ok(Datum::Numeric(if date.days() == i32::MAX {
-                Numeric::infinity()
-            } else {
-                Numeric::neg_infinity()
-            }));
-        }
-        return Err(unknown_unit(field, value));
+        let positive = date.days() == i32::MAX;
+        return match field {
+            "epoch" | "year" | "decade" | "century" | "millennium" | "isoyear" | "julian" => {
+                Ok(infinite_numeric(positive))
+            }
+            "month" | "day" | "dow" | "isodow" | "doy" | "week" | "quarter" => Ok(Datum::Null),
+            _ => Err(invalid_extract_unit(field, value)),
+        };
     }
     let (year, month, day) = date.to_ymd();
     match field {
         "year" => Ok(numeric_int(i64::from(year))),
         "month" => Ok(numeric_int(i64::from(month))),
         "day" => Ok(numeric_int(i64::from(day))),
-        "hour" | "minute" | "second" | "millisecond" | "microsecond" => Ok(numeric_int(0)),
         "dow" => Ok(numeric_int(day_of_week(date))),
         "isodow" => Ok(numeric_int(iso_day_of_week(date))),
         "doy" => Ok(numeric_int(day_of_year(date))),
         "isoyear" => Ok(numeric_int(i64::from(iso_year_week(date).0))),
         "week" => Ok(numeric_int(iso_year_week(date).1)),
         "quarter" => Ok(numeric_int(i64::from((month - 1) / 3 + 1))),
-        "century" => Ok(numeric_int(i64::from((year - 1).div_euclid(100) + 1))),
-        "decade" => Ok(numeric_int(i64::from(year.div_euclid(10)))),
-        "millennium" => Ok(numeric_int(i64::from((year - 1).div_euclid(1000) + 1))),
+        "century" => Ok(numeric_int(century_for_year(year))),
+        "decade" => Ok(numeric_int(i64::from(year / 10))),
+        "millennium" => Ok(numeric_int(millennium_for_year(year))),
         "epoch" => Ok(numeric_int(date.days_since_unix_epoch() * 86_400)),
         "julian" => Ok(numeric_int(i64::from(date.days()) + 2_451_545)),
-        _ => Err(unknown_unit(field, value)),
+        _ => Err(invalid_extract_unit(field, value)),
     }
 }
 
 /// Extracts a field from a timestamp.
 fn timestamp_field(field: &str, timestamp: Timestamp, value: &Datum) -> Result<Datum, FuncError> {
+    if matches!(field, "timezone" | "timezone_hour" | "timezone_minute") {
+        return Err(unsupported_unit(field, value));
+    }
     if !timestamp.is_finite() {
-        if field == "epoch" {
-            return Ok(Datum::Numeric(if timestamp.micros() == i64::MAX {
-                Numeric::infinity()
-            } else {
-                Numeric::neg_infinity()
-            }));
-        }
-        if field == "timezone" || field == "timezone_hour" || field == "timezone_minute" {
-            return Err(unknown_unit(field, value));
-        }
-        return Err(unknown_unit(field, value));
+        let positive = timestamp.micros() == i64::MAX;
+        return match field {
+            "epoch" | "year" | "decade" | "century" | "millennium" | "isoyear" | "julian" => {
+                Ok(infinite_numeric(positive))
+            }
+            "month"
+            | "day"
+            | "hour"
+            | "minute"
+            | "second"
+            | "millisecond"
+            | "microsecond"
+            | "dow"
+            | "isodow"
+            | "doy"
+            | "week"
+            | "quarter" => Ok(Datum::Null),
+            _ => Err(invalid_extract_unit(field, value)),
+        };
     }
     let date = timestamp.date();
     let time = timestamp.time();
@@ -1615,6 +1709,37 @@ fn timestamp_field(field: &str, timestamp: Timestamp, value: &Datum) -> Result<D
     }
 }
 
+/// Extracts a field from a timestamp with time zone.
+fn timestamptz_field(field: &str, timestamp: TimestampTz, value: &Datum) -> Result<Datum, FuncError> {
+    if !timestamp.is_finite() {
+        return match field {
+            "epoch" | "year" | "decade" | "century" | "millennium" | "isoyear" | "julian" => {
+                Ok(infinite_numeric(timestamp.micros() == i64::MAX))
+            }
+            "timezone" | "timezone_hour" | "timezone_minute" => Ok(Datum::Null),
+            "month"
+            | "day"
+            | "hour"
+            | "minute"
+            | "second"
+            | "millisecond"
+            | "microsecond"
+            | "dow"
+            | "isodow"
+            | "doy"
+            | "week"
+            | "quarter" => Ok(Datum::Null),
+            _ => Err(invalid_extract_unit(field, value)),
+        };
+    }
+    match field {
+        "timezone" => Ok(numeric_int(0)),
+        "timezone_hour" => Ok(numeric_int(0)),
+        "timezone_minute" => Ok(numeric_int(0)),
+        _ => timestamp_field(&field, timestamp.as_timestamp(), value),
+    }
+}
+
 /// Extracts a field from a time.
 fn time_field(field: &str, time: Time, value: &Datum) -> Result<Datum, FuncError> {
     let (hour, minute, second, micro) = time.hms_micro();
@@ -1625,7 +1750,7 @@ fn time_field(field: &str, time: Time, value: &Datum) -> Result<Datum, FuncError
         "millisecond" => numeric_scaled(i128::from(second) * 1_000_000 + i128::from(micro), 3),
         "microsecond" => numeric_scaled(i128::from(second) * 1_000_000 + i128::from(micro), 0),
         "epoch" => numeric_scaled(i128::from(time.micros()), 6),
-        _ => Err(unknown_unit(field, value)),
+        _ => Err(invalid_extract_unit(field, value)),
     }
 }
 
@@ -1642,7 +1767,7 @@ fn timetz_field(field: &str, time: TimeTz, value: &Datum) -> Result<Datum, FuncE
         "timezone" => Ok(numeric_int(i64::from(time.offset_seconds()))),
         "timezone_hour" => Ok(numeric_int(i64::from(time.offset_seconds() / 3600))),
         "timezone_minute" => Ok(numeric_int(i64::from((time.offset_seconds() / 60) % 60))),
-        _ => Err(unknown_unit(field, value)),
+        _ => Err(invalid_extract_unit(field, value)),
     }
 }
 
@@ -1665,14 +1790,13 @@ fn interval_field(field: &str, interval: &Interval, value: &Datum) -> Result<Dat
                 years * 31_557_600 + months * 2_592_000 + i128::from(interval.days) * 86_400;
             numeric_scaled(seconds * 1_000_000 + i128::from(micros), 6)
         }
-        "quarter" => Ok(numeric_int(i64::from(interval.months / 3 + 1))),
-        "century" => Ok(numeric_int(i64::from(interval.months / 1200))),
+        "quarter" => Ok(numeric_int(i64::from((interval.months % 12) / 3 + 1))),
         "decade" => Ok(numeric_int(i64::from(interval.months / 120))),
+        "century" => Ok(numeric_int(i64::from(interval.months / 1200))),
         "millennium" => Ok(numeric_int(i64::from(interval.months / 12_000))),
-        _ => Err(unknown_unit(field, value)),
+        _ => Err(invalid_extract_unit(field, value)),
     }
 }
-
 /// `age(later, earlier)`, the calendar difference between two timestamps.
 ///
 /// Months and days are borrowed from the earlier date's month, as
@@ -1933,15 +2057,16 @@ fn float8_arg(args: &[Datum], index: usize) -> Result<f64, FuncError> {
 
 /// Builds a date, reporting PostgreSQL's out-of-range error.
 fn checked_date(year: i32, month: i32, day: i32) -> Result<Date, FuncError> {
+    let display_year = if year < 0 { year + 1 } else { year };
     let valid = (1..=12).contains(&month) && (1..=31).contains(&day);
     if !valid {
         return Err(FuncError::DateTimeFieldOutOfRange(format!(
-            "date field value out of range: {year}-{month:02}-{day:02}"
+            "date field value out of range: {display_year}-{month:02}-{day:02}"
         )));
     }
     Date::from_ymd(year, month as u32, day as u32).map_err(|_| {
         FuncError::DateTimeFieldOutOfRange(format!(
-            "date field value out of range: {year}-{month:02}-{day:02}"
+            "date field value out of range: {display_year}-{month:02}-{day:02}"
         ))
     })
 }
