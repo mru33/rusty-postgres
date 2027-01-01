@@ -2058,6 +2058,56 @@ impl HeapTable {
         counters.prefetch_hits += prefetch_hits;
         page.validate()?;
         let count = page.item_count();
+        let project_at_decode = options.filter.is_none() && options.projection.is_some();
+        let all_visible = page.flags() & PAGE_FLAG_ALL_VISIBLE != 0;
+        if all_visible {
+            let mut tuples = Vec::with_capacity(count);
+            for index in 0..count {
+                let id = page.item_id(index)?;
+                if id.flags() != LP_NORMAL {
+                    continue;
+                }
+                let start = usize::from(id.offset());
+                let end = start + usize::from(id.length());
+                let bytes = page.as_bytes().get(start..end).ok_or_else(|| {
+                    HeapError::Corrupt(format!("item {index} is outside the page"))
+                })?;
+                let (header, attr_count) = decode_header_and_count(bytes)?;
+                counters.tuples_scanned += 1;
+                let mut projected = false;
+                let values = if project_at_decode {
+                    let projection = options.projection.unwrap_or(&[]);
+                    if projection.len() < usize::from(attr_count) {
+                        projected = true;
+                        self.decode_tuple_values_projected_count(bytes, attr_count, projection)?
+                    } else {
+                        self.decode_tuple_values_count(bytes, attr_count)?
+                    }
+                } else {
+                    self.decode_tuple_values_count(bytes, attr_count)?
+                };
+                let mut tuple = ScanTuple {
+                    tid: Tid::new(block, u16::try_from(index).map_err(|_| HeapError::TooLarge)?),
+                    header,
+                    values,
+                };
+                if let Some(filter) = options.filter {
+                    if !filter(&tuple) {
+                        continue;
+                    }
+                    if let Some(projection) = options.projection {
+                        tuple.values = project(&tuple.values, projection)?;
+                    }
+                } else if let Some(projection) = options.projection {
+                    if !projected {
+                        tuple.values = project(&tuple.values, projection)?;
+                    }
+                }
+                tuples.push(tuple);
+            }
+            return Ok(tuples);
+        }
+
         let mut item_ids = Vec::with_capacity(count);
         for index in 0..count {
             item_ids.push(page.item_id(index)?);
@@ -2071,7 +2121,6 @@ impl HeapTable {
         let mut prune: Vec<(usize, Vec<u8>, u8)> = Vec::new();
         let mut tuples = Vec::with_capacity(count);
         let has_redirects = meta.is_some();
-        let project_at_decode = options.filter.is_none() && options.projection.is_some();
         for index in 0..count {
             let id = item_ids[index];
             if id.is_unused() {
