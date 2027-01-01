@@ -1724,22 +1724,20 @@ impl BufferPool {
             flushed += 1;
         }
 
-        let slots = shard_read(&self.shards[shard].inner).slots.len();
-        for index in 0..slots {
-            let job = {
-                let mut inner = self.lock_shard(shard);
-                let slot = &mut inner.slots[index];
-                match slot.tag {
-                    Some(tag) if slot.dirty => {
+        let jobs: Vec<(usize, BufferTag, Page, u64, u64)> = {
+            let mut inner = self.lock_shard(shard);
+            let mut jobs = Vec::new();
+            for (index, slot) in inner.slots.iter_mut().enumerate() {
+                if let Some(tag) = slot.tag {
+                    if slot.dirty {
                         slot.pin_count.fetch_add(1, Ordering::Relaxed);
-                        Some((tag, slot.page.clone(), slot.lsn, slot.version))
+                        jobs.push((index, tag, slot.page.clone(), slot.lsn, slot.version));
                     }
-                    _ => None,
                 }
-            };
-            let Some((tag, mut page, mut lsn, version)) = job else {
-                continue;
-            };
+            }
+            jobs
+        };
+        for (index, tag, mut page, mut lsn, version) in jobs {
             let guard = PinnedBuffer {
                 pool: self,
                 shard,
