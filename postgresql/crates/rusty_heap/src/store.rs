@@ -475,6 +475,23 @@ impl PageStore {
         Ok(value)
     }
 
+    /// Reserves a new block number by extending the relation by one block.
+    ///
+    /// The caller is responsible for writing the block before making it
+    /// visible to other writers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError::TooLarge`] when the relation exceeds `u32::MAX`
+    /// blocks and [`HeapError::Storage`] when the extension fails.
+    pub fn allocate_block(&self) -> Result<u32, HeapError> {
+        let _append = lock(&self.append_latch);
+        let mut relation = lock(&self.relation);
+        let block = u32::try_from(relation.nblocks()?).map_err(|_| HeapError::TooLarge)?;
+        relation.extend(1)?;
+        Ok(block)
+    }
+
     /// Appends `page` as a new block and returns its block number.
     ///
     /// # Errors
@@ -482,13 +499,7 @@ impl PageStore {
     /// Returns [`HeapError::TooLarge`] when the relation exceeds `u32::MAX`
     /// blocks and [`HeapError::Storage`] when the extension or write fails.
     pub fn append(&self, page: &Page) -> Result<u32, HeapError> {
-        let _append = lock(&self.append_latch);
-        let block = {
-            let mut relation = lock(&self.relation);
-            let block = u32::try_from(relation.nblocks()?).map_err(|_| HeapError::TooLarge)?;
-            relation.extend(1)?;
-            block
-        };
+        let block = self.allocate_block()?;
         self.write(block, page)?;
         Ok(block)
     }

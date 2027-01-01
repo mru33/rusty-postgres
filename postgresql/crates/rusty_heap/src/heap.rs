@@ -1189,6 +1189,32 @@ impl HeapTable {
         Ok(tid)
     }
 
+    /// Inserts many tuples and returns their [`Tid`]s in input order.
+    ///
+    /// Tuples are packed into pages to amortize page latching, WAL logging and
+    /// free-space updates. Tuples that land on the same page are recorded with
+    /// one multi-insert WAL record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError::TooLarge`] when an encoded tuple cannot fit on a
+    /// page, [`HeapError::UnsupportedType`] for an unrepresentable datum and
+    /// [`HeapError`] for storage, toast or WAL failures.
+    pub fn insert_batch(&self, rows: &[(HeapTupleHeader, Vec<Datum>)]) -> Result<Vec<Tid>, HeapError> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut encoded = Vec::with_capacity(rows.len());
+        for (header, values) in rows {
+            encoded.push((header.xmin(), self.encode_values(header, values)?));
+        }
+        let tids = self.insert_encoded_batch(&encoded)?;
+        for ((_, values), tid) in rows.iter().zip(tids.iter().copied()) {
+            self.notify_index(|maintenance| maintenance.on_insert(tid, values));
+        }
+        Ok(tids)
+    }
+
     fn encode_values(
         &self,
         header: &HeapTupleHeader,
@@ -1256,6 +1282,173 @@ impl HeapTable {
             }
         }
         Err(HeapError::TooLarge)
+    }
+
+    fn insert_encoded_batch(&self, rows: &[(TransactionId, Vec<u8>)]) -> Result<Vec<Tid>, HeapError> {
+        let mut tids = Vec::with_capacity(rows.len());
+        let mut i = 0usize;
+        while i < rows.len() {
+            let first_len = rows[i].1.len();
+            if first_len > MAX_ITEM_SIZE {
+                return Err(HeapError::TooLarge);
+            }
+            let needed = first_len + ItemId::SIZE + self.fillfactor_reserve();
+
+            let mut used_new_page = false;
+            let mut block = self.find_existing_block(needed);
+            if block.is_none() {
+                block = Some(self.allocate_new_block()?);
+                used_new_page = true;
+            }
+            let mut block = block.unwrap();
+            let mut placed_any = false;
+            for _ in 0..INSERT_ATTEMPTS {
+                let outcome = if used_new_page {
+                    let mut page = self.empty_page();
+                    let mut placed: Vec<(u16, usize)> = Vec::new();
+                    while i + placed.len() < rows.len() {
+                        let (_, encoded) = &rows[i + placed.len()];
+                        match page.insert_item(encoded) {
+                            Ok(index) => {
+                                let index = u16::try_from(index).map_err(|_| HeapError::TooLarge)?;
+                                placed.push((index, encoded.len()));
+                            }
+                            Err(StorageError::NoSpace) => break,
+                            Err(err) => return Err(HeapError::Storage(err)),
+                        }
+                    }
+                    if placed.is_empty() {
+                        return Err(HeapError::TooLarge);
+                    }
+                    let start = i;
+                    self.log_placed_records(block, &mut page, rows, start, &placed)?;
+                    if self.checksums() {
+                        page.update_checksum();
+                    }
+                    self.main.write(block, &page)?;
+                    (placed, page.free_space(), false, true)
+                } else {
+                    self.modify_main(block, |page| {
+                        let mut placed: Vec<(u16, usize)> = Vec::new();
+                        let mut was_visible = false;
+                        while i + placed.len() < rows.len() {
+                            let (_, encoded) = &rows[i + placed.len()];
+                            match page.insert_item(encoded) {
+                                Ok(index) => {
+                                    let index = u16::try_from(index).map_err(|_| HeapError::TooLarge)?;
+                                    let flags = page.flags();
+                                    if flags & PAGE_FLAG_ALL_VISIBLE != 0 {
+                                        page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+                                        was_visible = true;
+                                    }
+                                    placed.push((index, encoded.len()));
+                                }
+                                Err(StorageError::NoSpace) => break,
+                                Err(err) => return Err(HeapError::Storage(err)),
+                            }
+                        }
+                        if placed.is_empty() {
+                            return Ok((Vec::new(), page.free_space(), false, false));
+                        }
+                        let start = i;
+                        self.log_placed_records(block, page, rows, start, &placed)?;
+                        Ok((placed, page.free_space(), was_visible, true))
+                    })?
+                };
+
+                let (placed, free, was_visible, did_place) = outcome;
+                if did_place {
+                    for (offset, _) in &placed {
+                        tids.push(Tid::new(block, *offset));
+                    }
+                    i += placed.len();
+                    self.nblocks.fetch_max(block + 1, AtomicOrdering::SeqCst);
+                    lock(&self.fsm).set(block, to_u16(free));
+                    self.last_insert_block.store(block, AtomicOrdering::Relaxed);
+                    if was_visible {
+                        lock(&self.vm).clear(block);
+                    }
+                    placed_any = true;
+                    break;
+                }
+                lock(&self.fsm).set(block, to_u16(free));
+                if self.last_insert_block.load(AtomicOrdering::Relaxed) == block {
+                    self.last_insert_block.store(u32::MAX, AtomicOrdering::Relaxed);
+                }
+                block = self.find_or_extend(needed)?;
+                used_new_page = false;
+            }
+            if !placed_any {
+                return Err(HeapError::TooLarge);
+            }
+        }
+        Ok(tids)
+    }
+
+    fn log_placed_records(
+        &self,
+        block: u32,
+        page: &mut Page,
+        rows: &[(TransactionId, Vec<u8>)],
+        start: usize,
+        placed: &[(u16, usize)],
+    ) -> Result<(), HeapError> {
+        if placed.len() == 1 {
+            let (index, _) = placed[0];
+            let (xid, encoded) = &rows[start];
+            let record = HeapRecord::insert(block, index, xid.as_u32(), encoded.clone());
+            self.log_heap_record_with_page_image(&record, block, page, *xid)?;
+        } else {
+            let items: Vec<(u16, &[u8])> = placed
+                .iter()
+                .enumerate()
+                .map(|(k, (offset, _))| (*offset, rows[start + k].1.as_slice()))
+                .collect();
+            let xid = rows[start].0;
+            let record = HeapRecord::multi_insert(block, xid.as_u32(), &items)?;
+            self.log_heap_record_with_page_image(&record, block, page, xid)?;
+        }
+        Ok(())
+    }
+
+    fn find_existing_block(&self, needed: usize) -> Option<u32> {
+        let fillfactor = self.fillfactor();
+        let nblocks = self.nblocks();
+        if fillfactor == 100 {
+            let hint = self.last_insert_block.load(AtomicOrdering::Relaxed);
+            if hint != u32::MAX && hint < nblocks {
+                return Some(hint);
+            }
+        }
+
+        let mut fsm = lock(&self.fsm);
+        let attempts = fsm.len() + 1;
+        for _ in 0..attempts {
+            let Some(block) = fsm.find_page(needed) else {
+                break;
+            };
+            if block >= nblocks {
+                fsm.remove(block);
+                continue;
+            }
+            if fillfactor == 100 {
+                self.last_insert_block.store(block, AtomicOrdering::Relaxed);
+                return Some(block);
+            }
+            drop(fsm);
+            let page = self.read_main(block).ok()?;
+            let free = page.free_space();
+            if free >= needed {
+                return Some(block);
+            }
+            fsm = lock(&self.fsm);
+            fsm.set(block, to_u16(free));
+        }
+        None
+    }
+
+    fn allocate_new_block(&self) -> Result<u32, HeapError> {
+        self.main.allocate_block()
     }
 
     /// Updates the tuple at `tid`: inserts a new version and marks the old one
@@ -7834,5 +8027,36 @@ btree fill factor        70.00
         assert_eq!(texts.len(), 4);
         let toast = toast_lock(&table);
         assert!(toast.check_index().unwrap().is_ok());
+    }
+
+    #[test]
+    fn insert_batch_packs_rows_and_scan_sees_all() {
+        let dir = TempDir::new("heap_batch");
+        let heap = HeapTable::create(dir.join("heap")).unwrap();
+        let rows: Vec<(HeapTupleHeader, Vec<Datum>)> = (0..200)
+            .map(|i| {
+                (
+                    HeapTupleHeader::new(xid(10), cid(0)),
+                    vec![Datum::Int4(i), Datum::Text(format!("row-{i}"))],
+                )
+            })
+            .collect();
+        let tids = heap.insert_batch(&rows).unwrap();
+        assert_eq!(tids.len(), 200);
+        // rows should be packed into far fewer pages than one-per-row
+        assert!(heap.nblocks() < 20, "nblocks={}", heap.nblocks());
+        let clog = committed_clog(10..11);
+        let scanned = heap.scan(&visible_snapshot(), &clog, TransactionId::INVALID).unwrap();
+        assert_eq!(scanned.len(), 200);
+        let mut seen = std::collections::BTreeSet::new();
+        for row in &scanned {
+            match &row.values[0] {
+                Datum::Int4(v) => {
+                    seen.insert(*v);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(seen.len(), 200);
     }
 }
