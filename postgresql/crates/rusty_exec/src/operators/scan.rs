@@ -199,6 +199,7 @@ struct ScanNode {
     schema: Vec<PlanColumn>,
     cursor: Box<dyn TableCursor>,
     filter: Option<CompiledExpr>,
+    batch_size: usize,
     /// Metric entry of this node, when metrics are collected.
     metric: Option<Rc<RefCell<crate::metrics::NodeMetrics>>>,
     /// Whether the first batch from the cursor has not been charged yet.
@@ -211,6 +212,7 @@ impl ExecNode for ScanNode {
     }
 
     fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
+        let mut pending: Option<Batch> = None;
         loop {
             match self.cursor.next_batch_with_tids() {
                 Ok(Some((batch, tids))) => {
@@ -250,9 +252,22 @@ impl ExecNode for ScanNode {
                     if filtered.is_empty() {
                         continue;
                     }
-                    return Some(Ok(filtered));
+                    if self.filter.is_none() {
+                        return Some(Ok(filtered));
+                    }
+                    match &mut pending {
+                        Some(existing) => {
+                            if let Err(error) = existing.append(filtered) {
+                                return Some(Err(error));
+                            }
+                        }
+                        None => pending = Some(filtered),
+                    }
+                    if pending.as_ref().is_some_and(|batch| batch.len() >= self.batch_size) {
+                        return Some(Ok(pending.take().expect("pending batch")));
+                    }
                 }
-                Ok(None) => return None,
+                Ok(None) => return pending.map(Ok),
                 Err(error) => return Some(Err(error)),
             }
         }
@@ -283,6 +298,7 @@ pub(crate) fn compile(compiler: &Compiler, node: &SeqScan) -> Result<Box<dyn Exe
         schema: node.schema.clone(),
         cursor,
         filter,
+        batch_size: compiler.batch_size(),
         metric: compiler.current_metric(),
         first_batch: true,
     }))
