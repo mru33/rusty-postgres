@@ -1021,16 +1021,17 @@ fn decode(args: &[Datum]) -> Result<Datum, FuncError> {
     let text = text_arg(args, 0)?;
     let format = text_arg(args, 1)?;
     let decoded = match format.to_ascii_lowercase().as_str() {
-        "base64" => codec::base64_decode(text),
-        "hex" => codec::hex_decode(text),
-        "escape" => codec::escape_decode(text),
+        "base64" => codec::base64_decode(text).map_err(FuncError::InvalidArgument)?,
+        "hex" => codec::hex_decode(text).map_err(FuncError::InvalidArgument)?,
+        "escape" => codec::escape_decode(text).map_err(|_| {
+            FuncError::InvalidTextRepresentation("invalid input syntax for type bytea".into())
+        })?,
         other => {
             return Err(FuncError::InvalidArgument(format!(
                 "unrecognized encoding: \"{other}\""
             )));
         }
-    }
-    .map_err(FuncError::InvalidArgument)?;
+    };
     Ok(Datum::Bytea(decoded))
 }
 
@@ -1285,4 +1286,33 @@ fn unused_character(pattern: &str) -> char {
         .filter_map(char::from_u32)
         .find(|candidate| !pattern.contains(*candidate))
         .unwrap_or('\u{0}')
+}
+
+#[cfg(test)]
+mod tests {
+    use rusty_types::datum::Datum;
+
+    use super::decode;
+
+    #[test]
+    fn decode_escape_invalid_input_reports_22p02() {
+        let err = decode(&[
+            Datum::Text("abc\\1".into()),
+            Datum::Text("escape".into()),
+        ])
+        .expect_err("invalid escape");
+        assert_eq!(err.sqlstate(), "22P02");
+        assert_eq!(err.to_string(), "invalid input syntax for type bytea");
+    }
+
+    #[test]
+    fn decode_escape_trailing_backslash_reports_22p02() {
+        let err = decode(&[
+            Datum::Text("abc\\".into()),
+            Datum::Text("escape".into()),
+        ])
+        .expect_err("trailing backslash");
+        assert_eq!(err.sqlstate(), "22P02");
+        assert_eq!(err.to_string(), "invalid input syntax for type bytea");
+    }
 }
