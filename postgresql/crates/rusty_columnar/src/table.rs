@@ -1779,22 +1779,20 @@ impl ColumnarTable {
                     .as_ref()
                     .ok_or_else(|| TableError::corrupt("row group has no MVCC metadata"))?;
                 let row_count = group.row_count as usize;
-                let xmin = decode_meta(&blob, &mvcc.xmin, row_count)?;
-                let xmax = decode_meta(&blob, &mvcc.xmax, row_count)?;
-                let cid = decode_meta(&blob, &mvcc.cid, row_count)?;
+                let all_visible_hint = footer.delete_vector.is_clear()
+                    && chunk_all_zero(&mvcc.xmax)
+                    && chunk_all_const_u32(&mvcc.xmin, TransactionId::FROZEN.as_u32());
+                let (xmin, xmax_meta, cid_meta) = if all_visible_hint {
+                    (Vec::new(), Vec::new(), Vec::new())
+                } else {
+                    (
+                        decode_meta(&blob, &mvcc.xmin, row_count)?,
+                        decode_meta(&blob, &mvcc.xmax, row_count)?,
+                        decode_meta(&blob, &mvcc.cid, row_count)?,
+                    )
+                };
                 for row_index in 0..row_count {
                     let global_row = row_base + row_index as u64;
-                    let mut xmax = TransactionId::from_u32(xmax[row_index]);
-                    if let Some(delete_xmax) = footer.delete_vector.xmax(global_row as usize) {
-                        if xmax.is_valid() && xmax.as_u32() != delete_xmax {
-                            return Err(TableError::corrupt(
-                                "delete vector xmax disagrees with row metadata",
-                            ));
-                        }
-                        if !xmax.is_valid() {
-                            xmax = TransactionId::from_u32(delete_xmax);
-                        }
-                    }
                     if let Some(candidates) = context.candidates {
                         let physical = RowId {
                             part: part.id(),
@@ -1809,15 +1807,28 @@ impl ColumnarTable {
                             continue;
                         }
                     }
-                    let version = RowVersion::new(
-                        Vec::new(),
-                        TransactionId::from_u32(xmin[row_index]),
-                        xmax,
-                        CommandId::from_u32(cid[row_index]),
-                    );
-                    if !version_visible(&version, context) {
-                        stats.rows_filtered += 1;
-                        continue;
+                    if !all_visible_hint {
+                        let mut row_xmax = TransactionId::from_u32(xmax_meta[row_index]);
+                        if let Some(delete_xmax) = footer.delete_vector.xmax(global_row as usize) {
+                            if row_xmax.is_valid() && row_xmax.as_u32() != delete_xmax {
+                                return Err(TableError::corrupt(
+                                    "delete vector xmax disagrees with row metadata",
+                                ));
+                            }
+                            if !row_xmax.is_valid() {
+                                row_xmax = TransactionId::from_u32(delete_xmax);
+                            }
+                        }
+                        let version = RowVersion::new(
+                            Vec::new(),
+                            TransactionId::from_u32(xmin[row_index]),
+                            row_xmax,
+                            CommandId::from_u32(cid_meta[row_index]),
+                        );
+                        if !version_visible(&version, context) {
+                            stats.rows_filtered += 1;
+                            continue;
+                        }
                     }
                     let mut values = Vec::with_capacity(request.columns.len());
                     let mut keep = true;
@@ -1979,13 +1990,56 @@ impl ColumnarTable {
                 stats.estimated_chunks_read += 1;
                 stats.estimated_rows_read += group.row_count;
 
-                let visibility =
-                    group_visibility(&blob, group, &footer.delete_vector, row_base, context)?;
-                let all_visible = visibility.iter().all(|visible| *visible);
+                let mvcc = group
+                    .mvcc
+                    .as_ref()
+                    .ok_or_else(|| TableError::corrupt("row group has no MVCC metadata"))?;
+                let all_visible_hint = footer.delete_vector.is_clear()
+                    && chunk_all_zero(&mvcc.xmax)
+                    && chunk_all_const_u32(&mvcc.xmin, TransactionId::FROZEN.as_u32());
                 let chunk = group
                     .chunks
                     .get(column)
                     .ok_or_else(|| TableError::corrupt("missing chunk in row group"))?;
+
+                // COUNT without a filter can use row-group metadata.
+                if filter.is_none() && op == Aggregate::Count && all_visible_hint {
+                    let non_null = group.row_count.saturating_sub(chunk.null_count);
+                    aggregator.merge(ChunkAggregate::Count(non_null))?;
+                    stats.chunks_decoded += 1;
+                    stats.columns_decoded.push(column);
+                    row_base += group.row_count;
+                    continue;
+                }
+
+                let visibility = if all_visible_hint {
+                    Vec::new()
+                } else {
+                    group_visibility(&blob, group, &footer.delete_vector, row_base, context)?
+                };
+                let all_visible = all_visible_hint || visibility.iter().all(|v| *v);
+
+                if filter.is_none() && op == Aggregate::Count {
+                    let non_null = group.row_count.saturating_sub(chunk.null_count);
+                    if all_visible {
+                        aggregator.merge(ChunkAggregate::Count(non_null))?;
+                        stats.chunks_decoded += 1;
+                        stats.columns_decoded.push(column);
+                        row_base += group.row_count;
+                        continue;
+                    }
+                    if chunk.null_count == 0 {
+                        let visible_count = visibility.iter().filter(|v| **v).count() as u64;
+                        stats.rows_filtered += group.row_count - visible_count;
+                        aggregator.merge(ChunkAggregate::Count(visible_count))?;
+                        stats.chunks_decoded += 1;
+                        stats.columns_decoded.push(column);
+                        row_base += group.row_count;
+                        continue;
+                    }
+                    // Mixed visibility and nulls fall through to the generic path.
+                }
+
                 let meta = column::ChunkMeta {
                     column,
                     kind: chunk.kind,
@@ -2002,7 +2056,7 @@ impl ColumnarTable {
                 } else {
                     let decoded = column::decode_chunk(meta, None, &[])?;
                     for (row_index, cell) in decoded.into_iter().enumerate() {
-                        if !visibility[row_index] {
+                        if !all_visible && !visibility[row_index] {
                             stats.rows_filtered += 1;
                             continue;
                         }
@@ -3192,46 +3246,50 @@ fn chunk_bytes<'a>(blob: &'a [u8], chunk: &ChunkDescriptor) -> Result<&'a [u8], 
         .ok_or_else(|| TableError::corrupt("chunk range outside part"))
 }
 
+fn decode_meta_u32(
+    blob: &[u8],
+    chunk: &ChunkDescriptor,
+    row_count: usize,
+) -> Result<Vec<u32>, TableError> {
+    let payload = chunk_bytes(blob, chunk)?;
+    let decompressed;
+    let payload = if chunk.lz4 {
+        decompressed = crate::lz4::decompress(payload)?;
+        decompressed.as_slice()
+    } else {
+        payload
+    };
+    if chunk.null_count != 0 {
+        return Err(TableError::corrupt("null in MVCC metadata"));
+    }
+    if row_count == 0 {
+        return Ok(Vec::new());
+    }
+    let codec = chunk
+        .recipe
+        .inner_codec()
+        .ok_or_else(|| TableError::corrupt("meta chunk recipe has no integer codec"))?;
+    let codes = codec.decode(payload)?;
+    if codes.len() != row_count {
+        return Err(TableError::corrupt("MVCC metadata count mismatch"));
+    }
+    let mut out = Vec::with_capacity(row_count);
+    for code in codes {
+        let raw = code as i64;
+        out.push(
+            u32::try_from(raw)
+                .map_err(|_| TableError::corrupt("MVCC metadata does not fit u32"))?,
+        );
+    }
+    Ok(out)
+}
+
 fn decode_meta(
     blob: &[u8],
     chunk: &ChunkDescriptor,
     row_count: usize,
 ) -> Result<Vec<u32>, TableError> {
-    let decoded = column::decode_chunk(
-        column::ChunkMeta {
-            column: chunk.column as usize,
-            kind: chunk.kind,
-            recipe: chunk.recipe,
-            block_lz4: chunk.lz4,
-            null_count: chunk.null_count as usize,
-            row_count,
-            payload: chunk_bytes(blob, chunk)?,
-        },
-        None,
-        &[],
-    )?;
-    let mut out = Vec::with_capacity(row_count);
-    for value in decoded {
-        match value {
-            Some(Datum::Int8(raw)) => out.push(
-                u32::try_from(raw)
-                    .map_err(|_| TableError::corrupt("MVCC metadata does not fit u32"))?,
-            ),
-            Some(Datum::Null) | None => {
-                return Err(TableError::corrupt("null in MVCC metadata"));
-            }
-            Some(other) => {
-                return Err(TableError::corrupt(format!(
-                    "unexpected MVCC metadata type {}",
-                    other.type_name()
-                )));
-            }
-        }
-    }
-    if out.len() != row_count {
-        return Err(TableError::corrupt("MVCC metadata count mismatch"));
-    }
-    Ok(out)
+    decode_meta_u32(blob, chunk, row_count)
 }
 
 fn read_part_versions(part: &Part, column_count: usize) -> Result<Vec<RowVersion>, TableError> {
@@ -3324,6 +3382,18 @@ pub(crate) fn read_group_versions(
 /// The delete vector's `xmax` is reconciled with the stored metadata exactly
 /// as in [`ColumnarTable::scan_mvcc`], including the corruption check when the
 /// two disagree.
+fn chunk_all_zero(chunk: &ChunkDescriptor) -> bool {
+    chunk.null_count == 0
+        && matches!(chunk.zone_map.min, Some(ZoneValue::Int(0)))
+        && matches!(chunk.zone_map.max, Some(ZoneValue::Int(0)))
+}
+
+fn chunk_all_const_u32(chunk: &ChunkDescriptor, value: u32) -> bool {
+    chunk.null_count == 0
+        && matches!(chunk.zone_map.min, Some(ZoneValue::Int(min)) if min == i64::from(value))
+        && matches!(chunk.zone_map.max, Some(ZoneValue::Int(max)) if max == i64::from(value))
+}
+
 fn group_visibility(
     blob: &[u8],
     group: &RowGroupDirectory,
@@ -3336,9 +3406,21 @@ fn group_visibility(
         .as_ref()
         .ok_or_else(|| TableError::corrupt("row group has no MVCC metadata"))?;
     let row_count = group.row_count as usize;
-    let xmin = decode_meta(blob, &mvcc.xmin, row_count)?;
-    let xmax = decode_meta(blob, &mvcc.xmax, row_count)?;
-    let cid = decode_meta(blob, &mvcc.cid, row_count)?;
+    if row_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Fast path: bulk/legacy rows are frozen with no xmax and no deletes.
+    if delete_vector.is_clear()
+        && chunk_all_zero(&mvcc.xmax)
+        && chunk_all_const_u32(&mvcc.xmin, TransactionId::FROZEN.as_u32())
+    {
+        return Ok(vec![true; row_count]);
+    }
+
+    let xmin = decode_meta_u32(blob, &mvcc.xmin, row_count)?;
+    let xmax = decode_meta_u32(blob, &mvcc.xmax, row_count)?;
+    let cid = decode_meta_u32(blob, &mvcc.cid, row_count)?;
     let mut visible = Vec::with_capacity(row_count);
     for row_index in 0..row_count {
         let global_row = row_base + row_index as u64;
