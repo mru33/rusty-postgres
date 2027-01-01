@@ -973,8 +973,14 @@ pub(crate) fn aggregate_encoded_chunk(
         return Ok(crate::aggregate::ChunkAggregate::Count(non_null as u64));
     }
 
-    if let Some(codec) = recipe.inner_codec() {
-        let codes = codec.decode(body)?;
+    if let Some(_codec) = recipe.inner_codec() {
+        if recipe == Recipe::Rle {
+            return aggregate_rle_encoded(kind, body, non_null, op);
+        }
+        if recipe == Recipe::Dictionary {
+            return aggregate_dictionary_encoded(kind, body, non_null, op);
+        }
+        let codes = _codec.decode(body)?;
         if codes.len() != non_null {
             return Err(TableError::corrupt("column chunk value count mismatch"));
         }
@@ -984,6 +990,244 @@ pub(crate) fn aggregate_encoded_chunk(
     let values = decode_all(kind, recipe, body, non_null)?;
     let chunk: Vec<Option<Datum>> = values.into_iter().map(Some).collect();
     crate::aggregate::aggregate_chunk(&chunk, op)
+}
+
+fn aggregate_rle_encoded(
+    kind: ColumnKind,
+    body: &[u8],
+    non_null: usize,
+    op: crate::aggregate::Aggregate,
+) -> Result<crate::aggregate::ChunkAggregate, TableError> {
+    let runs = rle::decode_runs(body)?;
+    let mut total = 0usize;
+    let mut sum_u64 = 0u64;
+    let mut int_extreme: Option<i64> = None;
+    let mut float_extreme: Option<f64> = None;
+    let mut bool_extreme: Option<bool> = None;
+    for (value, run) in runs {
+        let run_len = usize::try_from(run).map_err(|_| TableError::corrupt("run length too large"))?;
+        total = total
+            .checked_add(run_len)
+            .ok_or_else(|| TableError::corrupt("run length overflow"))?;
+        if total > non_null {
+            return Err(TableError::corrupt("RLE run exceeds value count"));
+        }
+        match op {
+            crate::aggregate::Aggregate::Sum => match kind {
+                ColumnKind::Int2 | ColumnKind::Int4 | ColumnKind::Int8 => {
+                    sum_u64 = sum_u64.wrapping_add(value.wrapping_mul(run));
+                }
+                ColumnKind::Float4 => {
+                    let v = f64::from(f32::from_bits(value as u32));
+                    float_extreme = Some(float_extreme.unwrap_or(0.0) + v * (run_len as f64));
+                }
+                ColumnKind::Float8 => {
+                    let v = f64::from_bits(value);
+                    float_extreme = Some(float_extreme.unwrap_or(0.0) + v * (run_len as f64));
+                }
+                _ => {
+                    return Err(TableError::invalid_row(
+                        "sum is only defined for numeric columns",
+                    ));
+                }
+            },
+            crate::aggregate::Aggregate::Min | crate::aggregate::Aggregate::Max => match kind {
+                ColumnKind::Bool => {
+                    let v = value != 0;
+                    bool_extreme = Some(match bool_extreme {
+                        None => v,
+                        Some(cur) if op == crate::aggregate::Aggregate::Min => cur && v,
+                        Some(cur) => cur || v,
+                    });
+                }
+                ColumnKind::Int2 | ColumnKind::Int4 | ColumnKind::Int8 => {
+                    let v = value as i64;
+                    int_extreme = Some(match int_extreme {
+                        None => v,
+                        Some(cur) if op == crate::aggregate::Aggregate::Min => cur.min(v),
+                        Some(cur) => cur.max(v),
+                    });
+                }
+                ColumnKind::Float4 => {
+                    let v = f64::from(f32::from_bits(value as u32));
+                    float_extreme = Some(match float_extreme {
+                        None => v,
+                        Some(cur) if op == crate::aggregate::Aggregate::Min => cur.min(v),
+                        Some(cur) => cur.max(v),
+                    });
+                }
+                ColumnKind::Float8 => {
+                    let v = f64::from_bits(value);
+                    float_extreme = Some(match float_extreme {
+                        None => v,
+                        Some(cur) if op == crate::aggregate::Aggregate::Min => cur.min(v),
+                        Some(cur) => cur.max(v),
+                    });
+                }
+                _ => {
+                    return Err(TableError::invalid_row(
+                        "min/max is not defined for this column kind",
+                    ));
+                }
+            },
+            crate::aggregate::Aggregate::Count => {}
+        }
+    }
+    if total != non_null {
+        return Err(TableError::corrupt("RLE value count mismatch"));
+    }
+    if non_null == 0 {
+        return Ok(crate::aggregate::ChunkAggregate::Empty);
+    }
+    Ok(match op {
+        crate::aggregate::Aggregate::Sum => match kind {
+            ColumnKind::Int2 | ColumnKind::Int4 | ColumnKind::Int8 => {
+                crate::aggregate::ChunkAggregate::Integer(sum_u64 as i64)
+            }
+            ColumnKind::Float4 | ColumnKind::Float8 => {
+                crate::aggregate::ChunkAggregate::Float(float_extreme.unwrap_or(0.0))
+            }
+            _ => return Err(TableError::invalid_row("sum is only defined for numeric columns")),
+        },
+        crate::aggregate::Aggregate::Min | crate::aggregate::Aggregate::Max => match kind {
+            ColumnKind::Bool => crate::aggregate::ChunkAggregate::Boolean(bool_extreme.unwrap_or(false)),
+            ColumnKind::Int2 | ColumnKind::Int4 | ColumnKind::Int8 => {
+                crate::aggregate::ChunkAggregate::Integer(int_extreme.unwrap_or(0))
+            }
+            ColumnKind::Float4 | ColumnKind::Float8 => {
+                crate::aggregate::ChunkAggregate::Float(float_extreme.unwrap_or(0.0))
+            }
+            _ => return Err(TableError::invalid_row("min/max is not defined for this column kind")),
+        },
+        crate::aggregate::Aggregate::Count => crate::aggregate::ChunkAggregate::Count(non_null as u64),
+    })
+}
+
+fn aggregate_dictionary_encoded(
+    kind: ColumnKind,
+    body: &[u8],
+    non_null: usize,
+    op: crate::aggregate::Aggregate,
+) -> Result<crate::aggregate::ChunkAggregate, TableError> {
+    let (dict, codes) = dictionary::decode_entries(body)?;
+    if codes.len() != non_null {
+        return Err(TableError::corrupt("dictionary code count mismatch"));
+    }
+    // Aggregate by scanning codes but avoid expanding to a separate values vector beyond what decode_entries returned.
+    // For min/max on integers we can also consider only referenced dict entries, but scanning codes is cheap and simple.
+    match op {
+        crate::aggregate::Aggregate::Sum => match kind {
+            ColumnKind::Int2 | ColumnKind::Int4 | ColumnKind::Int8 => {
+                let mut sum = 0u64;
+                for &code in &codes {
+                    let idx = usize::try_from(code)
+                        .map_err(|_| TableError::corrupt("dictionary code does not fit"))?;
+                    let v = *dict
+                        .get(idx)
+                        .ok_or_else(|| TableError::corrupt("dictionary code out of range"))?;
+                    sum = sum.wrapping_add(v);
+                }
+                Ok(crate::aggregate::ChunkAggregate::Integer(sum as i64))
+            }
+            ColumnKind::Float4 => {
+                let mut sum = 0.0f64;
+                for &code in &codes {
+                    let idx = usize::try_from(code)
+                        .map_err(|_| TableError::corrupt("dictionary code does not fit"))?;
+                    let v = *dict
+                        .get(idx)
+                        .ok_or_else(|| TableError::corrupt("dictionary code out of range"))?;
+                    sum += f64::from(f32::from_bits(v as u32));
+                }
+                Ok(crate::aggregate::ChunkAggregate::Float(sum))
+            }
+            ColumnKind::Float8 => {
+                let mut sum = 0.0f64;
+                for &code in &codes {
+                    let idx = usize::try_from(code)
+                        .map_err(|_| TableError::corrupt("dictionary code does not fit"))?;
+                    let v = *dict
+                        .get(idx)
+                        .ok_or_else(|| TableError::corrupt("dictionary code out of range"))?;
+                    sum += f64::from_bits(v);
+                }
+                Ok(crate::aggregate::ChunkAggregate::Float(sum))
+            }
+            _ => Err(TableError::invalid_row("sum is only defined for numeric columns")),
+        },
+        crate::aggregate::Aggregate::Min | crate::aggregate::Aggregate::Max => {
+            if codes.is_empty() {
+                return Ok(crate::aggregate::ChunkAggregate::Empty);
+            }
+            // Scan referenced values only.
+            let mut it = codes.iter();
+            let first_code = *it.next().unwrap();
+            let first_idx = usize::try_from(first_code)
+                .map_err(|_| TableError::corrupt("dictionary code does not fit"))?;
+            let first = *dict
+                .get(first_idx)
+                .ok_or_else(|| TableError::corrupt("dictionary code out of range"))?;
+            match kind {
+                ColumnKind::Bool => {
+                    let mut best = first != 0;
+                    for &code in it {
+                        let idx = usize::try_from(code)
+                            .map_err(|_| TableError::corrupt("dictionary code does not fit"))?;
+                        let v = *dict
+                            .get(idx)
+                            .ok_or_else(|| TableError::corrupt("dictionary code out of range"))?
+                            != 0;
+                        best = if op == crate::aggregate::Aggregate::Min { best && v } else { best || v };
+                    }
+                    Ok(crate::aggregate::ChunkAggregate::Boolean(best))
+                }
+                ColumnKind::Int2 | ColumnKind::Int4 | ColumnKind::Int8 => {
+                    let mut best = first as i64;
+                    for &code in it {
+                        let idx = usize::try_from(code)
+                            .map_err(|_| TableError::corrupt("dictionary code does not fit"))?;
+                        let v = *dict
+                            .get(idx)
+                            .ok_or_else(|| TableError::corrupt("dictionary code out of range"))?
+                            as i64;
+                        best = if op == crate::aggregate::Aggregate::Min { best.min(v) } else { best.max(v) };
+                    }
+                    Ok(crate::aggregate::ChunkAggregate::Integer(best))
+                }
+                ColumnKind::Float4 => {
+                    let mut best = f64::from(f32::from_bits(first as u32));
+                    for &code in it {
+                        let idx = usize::try_from(code)
+                            .map_err(|_| TableError::corrupt("dictionary code does not fit"))?;
+                        let v = f64::from(f32::from_bits(
+                            *dict
+                                .get(idx)
+                                .ok_or_else(|| TableError::corrupt("dictionary code out of range"))?
+                                as u32,
+                        ));
+                        best = if op == crate::aggregate::Aggregate::Min { best.min(v) } else { best.max(v) };
+                    }
+                    Ok(crate::aggregate::ChunkAggregate::Float(best))
+                }
+                ColumnKind::Float8 => {
+                    let mut best = f64::from_bits(first);
+                    for &code in it {
+                        let idx = usize::try_from(code)
+                            .map_err(|_| TableError::corrupt("dictionary code does not fit"))?;
+                        let v = f64::from_bits(
+                            *dict
+                                .get(idx)
+                                .ok_or_else(|| TableError::corrupt("dictionary code out of range"))?,
+                        );
+                        best = if op == crate::aggregate::Aggregate::Min { best.min(v) } else { best.max(v) };
+                    }
+                    Ok(crate::aggregate::ChunkAggregate::Float(best))
+                }
+                _ => Err(TableError::invalid_row("min/max is not defined for this column kind")),
+            }
+        }
+        crate::aggregate::Aggregate::Count => Ok(crate::aggregate::ChunkAggregate::Count(non_null as u64)),
+    }
 }
 
 fn aggregate_decoded(
