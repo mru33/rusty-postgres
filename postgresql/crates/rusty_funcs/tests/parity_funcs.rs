@@ -1061,3 +1061,32 @@ fn text_to_name_implicit_cast_in_registry() {
     let result = registry.call("takes_name", &[text(&long)]).unwrap();
     assert_eq!(result.to_string().len(), 63);
 }
+
+#[test]
+fn date_trunc_unknown_unit_reports_type_name() {
+    let registry = Registry::bootstrap();
+    let ts = timestamp("2001-02-16 20:38:40");
+    let tstz = datetime(OID_TIMESTAMPTZ, "2001-02-16 20:38:40+00");
+    let iv = interval("1 day");
+
+    let err = call_err(&registry, "date_trunc", &[text("bogus"), ts]);
+    assert_eq!(err.sqlstate(), "22023");
+    assert_eq!(
+        err.to_string(),
+        "unit \"bogus\" not recognized for type timestamp without time zone"
+    );
+
+    let err = call_err(&registry, "date_trunc", &[text("bogus"), tstz]);
+    assert_eq!(err.sqlstate(), "22023");
+    assert_eq!(
+        err.to_string(),
+        "unit \"bogus\" not recognized for type timestamp with time zone"
+    );
+
+    let err = call_err(&registry, "date_trunc", &[text("bogus"), iv]);
+    assert_eq!(err.sqlstate(), "22023");
+    assert_eq!(
+        err.to_string(),
+        "unit \"bogus\" not recognized for type interval"
+    );
+}
