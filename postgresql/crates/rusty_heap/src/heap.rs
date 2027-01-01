@@ -1206,6 +1206,10 @@ impl HeapTable {
     }
 
     fn insert_encoded(&self, header: &HeapTupleHeader, encoded: &[u8]) -> Result<Tid, HeapError> {
+        enum InsertAttempt {
+            Inserted(u16, usize, bool),
+            NoSpace(usize),
+        }
         if encoded.len() > MAX_ITEM_SIZE {
             return Err(HeapError::TooLarge);
         }
@@ -1213,20 +1217,29 @@ impl HeapTable {
         for _ in 0..INSERT_ATTEMPTS {
             let block = self.find_or_extend(needed)?;
             let outcome = self.modify_main(block, |page| {
-                let index = page.insert_item(encoded)?;
-                let index = u16::try_from(index).map_err(|_| HeapError::TooLarge)?;
-                let flags = page.flags();
-                let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
-                if was_visible {
-                    page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+                match page.insert_item(encoded) {
+                    Ok(index) => {
+                        let index = u16::try_from(index).map_err(|_| HeapError::TooLarge)?;
+                        let flags = page.flags();
+                        let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
+                        if was_visible {
+                            page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+                        }
+                        let record = HeapRecord::insert(
+                            block,
+                            index,
+                            header.xmin().as_u32(),
+                            encoded.to_vec(),
+                        );
+                        self.log_heap_record_with_page_image(&record, block, page, header.xmin())?;
+                        Ok(InsertAttempt::Inserted(index, page.free_space(), was_visible))
+                    }
+                    Err(StorageError::NoSpace) => Ok(InsertAttempt::NoSpace(page.free_space())),
+                    Err(err) => Err(HeapError::Storage(err)),
                 }
-                let record =
-                    HeapRecord::insert(block, index, header.xmin().as_u32(), encoded.to_vec());
-                self.log_heap_record_with_page_image(&record, block, page, header.xmin())?;
-                Ok((index, page.free_space(), was_visible))
-            });
+            })?;
             match outcome {
-                Ok((index, free, was_visible)) => {
+                InsertAttempt::Inserted(index, free, was_visible) => {
                     lock(&self.fsm).set(block, to_u16(free));
                     self.last_insert_block.store(block, AtomicOrdering::Relaxed);
                     if was_visible {
@@ -1234,14 +1247,12 @@ impl HeapTable {
                     }
                     return Ok(Tid::new(block, index));
                 }
-                Err(HeapError::Storage(StorageError::NoSpace)) => {
-                    let free = self.read_main(block)?.free_space();
+                InsertAttempt::NoSpace(free) => {
                     lock(&self.fsm).set(block, to_u16(free));
                     if self.last_insert_block.load(AtomicOrdering::Relaxed) == block {
                         self.last_insert_block.store(u32::MAX, AtomicOrdering::Relaxed);
                     }
                 }
-                Err(err) => return Err(err),
             }
         }
         Err(HeapError::TooLarge)
@@ -1737,19 +1748,23 @@ impl HeapTable {
         };
         counters.prefetch_hits += prefetch_hits;
         page.validate()?;
-        let meta = RedirectMeta::collect(&page)?;
+        let count = page.item_count();
+        let mut item_ids = Vec::with_capacity(count);
+        for index in 0..count {
+            item_ids.push(page.item_id(index)?);
+        }
+        let meta = RedirectMeta::collect_from_ids(&item_ids)?;
         let hidden = if meta.is_some() {
             self.hidden_chain_versions(&page, block)?
         } else {
             BTreeSet::new()
         };
-        let count = page.item_count();
         let mut prune: Vec<(usize, Vec<u8>, u8)> = Vec::new();
         let mut tuples = Vec::with_capacity(count);
         let has_redirects = meta.is_some();
         let project_at_decode = options.filter.is_none() && options.projection.is_some();
         for index in 0..count {
-            let id = page.item_id(index)?;
+            let id = item_ids[index];
             if id.is_unused() {
                 continue;
             }
@@ -2046,18 +2061,22 @@ impl HeapTable {
     ) -> Result<(), AggregateScanError> {
         let page = self.read_main(block)?;
         page.validate()?;
-        let meta = RedirectMeta::collect(&page)?;
+        let count = page.item_count();
+        let mut item_ids = Vec::with_capacity(count);
+        for index in 0..count {
+            item_ids.push(page.item_id(index)?);
+        }
+        let meta = RedirectMeta::collect_from_ids(&item_ids)?;
         let hidden = if meta.is_some() {
             self.hidden_chain_versions(&page, block)?
         } else {
             BTreeSet::new()
         };
-        let count = page.item_count();
         let mut prune: Vec<(usize, Vec<u8>, u8)> = Vec::new();
         let has_redirects = meta.is_some();
 
         for index in 0..count {
-            let id = page.item_id(index)?;
+            let id = item_ids[index];
             if id.is_unused() {
                 continue;
             }
@@ -3395,10 +3414,18 @@ struct RedirectMeta {
 
 impl RedirectMeta {
     fn collect(page: &Page) -> Result<Option<Self>, HeapError> {
-        let mut meta: Option<Self> = None;
         let count = page.item_count();
+        let mut ids = Vec::with_capacity(count);
         for index in 0..count {
-            let id = page.item_id(index)?;
+            ids.push(page.item_id(index)?);
+        }
+        Self::collect_from_ids(&ids)
+    }
+
+    fn collect_from_ids(ids: &[ItemId]) -> Result<Option<Self>, HeapError> {
+        let mut meta: Option<Self> = None;
+        let count = ids.len();
+        for (index, id) in ids.iter().copied().enumerate() {
             if id.flags() != LP_REDIRECT {
                 continue;
             }
