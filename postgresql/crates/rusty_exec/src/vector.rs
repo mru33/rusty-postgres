@@ -522,6 +522,117 @@ fn filter_slice<T: Clone>(values: &[Option<T>], mask: &[bool], kept: usize) -> V
     out
 }
 
+impl Vector {
+    /// Appends rows from `other` to this vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::InvalidBatch`] when the vectors have incompatible
+    /// representations.
+    pub(crate) fn append(&mut self, other: &Self) -> Result<(), ExecError> {
+        if let Self::Null(len) = self {
+            if let Self::Null(other_len) = other {
+                *len += *other_len;
+                return Ok(());
+            }
+            let mut datums = vec![Datum::Null; *len];
+            datums.extend(other.to_datums());
+            let type_oid = other.type_oid();
+            *self = Self::from_datums(&datums, type_oid);
+            return Ok(());
+        }
+        if let Self::Null(other_len) = other {
+            match self {
+                Self::Bool(values) => values.extend(std::iter::repeat(None).take(*other_len)),
+                Self::Int2(values) => values.extend(std::iter::repeat(None).take(*other_len)),
+                Self::Int4(values) => values.extend(std::iter::repeat(None).take(*other_len)),
+                Self::Int8(values) => values.extend(std::iter::repeat(None).take(*other_len)),
+                Self::Float4(values) => values.extend(std::iter::repeat(None).take(*other_len)),
+                Self::Float8(values) => values.extend(std::iter::repeat(None).take(*other_len)),
+                Self::Numeric(values) => values.extend(std::iter::repeat(None).take(*other_len)),
+                Self::Text(values) => values.extend(std::iter::repeat(None).take(*other_len)),
+                Self::Bytes(values) => values.extend(std::iter::repeat(None).take(*other_len)),
+                Self::Datum(values) => values.extend(std::iter::repeat(None).take(*other_len)),
+                Self::Dictionary { codes, .. } => codes.extend(std::iter::repeat(None).take(*other_len)),
+                Self::Null(len) => { *len += *other_len; }
+            }
+            return Ok(());
+        }
+        match (self, other) {
+            (Self::Bool(values), Self::Bool(other_values)) => {
+                values.extend_from_slice(other_values);
+                Ok(())
+            }
+            (Self::Int2(values), Self::Int2(other_values)) => {
+                values.extend_from_slice(other_values);
+                Ok(())
+            }
+            (Self::Int4(values), Self::Int4(other_values)) => {
+                values.extend_from_slice(other_values);
+                Ok(())
+            }
+            (Self::Int8(values), Self::Int8(other_values)) => {
+                values.extend_from_slice(other_values);
+                Ok(())
+            }
+            (Self::Float4(values), Self::Float4(other_values)) => {
+                values.extend_from_slice(other_values);
+                Ok(())
+            }
+            (Self::Float8(values), Self::Float8(other_values)) => {
+                values.extend_from_slice(other_values);
+                Ok(())
+            }
+            (Self::Numeric(values), Self::Numeric(other_values)) => {
+                values.extend(other_values.iter().cloned());
+                Ok(())
+            }
+            (Self::Text(values), Self::Text(other_values)) => {
+                values.extend(other_values.iter().cloned());
+                Ok(())
+            }
+            (Self::Bytes(values), Self::Bytes(other_values)) => {
+                values.extend(other_values.iter().cloned());
+                Ok(())
+            }
+            (Self::Datum(values), Self::Datum(other_values)) => {
+                values.extend(other_values.iter().cloned());
+                Ok(())
+            }
+            (Self::Dictionary { codes, values }, Self::Dictionary { codes: other_codes, values: other_values }) => {
+                if values.as_ref() == other_values.as_ref() {
+                    codes.extend_from_slice(other_codes);
+                    return Ok(());
+                }
+                let mut expanded: Vec<Datum> = Vec::with_capacity(codes.len() + other_codes.len());
+                for code in codes.iter() {
+                    match code {
+                        Some(c) => expanded.push(values.get(*c as usize).unwrap_or(Datum::Null)),
+                        None => expanded.push(Datum::Null),
+                    }
+                }
+                for code in other_codes.iter() {
+                    match code {
+                        Some(c) => expanded.push(other_values.get(*c as usize).unwrap_or(Datum::Null)),
+                        None => expanded.push(Datum::Null),
+                    }
+                }
+                let type_oid = values.type_oid();
+                **values = Self::from_datums(&expanded, type_oid);
+                *codes = (0..expanded.len()).map(|i| Some(i as u32)).collect();
+                Ok(())
+            }
+            (this, other) => {
+                let mut datums = this.to_datums();
+                datums.extend(other.to_datums());
+                let type_oid = if this.type_oid() != OID_INVALID { this.type_oid() } else { other.type_oid() };
+                *this = Self::from_datums(&datums, type_oid);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Collects datums with a per-value extractor, rejecting unconvertible
 /// non-null values.
 fn collect<T>(
@@ -833,6 +944,36 @@ impl Batch {
         }
     }
 
+    /// Appends rows from `other` into this batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::InvalidBatch`] when widths do not match.
+    pub(crate) fn append(&mut self, other: Self) -> Result<(), ExecError> {
+        if self.width() != other.width() {
+            return Err(ExecError::InvalidBatch(format!(
+                "cannot append batches of width {} and {}",
+                self.width(),
+                other.width()
+            )));
+        }
+        for (column, other_column) in self.columns.iter_mut().zip(other.columns.into_iter()) {
+            column.append(&other_column)?;
+        }
+        self.len += other.len;
+        match (&mut self.tids, other.tids) {
+            (Some(tids), Some(other_tids)) => tids.extend(other_tids),
+            (Some(tids), None) => tids.extend(std::iter::repeat(Tid::INVALID).take(other.len)),
+            (None, Some(other_tids)) => {
+                let mut merged = vec![Tid::INVALID; self.len - other.len];
+                merged.extend(other_tids);
+                self.tids = Some(merged);
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
     /// Concatenates batches with the same width.
     ///
     /// # Errors
@@ -840,39 +981,19 @@ impl Batch {
     /// Returns [`ExecError::InvalidBatch`] when the batches have different
     /// column counts.
     pub fn concat(batches: &[Self]) -> Result<Self, ExecError> {
-        let width = batches.first().map_or(0, Self::width);
-        if let Some(batch) = batches.iter().find(|batch| batch.width() != width) {
-            return Err(ExecError::InvalidBatch(format!(
-                "cannot concatenate batches of width {width} and {}",
-                batch.width()
-            )));
-        }
-        let len = batches.iter().map(Self::len).sum();
-        let mut columns = Vec::with_capacity(width);
-        for index in 0..width {
-            let mut datums = Vec::with_capacity(len);
-            let mut type_oid = OID_INVALID;
-            for batch in batches {
-                if let Some(column) = batch.column(index) {
-                    if type_oid == OID_INVALID {
-                        type_oid = column.type_oid();
-                    }
-                    datums.extend(column.to_datums());
-                }
-            }
-            columns.push(Vector::try_from_datums(&datums, type_oid)?);
-        }
-        let tids = if batches.iter().all(|batch| batch.tids.is_some()) {
-            Some(
-                batches
-                    .iter()
-                    .flat_map(|batch| batch.tids.as_ref().expect("checked").iter().copied())
-                    .collect(),
-            )
-        } else {
-            None
+        let mut iter = batches.iter();
+        let Some(first) = iter.next() else {
+            return Ok(Self {
+                columns: Vec::new(),
+                len: 0,
+                tids: None,
+            });
         };
-        Ok(Self { columns, len, tids })
+        let mut out = first.clone();
+        for batch in iter {
+            out.append(batch.clone())?;
+        }
+        Ok(out)
     }
 }
 
