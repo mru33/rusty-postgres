@@ -1732,6 +1732,13 @@ impl ColumnarTable {
         let mut stats = ScanStats::default();
         let mut pending_rows: Vec<Row> = Vec::new();
         let mut pending_ids: Vec<RowId> = Vec::new();
+        let mut predicates_by_column: BTreeMap<usize, Vec<Predicate>> = BTreeMap::new();
+        for (column, predicate) in &request.predicates {
+            predicates_by_column
+                .entry(*column)
+                .or_default()
+                .push(predicate.clone());
+        }
 
         for part in &self.parts {
             let blob = part.read_blob()?;
@@ -1752,12 +1759,10 @@ impl ColumnarTable {
                         .chunks
                         .get(column)
                         .ok_or_else(|| TableError::corrupt("missing chunk in row group"))?;
-                    let predicates: Vec<Predicate> = request
-                        .predicates
-                        .iter()
-                        .filter(|(target, _)| *target == column)
-                        .map(|(_, predicate)| predicate.clone())
-                        .collect();
+                    let predicates = predicates_by_column
+                        .get(&column)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
                     decoded.push(column::decode_chunk(
                         column::ChunkMeta {
                             column,
@@ -1769,7 +1774,7 @@ impl ColumnarTable {
                             payload: chunk_bytes(&blob, chunk)?,
                         },
                         request.value_filter.as_deref(),
-                        &predicates,
+                        predicates,
                     )?);
                     stats.chunks_decoded += 1;
                     stats.columns_decoded.push(column);
@@ -2054,21 +2059,31 @@ impl ColumnarTable {
                     let result = column::aggregate_encoded_chunk(meta, op)?;
                     aggregator.merge(result)?;
                 } else {
-                    let decoded = column::decode_chunk(meta, None, &[])?;
-                    for (row_index, cell) in decoded.into_iter().enumerate() {
-                        if !all_visible && !visibility[row_index] {
-                            stats.rows_filtered += 1;
-                            continue;
+                    let predicates: Vec<Predicate> = filter.into_iter().cloned().collect();
+                    let decoded = column::decode_chunk(meta, None, &predicates)?;
+                    if all_visible {
+                        let mut passed = 0u64;
+                        for cell in decoded {
+                            if let Some(value) = cell {
+                                passed += 1;
+                                aggregator.add_value(&value)?;
+                            }
                         }
-                        if let Some(predicate) = filter {
-                            let candidate = cell.as_ref().unwrap_or(&Datum::Null);
-                            if !predicate.matches(candidate) {
+                        stats.rows_filtered += group.row_count - passed;
+                    } else {
+                        for (row_index, cell) in decoded.into_iter().enumerate() {
+                            if !visibility[row_index] {
                                 stats.rows_filtered += 1;
                                 continue;
                             }
-                        }
-                        if let Some(value) = cell {
-                            aggregator.add_value(&value)?;
+                            match cell {
+                                Some(value) => {
+                                    aggregator.add_value(&value)?;
+                                }
+                                None => {
+                                    stats.rows_filtered += 1;
+                                }
+                            }
                         }
                     }
                 }
