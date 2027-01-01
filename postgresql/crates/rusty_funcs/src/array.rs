@@ -471,21 +471,23 @@ fn array_ndims(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `array_append(array, element)`.
 fn array_append(args: &[Datum]) -> Result<Datum, FuncError> {
-    if args.first().is_none_or(Datum::is_null) {
-        return Ok(Datum::Null);
-    }
-    let mut items = array_arg(args, 0)?.to_vec();
+    let mut items = match args.first() {
+        Some(Datum::Null) | None => Vec::new(),
+        Some(Datum::Array(items)) => items.clone(),
+        Some(other) => return Err(wrong_type("array", Some(other))),
+    };
     items.push(args.get(1).cloned().unwrap_or(Datum::Null));
     Ok(Datum::Array(items))
 }
 
 /// `array_prepend(element, array)`.
 fn array_prepend(args: &[Datum]) -> Result<Datum, FuncError> {
-    if args.get(1).is_none_or(Datum::is_null) {
-        return Ok(Datum::Null);
-    }
     let mut items = vec![args.first().cloned().unwrap_or(Datum::Null)];
-    items.extend_from_slice(array_arg(args, 1)?);
+    match args.get(1) {
+        Some(Datum::Null) | None => {}
+        Some(Datum::Array(existing)) => items.extend_from_slice(existing),
+        Some(other) => return Err(wrong_type("array", Some(other))),
+    }
     Ok(Datum::Array(items))
 }
 
@@ -733,19 +735,15 @@ fn build_filled(value: &Datum, dimensions: &[i64]) -> Result<Datum, FuncError> {
 fn trim_array(args: &[Datum]) -> Result<Datum, FuncError> {
     let items = array_arg(args, 0)?;
     let trim = int_arg(args, 1)?;
-    if trim < 0 {
-        return Err(FuncError::InvalidArgument(
-            "number of elements to trim must not be negative".into(),
-        ));
+    let len = items.len();
+    let trim_usize = usize::try_from(trim).unwrap_or(usize::MAX);
+    if trim < 0 || trim_usize > len {
+        return Err(FuncError::Runtime {
+            sqlstate: "2202E",
+            message: format!("number of elements to trim must be between 0 and {len}"),
+        });
     }
-    let trim = usize::try_from(trim).map_err(|_| FuncError::Overflow)?;
-    if trim > items.len() {
-        return Err(FuncError::InvalidArgument(format!(
-            "number of elements to trim must be between 0 and {}",
-            items.len()
-        )));
-    }
-    Ok(Datum::Array(items[..items.len() - trim].to_vec()))
+    Ok(Datum::Array(items[..len - trim_usize].to_vec()))
 }
 
 /// `array_reverse(array)`.
@@ -1131,4 +1129,53 @@ fn subscripts(args: &[Datum], reverse: bool) -> Result<Datum, FuncError> {
         values.reverse();
     }
     Ok(Datum::Array(values))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_array_negative_uses_pg_sqlstate_and_message() {
+        let err = trim_array(&[Datum::Array(vec![Datum::Int4(1), Datum::Int4(2), Datum::Int4(3)]), Datum::Int4(-1)])
+            .unwrap_err();
+        match err {
+            FuncError::Runtime { sqlstate, message } => {
+                assert_eq!(sqlstate, "2202E");
+                assert_eq!(message, "number of elements to trim must be between 0 and 3");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trim_array_too_large_uses_pg_sqlstate_and_message() {
+        let err = trim_array(&[Datum::Array(vec![Datum::Int4(1), Datum::Int4(2), Datum::Int4(3)]), Datum::Int4(4)])
+            .unwrap_err();
+        match err {
+            FuncError::Runtime { sqlstate, message } => {
+                assert_eq!(sqlstate, "2202E");
+                assert_eq!(message, "number of elements to trim must be between 0 and 3");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn array_append_to_null_array_creates_singleton() {
+        let result = array_append(&[Datum::Null, Datum::Int4(1)]).unwrap();
+        assert_eq!(result, Datum::Array(vec![Datum::Int4(1)]));
+    }
+
+    #[test]
+    fn array_prepend_to_null_array_creates_singleton() {
+        let result = array_prepend(&[Datum::Int4(1), Datum::Null]).unwrap();
+        assert_eq!(result, Datum::Array(vec![Datum::Int4(1)]));
+    }
+
+    #[test]
+    fn array_append_null_element_to_null_array_creates_null_singleton() {
+        let result = array_append(&[Datum::Null, Datum::Null]).unwrap();
+        assert_eq!(result, Datum::Array(vec![Datum::Null]));
+    }
 }
