@@ -273,3 +273,45 @@ fn numeric_text_out_of_range_uses_22003() {
         "{err}"
     );
 }
+
+#[test]
+fn integer_text_accepts_non_decimal_prefixes() {
+    assert_eq!(cast(&text("0x10"), OID_INT4).unwrap(), Datum::Int4(16));
+    assert_eq!(cast(&text("0Xff"), OID_INT4).unwrap(), Datum::Int4(255));
+    assert_eq!(cast(&text("0b1010"), OID_INT4).unwrap(), Datum::Int4(10));
+    assert_eq!(cast(&text("0B11"), OID_INT4).unwrap(), Datum::Int4(3));
+    assert_eq!(cast(&text("0o17"), OID_INT4).unwrap(), Datum::Int4(15));
+    assert_eq!(cast(&text("0O7"), OID_INT4).unwrap(), Datum::Int4(7));
+    assert_eq!(cast(&text("-0x10"), OID_INT4).unwrap(), Datum::Int4(-16));
+    assert_eq!(cast(&text("+0b10"), OID_INT4).unwrap(), Datum::Int4(2));
+    assert_eq!(cast(&text("0x7FFFFFFF"), OID_INT4).unwrap(), Datum::Int4(i32::MAX));
+    assert_eq!(
+        cast(&text("-0x80000000"), OID_INT4).unwrap(),
+        Datum::Int4(i32::MIN)
+    );
+    assert_eq!(
+        cast(&text("-0x8000000000000000"), OID_INT8).unwrap(),
+        Datum::Int8(i64::MIN)
+    );
+
+    let err = cast(&text("0x80000000"), OID_INT4).unwrap_err();
+    assert_eq!(err.sqlstate(), "22003");
+    assert_eq!(
+        err.to_string(),
+        "value \"0x80000000\" is out of range for type integer"
+    );
+
+    let err = cast(&text("0x"), OID_INT4).unwrap_err();
+    assert_eq!(err.sqlstate(), "22P02");
+    assert_eq!(
+        err.to_string(),
+        "invalid input syntax for type integer: \"0x\""
+    );
+
+    let err = cast(&text("0b2"), OID_INT4).unwrap_err();
+    assert_eq!(err.sqlstate(), "22P02");
+    assert_eq!(
+        err.to_string(),
+        "invalid input syntax for type integer: \"0b2\""
+    );
+}
