@@ -1696,7 +1696,7 @@ fn acosh_float8(args: &[Datum]) -> Result<Datum, FuncError> {
 /// `atanh(float8)`.
 fn atanh_float8(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = float8_arg(args, 0)?;
-    if value <= -1.0 || value >= 1.0 {
+    if value < -1.0 || value > 1.0 {
         return Err(float_range("input is out of range"));
     }
     Ok(Datum::Float8(value.atanh()))
@@ -2610,15 +2610,20 @@ mod tests {
     use super::{atanh_float8, cosh_float8, degrees, factorial, radians, sinh_float8};
 
     #[test]
-    fn atanh_one_is_out_of_range() {
-        let err = atanh_float8(&[Datum::Float8(1.0)]).expect_err("atanh(1)");
-        assert_eq!(err.sqlstate(), "22003");
-        assert_eq!(err.to_string(), "input is out of range");
+    fn atanh_one_returns_infinity() {
+        let result = atanh_float8(&[Datum::Float8(1.0)]).expect("atanh(1)");
+        assert!(matches!(result, Datum::Float8(v) if v.is_infinite() && v.is_sign_positive()));
     }
 
     #[test]
-    fn atanh_minus_one_is_out_of_range() {
-        let err = atanh_float8(&[Datum::Float8(-1.0)]).expect_err("atanh(-1)");
+    fn atanh_minus_one_returns_negative_infinity() {
+        let result = atanh_float8(&[Datum::Float8(-1.0)]).expect("atanh(-1)");
+        assert!(matches!(result, Datum::Float8(v) if v.is_infinite() && v.is_sign_negative()));
+    }
+
+    #[test]
+    fn atanh_outside_unit_interval_is_out_of_range() {
+        let err = atanh_float8(&[Datum::Float8(1.0000000000000002)]).expect_err("atanh(>1)");
         assert_eq!(err.sqlstate(), "22003");
         assert_eq!(err.to_string(), "input is out of range");
     }
