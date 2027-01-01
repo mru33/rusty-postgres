@@ -462,7 +462,11 @@ fn cardinality(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `array_ndims(array)`.
 fn array_ndims(args: &[Datum]) -> Result<Datum, FuncError> {
-    count(dimension_count(array_arg(args, 0)?))
+    let items = array_arg(args, 0)?;
+    if items.is_empty() {
+        return Ok(Datum::Null);
+    }
+    count(dimension_count(items))
 }
 
 /// `array_append(array, element)`.

@@ -573,7 +573,7 @@ fn array_dimensions_for_nested_arrays() {
         call(&registry, "cardinality", std::slice::from_ref(&empty)),
         Datum::Int4(0)
     );
-    assert_eq!(call(&registry, "array_ndims", &[empty]), Datum::Int4(0));
+    assert_eq!(call(&registry, "array_ndims", &[empty]), Datum::Null);
 }
 
 #[test]
