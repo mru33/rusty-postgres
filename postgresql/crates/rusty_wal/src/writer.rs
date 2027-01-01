@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -157,7 +157,7 @@ pub struct WalWriter {
     flushed_lsn: Lsn,
     prev_lsn: Lsn,
     current_segment: u64,
-    file: Option<File>,
+    file: Option<BufWriter<File>>,
     file_offset: u64,
     seal_segments: bool,
     dirty_segments: BTreeSet<u64>,
@@ -187,7 +187,7 @@ impl WalWriter {
             flushed_lsn: Lsn::ZERO,
             prev_lsn: Lsn::ZERO,
             current_segment: 0,
-            file: Some(file),
+            file: Some(BufWriter::new(file)),
             file_offset: 0,
             seal_segments: config.seal_segments,
             dirty_segments: BTreeSet::new(),
@@ -234,7 +234,7 @@ impl WalWriter {
             flushed_lsn: end_lsn,
             prev_lsn: index.last_record_lsn(),
             current_segment,
-            file: Some(file),
+            file: Some(BufWriter::new(file)),
             file_offset,
             seal_segments: config.seal_segments,
             dirty_segments: BTreeSet::new(),
@@ -339,6 +339,7 @@ impl WalWriter {
 
     fn write_bytes(&mut self, mut bytes: &[u8]) -> Result<(), WalError> {
         if self.file_offset == self.naming.segment_size() {
+            self.flush_file_buffer()?;
             self.rollover()?;
         }
         while !bytes.is_empty() {
@@ -354,8 +355,16 @@ impl WalWriter {
             self.write_lsn += take as u64;
             bytes = &bytes[take..];
             if self.file_offset == self.naming.segment_size() && !bytes.is_empty() {
+                self.flush_file_buffer()?;
                 self.rollover()?;
             }
+        }
+        Ok(())
+    }
+
+    fn flush_file_buffer(&mut self) -> Result<(), WalError> {
+        if let Some(file) = self.file.as_mut() {
+            file.flush()?;
         }
         Ok(())
     }
@@ -363,10 +372,12 @@ impl WalWriter {
     fn rollover(&mut self) -> Result<(), WalError> {
         let next = self.current_segment + 1;
         if self.seal_segments {
-            let current = self
+            let mut current = self
                 .file
                 .take()
                 .expect("the writer always holds an open segment");
+            current.flush()?;
+            let current = current.into_inner().map_err(|e| e.into_error())?;
             let next_file = rotate_segment(
                 &self.dir,
                 &self.naming,
@@ -376,9 +387,12 @@ impl WalWriter {
                 &mut |_step| Ok(()),
             )?;
             self.dirty_segments.remove(&self.current_segment);
-            self.file = Some(next_file);
+            self.file = Some(BufWriter::new(next_file));
         } else {
-            self.file = Some(open_segment(&self.naming, &self.dir, next)?);
+            if let Some(mut file) = self.file.take() {
+                file.flush()?;
+            }
+            self.file = Some(BufWriter::new(open_segment(&self.naming, &self.dir, next)?));
             fsync_dir(&self.dir)?;
         }
         self.current_segment = next;
@@ -410,6 +424,7 @@ impl WalWriter {
         if lsn <= self.flushed_lsn {
             return Ok(self.flushed_lsn);
         }
+        self.flush_file_buffer()?;
         while let Some(&segment) = self.dirty_segments.iter().next() {
             // The active segment already has an open, writable descriptor in
             // `self.file`; sync it directly instead of reopening the path on
@@ -420,7 +435,7 @@ impl WalWriter {
             // intervening flush) are reopened by name.
             let synced_open_descriptor = if segment == self.current_segment {
                 if let Some(file) = self.file.as_ref() {
-                    rusty_sys::fdatasync(file.as_raw_fd())?;
+                    rusty_sys::fdatasync(file.get_ref().as_raw_fd())?;
                     true
                 } else {
                     false
