@@ -992,6 +992,144 @@ pub(crate) fn aggregate_encoded_chunk(
     crate::aggregate::aggregate_chunk(&chunk, op)
 }
 
+/// Aggregates an encoded chunk, considering only rows marked visible.
+///
+/// This avoids materializing `Datum` values for numeric columns by decoding
+/// integer codes and folding only visible, non-null rows.
+pub(crate) fn aggregate_encoded_chunk_masked(
+    meta: ChunkMeta<'_>,
+    op: crate::aggregate::Aggregate,
+    visible: &[bool],
+) -> Result<crate::aggregate::ChunkAggregate, TableError> {
+    let ChunkMeta {
+        kind,
+        recipe,
+        block_lz4,
+        null_count,
+        row_count,
+        payload,
+        ..
+    } = meta;
+    if null_count > row_count {
+        return Err(TableError::corrupt("null count exceeds row count"));
+    }
+    if visible.len() != row_count {
+        return Err(TableError::corrupt("visibility mask length mismatch"));
+    }
+    let non_null = row_count - null_count;
+    let decompressed;
+    let payload = if block_lz4 {
+        decompressed = lz4::decompress(payload)?;
+        decompressed.as_slice()
+    } else {
+        payload
+    };
+    let bitmap_len = if null_count > 0 { row_count.div_ceil(8) } else { 0 };
+    let bitmap_bytes = payload
+        .get(..bitmap_len)
+        .ok_or_else(|| TableError::corrupt("truncated null bitmap"))?;
+    let null_bitmap = if null_count > 0 {
+        let bitmap = crate::bitmap::Bitmap::from_bytes(row_count, bitmap_bytes)?;
+        if bitmap.count_ones() != null_count {
+            return Err(TableError::corrupt("null bitmap disagrees with null count"));
+        }
+        Some(bitmap)
+    } else {
+        None
+    };
+    let body = &payload[bitmap_len..];
+
+    if op == crate::aggregate::Aggregate::Count {
+        let mut count = 0u64;
+        for row in 0..row_count {
+            if !visible[row] {
+                continue;
+            }
+            if !null_bitmap.as_ref().is_some_and(|b| b.get(row)) {
+                count += 1;
+            }
+        }
+        return Ok(crate::aggregate::ChunkAggregate::Count(count));
+    }
+
+    if let Some(codec) = recipe.inner_codec() {
+        if recipe == Recipe::Dictionary {
+            let (dict, codes) = dictionary::decode_entries(body)?;
+            if codes.len() != non_null {
+                return Err(TableError::corrupt("dictionary code count mismatch"));
+            }
+            let mut filtered = Vec::with_capacity(codes.len());
+            let mut code_index = 0usize;
+            for row in 0..row_count {
+                if null_bitmap.as_ref().is_some_and(|b| b.get(row)) {
+                    continue;
+                }
+                let code = *codes
+                    .get(code_index)
+                    .ok_or_else(|| TableError::corrupt("dictionary code count mismatch"))?;
+                code_index += 1;
+                if !visible[row] {
+                    continue;
+                }
+                let idx = usize::try_from(code)
+                    .map_err(|_| TableError::corrupt("dictionary code does not fit"))?;
+                let value_code = *dict
+                    .get(idx)
+                    .ok_or_else(|| TableError::corrupt("dictionary code out of range"))?;
+                filtered.push(value_code);
+            }
+            if code_index != codes.len() {
+                return Err(TableError::corrupt("dictionary code count mismatch"));
+            }
+            return crate::aggregate::aggregate_codes(kind, &filtered, op);
+        }
+
+        let codes = codec.decode(body)?;
+        if codes.len() != non_null {
+            return Err(TableError::corrupt("column chunk value count mismatch"));
+        }
+        let mut filtered = Vec::with_capacity(codes.len());
+        let mut code_index = 0usize;
+        for row in 0..row_count {
+            if null_bitmap.as_ref().is_some_and(|b| b.get(row)) {
+                continue;
+            }
+            let value_code = *codes
+                .get(code_index)
+                .ok_or_else(|| TableError::corrupt("column chunk value count mismatch"))?;
+            code_index += 1;
+            if visible[row] {
+                filtered.push(value_code);
+            }
+        }
+        if code_index != codes.len() {
+            return Err(TableError::corrupt("column chunk value count mismatch"));
+        }
+        return crate::aggregate::aggregate_codes(kind, &filtered, op);
+    }
+
+    let values = decode_all(kind, recipe, body, non_null)?;
+    let mut agg = crate::aggregate::ChunkAggregator::new(op);
+    let mut value_index = 0usize;
+    for row in 0..row_count {
+        if null_bitmap.as_ref().is_some_and(|b| b.get(row)) {
+            continue;
+        }
+        let value = values
+            .get(value_index)
+            .ok_or_else(|| TableError::corrupt("column chunk value count mismatch"))?;
+        value_index += 1;
+        if !visible[row] {
+            continue;
+        }
+        agg.add_value(value)?;
+    }
+    if value_index != values.len() {
+        return Err(TableError::corrupt("column chunk value count mismatch"));
+    }
+    Ok(agg.finish())
+}
+
 fn aggregate_rle_encoded(
     kind: ColumnKind,
     body: &[u8],
