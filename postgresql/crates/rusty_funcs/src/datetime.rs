@@ -1444,23 +1444,29 @@ fn numeric_scaled(coefficient: i128, scale: i16) -> Result<Datum, FuncError> {
         .map_err(|error| FuncError::InvalidArgument(error.to_string()))
 }
 
-/// Normalizes an extract/date_part field name to PostgreSQL's canonical form.
+/// Normalizes a date/time field name to PostgreSQL's canonical unit names.
 fn normalize_field(field: &str) -> String {
     let lower = field.trim().to_ascii_lowercase();
     match lower.as_str() {
         "centuries" => "century".to_owned(),
-        "days" => "day".to_owned(),
+        "days" | "d" => "day".to_owned(),
         "decades" | "dec" | "decs" => "decade".to_owned(),
-        "hours" | "hr" | "hrs" => "hour".to_owned(),
-        "microsecond" | "microseconds" | "usec" | "usecs" | "us" => "microsecond".to_owned(),
+        "hours" | "hr" | "hrs" | "h" => "hour".to_owned(),
+        "microsecond" | "microseconds" | "usec" | "usecs" | "us" | "usecond" | "useconds" => {
+            "microsecond".to_owned()
+        }
         "millennium" | "millenniums" | "millennia" | "mil" | "mils" => "millennium".to_owned(),
-        "millisecond" | "milliseconds" | "msec" | "msecs" | "ms" => "millisecond".to_owned(),
-        "minutes" | "min" | "mins" => "minute".to_owned(),
+        "millisecond" | "milliseconds" | "msec" | "msecs" | "ms" | "msecond" | "mseconds" => {
+            "millisecond".to_owned()
+        }
+        "minutes" | "min" | "mins" | "m" => "minute".to_owned(),
         "months" | "mon" | "mons" => "month".to_owned(),
-        "quarters" => "quarter".to_owned(),
-        "seconds" | "sec" | "secs" => "second".to_owned(),
-        "weeks" => "week".to_owned(),
-        "years" | "yr" | "yrs" => "year".to_owned(),
+        "quarter" | "qtr" => "quarter".to_owned(),
+        "seconds" | "sec" | "secs" | "s" => "second".to_owned(),
+        "weeks" | "w" => "week".to_owned(),
+        "years" | "yr" | "yrs" | "y" => "year".to_owned(),
+        "timezone_hours" => "timezone_hour".to_owned(),
+        "timezone_minutes" => "timezone_minute".to_owned(),
         _ => lower,
     }
 }
@@ -1690,7 +1696,7 @@ fn timestamp_field(field: &str, timestamp: Timestamp, value: &Datum) -> Result<D
         }
         "millisecond" => {
             let (_, _, second, micro) = time.hms_micro();
-            numeric_scaled(i128::from(second) * 1_000 + i128::from(micro) / 1_000, 3)
+            numeric_scaled(i128::from(second) * 1_000_000 + i128::from(micro), 3)
         }
         "microsecond" => {
             let (_, _, second, micro) = time.hms_micro();
