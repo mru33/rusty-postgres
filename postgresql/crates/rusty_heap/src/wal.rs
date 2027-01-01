@@ -46,6 +46,8 @@ pub enum HeapRecordKind {
     MarkDeleted = 3,
     /// Insert a new version and redirect the old line pointer to it.
     UpdateHot = 4,
+    /// Insert multiple tuples on the same page in one record.
+    MultiInsert = 5,
 }
 
 impl HeapRecordKind {
@@ -55,6 +57,7 @@ impl HeapRecordKind {
             2 => Ok(Self::MarkUpdated),
             3 => Ok(Self::MarkDeleted),
             4 => Ok(Self::UpdateHot),
+            5 => Ok(Self::MultiInsert),
             other => Err(HeapError::Corrupt(format!(
                 "unknown heap WAL record kind {other}"
             ))),
@@ -164,6 +167,91 @@ impl HeapRecord {
         }
     }
 
+    /// Builds a multi-insert record for tuples placed on the same page.
+    ///
+    /// The payload stores `(offset, tuple_bytes)` entries in insertion order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError::TooLarge`] when the packed payload does not fit a
+    /// `u32` length.
+    pub fn multi_insert(block: u32, xid: u32, items: &[(u16, &[u8])]) -> Result<Self, HeapError> {
+        let mut payload = Vec::with_capacity(
+            2 + items
+                .iter()
+                .map(|(_, t)| 6 + t.len())
+                .sum::<usize>(),
+        );
+        let count = u16::try_from(items.len()).map_err(|_| HeapError::TooLarge)?;
+        payload.extend_from_slice(&count.to_le_bytes());
+        for (offset, tuple) in items {
+            if tuple.len() > MAX_TUPLE_SIZE {
+                return Err(HeapError::TooLarge);
+            }
+            payload.extend_from_slice(&offset.to_le_bytes());
+            let len = u32::try_from(tuple.len()).map_err(|_| HeapError::TooLarge)?;
+            payload.extend_from_slice(&len.to_le_bytes());
+            payload.extend_from_slice(tuple);
+        }
+        Ok(Self {
+            kind: HeapRecordKind::MultiInsert,
+            block,
+            offset: count,
+            new_block: 0,
+            new_offset: 0,
+            history_offset: None,
+            xid,
+            xmax: 0,
+            cid: 0,
+            tuple: payload,
+        })
+    }
+
+    /// Returns the `(offset, tuple_bytes)` entries of a multi-insert record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError::Corrupt`] when the payload is malformed.
+    pub fn multi_insert_items(&self) -> Result<Vec<(u16, &[u8])>, HeapError> {
+        if self.kind != HeapRecordKind::MultiInsert {
+            return Err(HeapError::Corrupt(
+                "multi-insert items requested for a different record kind".into(),
+            ));
+        }
+        let bytes = &self.tuple;
+        if bytes.len() < 2 {
+            return Err(HeapError::Corrupt("multi-insert payload is truncated".into()));
+        }
+        let count = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+        let mut pos = 2;
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            if pos + 6 > bytes.len() {
+                return Err(HeapError::Corrupt("multi-insert entry header is truncated".into()));
+            }
+            let offset = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            let len = u32::from_le_bytes([
+                bytes[pos + 2],
+                bytes[pos + 3],
+                bytes[pos + 4],
+                bytes[pos + 5],
+            ]) as usize;
+            pos += 6;
+            let end = pos.checked_add(len).ok_or(HeapError::TooLarge)?;
+            let tuple = bytes
+                .get(pos..end)
+                .ok_or_else(|| HeapError::Corrupt("multi-insert tuple is truncated".into()))?;
+            items.push((offset, tuple));
+            pos = end;
+        }
+        if pos != bytes.len() {
+            return Err(HeapError::Corrupt(
+                "multi-insert payload has trailing bytes".into(),
+            ));
+        }
+        Ok(items)
+    }
+
     /// Returns the info tag stored in the WAL record header.
     #[must_use]
     pub fn info(&self) -> u8 {
@@ -177,7 +265,11 @@ impl HeapRecord {
     /// Returns [`HeapError::TooLarge`] when the tuple does not fit a `u32`
     /// length.
     pub fn encode(&self) -> Result<Vec<u8>, HeapError> {
-        if self.tuple.len() > MAX_TUPLE_SIZE {
+        let limit = match self.kind {
+            HeapRecordKind::MultiInsert => u32::MAX as usize,
+            _ => MAX_TUPLE_SIZE,
+        };
+        if self.tuple.len() > limit {
             return Err(HeapError::TooLarge);
         }
         let mut bytes = Vec::with_capacity(HEADER_SIZE + self.tuple.len());
@@ -235,7 +327,11 @@ impl HeapRecord {
         let xmax = read_u32(bytes, 22);
         let cid = read_u32(bytes, 26);
         let tuple_len = read_u32(bytes, 30) as usize;
-        if tuple_len > MAX_TUPLE_SIZE {
+        let limit = match kind {
+            HeapRecordKind::MultiInsert => u32::MAX as usize,
+            _ => MAX_TUPLE_SIZE,
+        };
+        if tuple_len > limit {
             return Err(HeapError::TooLarge);
         }
         let tuple = bytes
@@ -253,7 +349,9 @@ impl HeapRecord {
             Some(history_raw)
         };
         match kind {
-            HeapRecordKind::Insert | HeapRecordKind::UpdateHot if tuple.is_empty() => {
+            HeapRecordKind::Insert | HeapRecordKind::UpdateHot | HeapRecordKind::MultiInsert
+                if tuple.is_empty() =>
+            {
                 return Err(HeapError::Corrupt(
                     "heap WAL record of this kind needs a tuple".into(),
                 ));
@@ -475,6 +573,33 @@ pub(crate) fn apply_record_to_page(
             }
             set_redirect(page, old, new, Some(history))
         }
+        HeapRecordKind::MultiInsert => {
+            for (offset, tuple) in record.multi_insert_items()? {
+                let offset = usize::from(offset);
+                let count = page.item_count();
+                if offset < count {
+                    let existing = page.get_item(offset)?;
+                    if existing == tuple {
+                        continue;
+                    }
+                    return Err(HeapError::Corrupt(format!(
+                        "redo multi-insert at {offset} finds a different tuple"
+                    )));
+                }
+                if offset != count {
+                    return Err(HeapError::Corrupt(format!(
+                        "redo multi-insert at {offset} skips past the {count} existing items"
+                    )));
+                }
+                let inserted = page.insert_item(tuple)?;
+                if inserted != offset {
+                    return Err(HeapError::Corrupt(
+                        "redo multi-insert landed on a different line pointer".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -546,6 +671,29 @@ mod tests {
         apply_record_to_page(&mut page, &record).unwrap();
         apply_record_to_page(&mut page, &record).unwrap();
         assert_eq!(page.item_count(), 1);
+    }
+
+    #[test]
+    fn multi_insert_roundtrip_and_redo_is_idempotent() {
+        let mut page = crate::page::init_page();
+        let t1 = encode_tuple(&header(), &[Datum::Int4(1)]).unwrap();
+        let t2 = encode_tuple(&header(), &[Datum::Int4(2)]).unwrap();
+        let t3 = encode_tuple(&header(), &[Datum::Int4(3)]).unwrap();
+        let record = HeapRecord::multi_insert(0, 10, &[(0, &t1), (1, &t2), (2, &t3)]).unwrap();
+        let encoded = record.encode().unwrap();
+        let decoded = HeapRecord::decode(&encoded).unwrap();
+        assert_eq!(decoded.kind, HeapRecordKind::MultiInsert);
+        let items = decoded.multi_insert_items().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].0, 0);
+        assert_eq!(items[1].0, 1);
+        assert_eq!(items[2].0, 2);
+        apply_record_to_page(&mut page, &decoded).unwrap();
+        apply_record_to_page(&mut page, &decoded).unwrap();
+        assert_eq!(page.item_count(), 3);
+        assert_eq!(page.get_item(0).unwrap(), t1.as_slice());
+        assert_eq!(page.get_item(1).unwrap(), t2.as_slice());
+        assert_eq!(page.get_item(2).unwrap(), t3.as_slice());
     }
 
     #[test]
