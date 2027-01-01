@@ -69,6 +69,25 @@ fn null_row(width: usize) -> Vec<Datum> {
 // Hash join
 // ---------------------------------------------------------------------------
 
+enum JoinIndex {
+    Single(HashMap<HashKey, Vec<usize>>),
+    Multi(HashMap<Vec<HashKey>, Vec<usize>>),
+}
+
+impl JoinIndex {
+    fn new(width: usize) -> Self {
+        if width == 1 {
+            Self::Single(HashMap::new())
+        } else {
+            Self::Multi(HashMap::new())
+        }
+    }
+
+    fn is_single(&self) -> bool {
+        matches!(self, Self::Single(_))
+    }
+}
+
 /// Builds a hash table from one input and probes it with the other.
 struct HashJoinNode {
     schema: Vec<PlanColumn>,
@@ -83,7 +102,7 @@ struct HashJoinNode {
     join_filter: Option<CompiledExpr>,
     build_rows: Vec<Vec<Datum>>,
     build_tids: Vec<Tid>,
-    hash: HashMap<Vec<HashKey>, Vec<usize>>,
+    hash: JoinIndex,
     matched_build: Vec<bool>,
     build_has_null_key: bool,
     built: bool,
@@ -118,7 +137,6 @@ impl HashJoinNode {
             let row_count = rows.len();
             self.build_rows.reserve(row_count);
             self.build_tids.reserve(row_count);
-            self.hash.reserve(row_count);
             let key_vectors = self
                 .hash_pairs
                 .iter()
@@ -127,24 +145,37 @@ impl HashJoinNode {
             if key_scratch.capacity() < key_vectors.len() {
                 key_scratch.reserve(key_vectors.len() - key_scratch.capacity());
             }
+            let single = matches!(self.hash, JoinIndex::Single(_));
             for (index, row) in rows.into_iter().enumerate() {
-                key_scratch.clear();
-                key_scratch.extend(
-                    key_vectors
-                        .iter()
-                        .map(|vector| HashKey::from_vector(vector, index)),
-                );
-                if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
-                    self.build_has_null_key = true;
-                }
                 let position = self.build_rows.len();
                 self.build_rows.push(row);
                 self.build_tids
                     .push(batch.tid(index).unwrap_or(Tid::INVALID));
-                if let Some(bucket) = self.hash.get_mut(key_scratch.as_slice()) {
-                    bucket.push(position);
+                if single {
+                    let key = HashKey::from_vector(&key_vectors[0], index);
+                    if matches!(key, HashKey::Null) {
+                        self.build_has_null_key = true;
+                    }
+                    if let JoinIndex::Single(map) = &mut self.hash {
+                        map.entry(key).or_default().push(position);
+                    }
                 } else {
-                    self.hash.insert(key_scratch.clone(), vec![position]);
+                    key_scratch.clear();
+                    key_scratch.extend(
+                        key_vectors
+                            .iter()
+                            .map(|vector| HashKey::from_vector(vector, index)),
+                    );
+                    if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
+                        self.build_has_null_key = true;
+                    }
+                    if let JoinIndex::Multi(map) = &mut self.hash {
+                        if let Some(bucket) = map.get_mut(key_scratch.as_slice()) {
+                            bucket.push(position);
+                        } else {
+                            map.insert(key_scratch.clone(), vec![position]);
+                        }
+                    }
                 }
             }
         }
@@ -172,6 +203,7 @@ impl HashJoinNode {
             preservation.right
         };
         let mut key_scratch: Vec<HashKey> = Vec::with_capacity(key_vectors.len());
+        let single_key = key_vectors.len() == 1;
 
         // Fast path: no join filter. Avoid materializing candidate batches and
         // emit matches directly.
@@ -182,46 +214,72 @@ impl HashJoinNode {
                     return Ok(());
                 }
                 for row in 0..batch.len() {
-                    key_scratch.clear();
-                    key_scratch.extend(
-                        key_vectors
-                            .iter()
-                            .map(|vector| HashKey::from_vector(vector, row)),
-                    );
-                    if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
+                    let (is_null, has_match) = if single_key {
+                        let key = HashKey::from_vector(&key_vectors[0], row);
+                        if matches!(key, HashKey::Null) {
+                            (true, false)
+                        } else {
+                            let matched = match &self.hash {
+                                JoinIndex::Single(map) => map.get(&key).is_some_and(|m| !m.is_empty()),
+                                JoinIndex::Multi(map) => map.get(std::slice::from_ref(&key)).is_some_and(|m| !m.is_empty()),
+                            };
+                            (false, matched)
+                        }
+                    } else {
+                        key_scratch.clear();
+                        key_scratch.extend(key_vectors.iter().map(|vector| HashKey::from_vector(vector, row)));
+                        if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
+                            (true, false)
+                        } else {
+                            let matched = match &self.hash {
+                                JoinIndex::Multi(map) => map.get(key_scratch.as_slice()).is_some_and(|m| !m.is_empty()),
+                                JoinIndex::Single(_) => false,
+                            };
+                            (false, matched)
+                        }
+                    };
+                    if is_null {
                         continue;
                     }
-                    let has_match = self
-                        .hash
-                        .get(key_scratch.as_slice())
-                        .is_some_and(|m| !m.is_empty());
                     let keep = if anti { !has_match } else { has_match };
                     if keep {
                         self.output.push(batch.row(row).unwrap_or_default());
-                        self.output_tids
-                            .push(batch.tid(row).unwrap_or(Tid::INVALID));
+                        self.output_tids.push(batch.tid(row).unwrap_or(Tid::INVALID));
                     }
                 }
                 return Ok(());
             }
 
             for row in 0..batch.len() {
-                key_scratch.clear();
-                key_scratch.extend(
-                    key_vectors
-                        .iter()
-                        .map(|vector| HashKey::from_vector(vector, row)),
-                );
-                if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
-                    if preserve_probe {
-                        let probe_row = batch.row(row).unwrap_or_default();
-                        self.output.push(self.probe_only(probe_row));
-                        self.output_tids.push(batch.tid(row).unwrap_or(Tid::INVALID));
+                let matches_slice: Option<&[usize]> = if single_key {
+                    let key = HashKey::from_vector(&key_vectors[0], row);
+                    if matches!(key, HashKey::Null) {
+                        None
+                    } else {
+                        match &self.hash {
+                            JoinIndex::Single(map) => map.get(&key).map(Vec::as_slice),
+                            JoinIndex::Multi(map) => map.get(std::slice::from_ref(&key)).map(Vec::as_slice),
+                        }
                     }
-                    continue;
-                }
-                let Some(matches) = self.hash.get(key_scratch.as_slice()) else {
-                    if preserve_probe {
+                } else {
+                    key_scratch.clear();
+                    key_scratch.extend(key_vectors.iter().map(|vector| HashKey::from_vector(vector, row)));
+                    if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
+                        None
+                    } else {
+                        match &self.hash {
+                            JoinIndex::Multi(map) => map.get(key_scratch.as_slice()).map(Vec::as_slice),
+                            JoinIndex::Single(_) => None,
+                        }
+                    }
+                };
+                let Some(matches) = matches_slice else {
+                    let is_null = if single_key {
+                        matches!(HashKey::from_vector(&key_vectors[0], row), HashKey::Null)
+                    } else {
+                        key_scratch.iter().any(|key| matches!(key, HashKey::Null))
+                    };
+                    if preserve_probe && (is_null || matches_slice.is_none()) {
                         let probe_row = batch.row(row).unwrap_or_default();
                         self.output.push(self.probe_only(probe_row));
                         self.output_tids.push(batch.tid(row).unwrap_or(Tid::INVALID));
@@ -270,17 +328,31 @@ impl HashJoinNode {
         let mut build_index: Vec<usize> = Vec::new();
         let mut probe_has_null_key = vec![false; batch.len()];
         for row in 0..batch.len() {
-            key_scratch.clear();
-            key_scratch.extend(
-                key_vectors
-                    .iter()
-                    .map(|vector| HashKey::from_vector(vector, row)),
-            );
-            if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
-                probe_has_null_key[row] = true;
-                continue;
-            }
-            let Some(matches) = self.hash.get(key_scratch.as_slice()) else {
+            let matches_slice: Option<&[usize]> = if single_key {
+                let key = HashKey::from_vector(&key_vectors[0], row);
+                if matches!(key, HashKey::Null) {
+                    probe_has_null_key[row] = true;
+                    None
+                } else {
+                    match &self.hash {
+                        JoinIndex::Single(map) => map.get(&key).map(Vec::as_slice),
+                        JoinIndex::Multi(map) => map.get(std::slice::from_ref(&key)).map(Vec::as_slice),
+                    }
+                }
+            } else {
+                key_scratch.clear();
+                key_scratch.extend(key_vectors.iter().map(|vector| HashKey::from_vector(vector, row)));
+                if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
+                    probe_has_null_key[row] = true;
+                    None
+                } else {
+                    match &self.hash {
+                        JoinIndex::Multi(map) => map.get(key_scratch.as_slice()).map(Vec::as_slice),
+                        JoinIndex::Single(_) => None,
+                    }
+                }
+            };
+            let Some(matches) = matches_slice else {
                 continue;
             };
             let probe_row = batch.row(row).unwrap_or_default();
@@ -824,6 +896,7 @@ pub(crate) fn compile_hash(
             .map(|column| column.type_oid)
             .collect()
     };
+    let hash = JoinIndex::new(hash_pairs.len());
     Ok(Box::new(HashJoinNode {
         schema: node.schema.clone(),
         types: node.schema.iter().map(|column| column.type_oid).collect(),
@@ -837,7 +910,7 @@ pub(crate) fn compile_hash(
         join_filter,
         build_rows: Vec::new(),
         build_tids: Vec::new(),
-        hash: HashMap::new(),
+        hash,
         matched_build: Vec::new(),
         build_has_null_key: false,
         built: false,
