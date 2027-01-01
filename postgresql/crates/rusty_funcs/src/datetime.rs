@@ -1444,14 +1444,38 @@ fn numeric_scaled(coefficient: i128, scale: i16) -> Result<Datum, FuncError> {
         .map_err(|error| FuncError::InvalidArgument(error.to_string()))
 }
 
-/// Normalizes a field name: lowercases and drops a plural `s`.
+/// Normalizes a date/time field name to PostgreSQL's canonical unit names.
 fn normalize_field(field: &str) -> String {
     let lower = field.trim().to_ascii_lowercase();
-    let lower = lower
-        .strip_suffix('s')
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&lower);
-    lower.to_owned()
+    match lower.as_str() {
+        "year" | "years" | "yr" | "yrs" | "y" => "year".to_owned(),
+        "month" | "months" | "mon" | "mons" => "month".to_owned(),
+        "day" | "days" | "d" => "day".to_owned(),
+        "hour" | "hours" | "hr" | "hrs" | "h" => "hour".to_owned(),
+        "minute" | "minutes" | "min" | "mins" | "m" => "minute".to_owned(),
+        "second" | "seconds" | "sec" | "secs" | "s" => "second".to_owned(),
+        "millisecond" | "milliseconds" | "msec" | "msecs" | "ms" | "msecond" | "mseconds" => {
+            "millisecond".to_owned()
+        }
+        "microsecond" | "microseconds" | "usec" | "usecs" | "us" | "usecond" | "useconds" => {
+            "microsecond".to_owned()
+        }
+        "decade" | "decades" | "dec" | "decs" => "decade".to_owned(),
+        "century" | "centuries" | "cent" | "c" => "century".to_owned(),
+        "millennium" | "millenniums" | "millennia" | "mil" | "mils" => "millennium".to_owned(),
+        "quarter" | "qtr" => "quarter".to_owned(),
+        "week" | "weeks" | "w" => "week".to_owned(),
+        "dow" => "dow".to_owned(),
+        "isodow" => "isodow".to_owned(),
+        "doy" => "doy".to_owned(),
+        "isoyear" => "isoyear".to_owned(),
+        "epoch" => "epoch".to_owned(),
+        "julian" => "julian".to_owned(),
+        "timezone" => "timezone".to_owned(),
+        "timezone_hour" | "timezone_hours" => "timezone_hour".to_owned(),
+        "timezone_minute" | "timezone_minutes" => "timezone_minute".to_owned(),
+        _ => lower,
+    }
 }
 
 /// `date_part(field, value)` and `extract(field, value)`.
@@ -1596,7 +1620,7 @@ fn timestamp_field(field: &str, timestamp: Timestamp, value: &Datum) -> Result<D
         }
         "millisecond" => {
             let (_, _, second, micro) = time.hms_micro();
-            numeric_scaled(i128::from(second) * 1_000 + i128::from(micro) / 1_000, 3)
+            numeric_scaled(i128::from(second) * 1_000_000 + i128::from(micro), 3)
         }
         "microsecond" => {
             let (_, _, second, micro) = time.hms_micro();
@@ -1665,7 +1689,7 @@ fn interval_field(field: &str, interval: &Interval, value: &Datum) -> Result<Dat
                 years * 31_557_600 + months * 2_592_000 + i128::from(interval.days) * 86_400;
             numeric_scaled(seconds * 1_000_000 + i128::from(micros), 6)
         }
-        "quarter" => Ok(numeric_int(i64::from(interval.months / 3 + 1))),
+        "quarter" => Ok(numeric_int(i64::from((interval.months % 12) / 3 + 1))),
         "century" => Ok(numeric_int(i64::from(interval.months / 1200))),
         "decade" => Ok(numeric_int(i64::from(interval.months / 120))),
         "millennium" => Ok(numeric_int(i64::from(interval.months / 12_000))),

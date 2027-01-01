@@ -316,6 +316,68 @@ fn interval_extract_fields() {
 }
 
 #[test]
+fn extract_field_aliases_match_postgres() {
+    let registry = Registry::bootstrap();
+    let ts = timestamp("2024-03-15 13:14:15.123456");
+    for (field, expected) in [
+        ("yr", "2024"),
+        ("hrs", "13"),
+        ("min", "14"),
+        ("mins", "14"),
+        ("sec", "15.123456"),
+        ("secs", "15.123456"),
+        ("ms", "15123.456"),
+        ("msec", "15123.456"),
+        ("us", "15123456"),
+        ("usec", "15123456"),
+        ("mon", "3"),
+        ("dec", "202"),
+        ("decs", "202"),
+        ("mil", "3"),
+        ("millennia", "3"),
+        ("qtr", "1"),
+        ("w", "11"),
+        ("y", "2024"),
+        ("d", "15"),
+        ("h", "13"),
+        ("m", "14"),
+        ("s", "15.123456"),
+    ] {
+        assert_eq!(
+            call(&registry, "date_part", &[text(field), ts.clone()]).to_string(),
+            expected,
+            "field {field}"
+        );
+    }
+    assert!(matches!(
+        registry.call("date_part", &[text("quarters"), ts.clone()]),
+        Err(FuncError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        registry.call("date_part", &[text("isodows"), ts]),
+        Err(FuncError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn interval_quarter_uses_month_component() {
+    let registry = Registry::bootstrap();
+    for (value, expected) in [
+        ("1 year 2 mons", "1"),
+        ("14 months", "1"),
+        ("11 months", "4"),
+        ("12 months", "1"),
+        ("-4 months", "0"),
+    ] {
+        assert_eq!(
+            call(&registry, "extract", &[text("quarter"), interval(value)]).to_string(),
+            expected,
+            "interval {value}"
+        );
+    }
+}
+
+#[test]
 fn timezone_conversions() {
     let registry = Registry::bootstrap();
     assert_eq!(
