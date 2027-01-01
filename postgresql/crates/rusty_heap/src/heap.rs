@@ -1209,8 +1209,13 @@ impl HeapTable {
             encoded.push((header.xmin(), self.encode_values(header, values)?));
         }
         let tids = self.insert_encoded_batch(&encoded)?;
-        for ((_, values), tid) in rows.iter().zip(tids.iter().copied()) {
-            self.notify_index(|maintenance| maintenance.on_insert(tid, values));
+        if self.has_index.load(AtomicOrdering::Relaxed) {
+            let mut maintenance = lock(&self.index);
+            if let Some(entry) = maintenance.as_mut() {
+                for ((_, values), tid) in rows.iter().zip(tids.iter().copied()) {
+                    entry.on_insert(tid, values);
+                }
+            }
         }
         Ok(tids)
     }
@@ -1833,6 +1838,117 @@ impl HeapTable {
             self.notify_index(|maintenance| maintenance.on_delete(tid));
         }
         Ok(changed)
+    }
+
+    /// Marks many tuples deleted by `xmax` in command `cid`.
+    ///
+    /// Deletes are grouped by page so each touched page is latched, modified,
+    /// checksummed and written once. Each deleted tuple still emits its own WAL
+    /// record. Returns the number of tuples whose `xmax` changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError::Corrupt`] for an invalid `tid` and [`HeapError`]
+    /// for storage or WAL failures.
+    pub fn delete_batch(
+        &self,
+        tids: &[Tid],
+        xmax: TransactionId,
+        cid: CommandId,
+    ) -> Result<usize, HeapError> {
+        if tids.is_empty() {
+            return Ok(0);
+        }
+        let mut order: Vec<usize> = (0..tids.len()).collect();
+        order.sort_by_key(|&i| (tids[i].block, tids[i].offset));
+
+        let mut deleted = 0usize;
+        let mut pos = 0usize;
+        while pos < order.len() {
+            let block = tids[order[pos]].block;
+            let mut end = pos + 1;
+            while end < order.len() && tids[order[end]].block == block {
+                end += 1;
+            }
+            let block_indices = &order[pos..end];
+
+            let (changed_flags, was_visible) = self.modify_main(block, |page| {
+                let mut changed = vec![false; block_indices.len()];
+                let mut was_visible = false;
+                for (slot, &ti) in block_indices.iter().enumerate() {
+                    let tid = tids[ti];
+                    let (index, id) = resolve_item_id(page, usize::from(tid.offset))?;
+                    if id.is_unused() {
+                        continue;
+                    }
+                    if id.flags() != LP_NORMAL && id.flags() != LP_DEAD {
+                        return Err(HeapError::Corrupt(format!(
+                            "delete target {tid} has flags {} and no tuple payload",
+                            id.flags()
+                        )));
+                    }
+                    let offset = usize::from(id.offset());
+                    let length = usize::from(id.length());
+                    let item_end = offset.checked_add(length).ok_or_else(|| {
+                        HeapError::Corrupt(format!("item {index} range overflows"))
+                    })?;
+                    let bytes = page.as_bytes_mut().get_mut(offset..item_end).ok_or_else(|| {
+                        HeapError::Corrupt(format!("item {index} is outside the page"))
+                    })?;
+                    let mut header = decode_header(bytes)?;
+                    if header.has_xmax() {
+                        continue;
+                    }
+                    header.mark_deleted(xmax, cid);
+                    overwrite_header(bytes, &header)?;
+
+                    let flags = page.flags();
+                    if flags & PAGE_FLAG_ALL_VISIBLE != 0 {
+                        page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+                        was_visible = true;
+                    }
+                    let record = HeapRecord::mark_deleted(
+                        block,
+                        u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
+                        xmax.as_u32(),
+                        xmax.as_u32(),
+                        cid.as_u32(),
+                    );
+                    self.log_heap_record_with_page_image(&record, block, page, xmax)?;
+                    changed[slot] = true;
+                }
+                Ok((changed, was_visible))
+            })?;
+
+            if was_visible {
+                lock(&self.vm).clear(block);
+            }
+            if self.has_index.load(AtomicOrdering::Relaxed) {
+                let mut maintenance = lock(&self.index);
+                if let Some(entry) = maintenance.as_mut() {
+                    for (slot, &ti) in block_indices.iter().enumerate() {
+                        if changed_flags[slot] {
+                            deleted += 1;
+                            entry.on_delete(tids[ti]);
+                        }
+                    }
+                } else {
+                    for flag in &changed_flags {
+                        if *flag {
+                            deleted += 1;
+                        }
+                    }
+                }
+            } else {
+                for flag in &changed_flags {
+                    if *flag {
+                        deleted += 1;
+                    }
+                }
+            }
+            pos = end;
+        }
+        Ok(deleted)
     }
 
     /// Sequentially scans the table with no projection or filter.
@@ -5510,6 +5626,38 @@ mod tests {
             }
         }
         counts
+    }
+
+    #[test]
+    fn delete_batch_groups_by_page_and_counts_changes() {
+        let dir = TempDir::new("heap_delete_batch");
+        let mut table = table(&dir);
+        let mut clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let mut tids = Vec::new();
+        for id in 0..40i32 {
+            tids.push(insert(&mut table, &mut clog, 10, &[Datum::Int4(id)]));
+        }
+
+        let deleted = table.delete_batch(&tids[0..30], xid(20), cid(1)).unwrap();
+        assert_eq!(deleted, 30);
+
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        let rows = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        let mut values: Vec<i32> = rows
+            .iter()
+            .map(|row| match &row.values[0] {
+                Datum::Int4(value) => *value,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, (30..40).collect::<Vec<_>>());
+
+        let deleted_again = table.delete_batch(&tids[0..30], xid(20), cid(1)).unwrap();
+        assert_eq!(deleted_again, 0);
     }
 
     #[test]
