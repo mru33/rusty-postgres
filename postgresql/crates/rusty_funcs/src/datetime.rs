@@ -2092,7 +2092,11 @@ fn rebuild_timestamp(
 }
 
 /// Truncates a timestamp to a field.
-fn truncate_timestamp(field: &str, timestamp: Timestamp) -> Result<Timestamp, FuncError> {
+fn truncate_timestamp(
+    field: &str,
+    timestamp: Timestamp,
+    type_name: &str,
+) -> Result<Timestamp, FuncError> {
     let date = timestamp.date();
     let (year, month, _) = date.to_ymd();
     let (hour, minute, second, micro) = timestamp.time().hms_micro();
@@ -2124,7 +2128,7 @@ fn truncate_timestamp(field: &str, timestamp: Timestamp) -> Result<Timestamp, Fu
             0,
         ),
         _ => Err(FuncError::InvalidArgument(format!(
-            "unit \"{field}\" not recognized for type timestamp without time zone"
+            "unit \"{field}\" not recognized for type {type_name}"
         ))),
     }
 }
@@ -2151,7 +2155,11 @@ fn trunc_year(year: i32, magnitude: i32) -> i32 {
 fn date_trunc_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
     let field = normalize_field(text_arg(args, 0)?);
     let timestamp = timestamp_arg(args, 1)?;
-    Ok(Datum::Timestamp(truncate_timestamp(&field, timestamp)?))
+    Ok(Datum::Timestamp(truncate_timestamp(
+        &field,
+        timestamp,
+        "timestamp without time zone",
+    )?))
 }
 
 /// `date_trunc(field, timestamptz)`.
@@ -2161,7 +2169,7 @@ fn date_trunc_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
         Some(Datum::TimestampTz(value)) => value.as_timestamp(),
         other => return Err(wrong_type("timestamp with time zone", other)),
     };
-    let truncated = truncate_timestamp(&field, timestamp)?;
+    let truncated = truncate_timestamp(&field, timestamp, "timestamp with time zone")?;
     Ok(Datum::TimestampTz(TimestampTz::from_micros(
         truncated.micros(),
     )))
