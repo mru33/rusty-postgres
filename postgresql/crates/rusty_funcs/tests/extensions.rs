@@ -495,10 +495,9 @@ fn encode_rejects_unknown_format_and_bad_input() {
         call_err(&registry, "decode", &[text("a"), text("base64")]),
         FuncError::InvalidArgument(_)
     ));
-    assert!(matches!(
-        call_err(&registry, "decode", &[text("zz"), text("hex")]),
-        FuncError::InvalidArgument(_)
-    ));
+    let err = call_err(&registry, "decode", &[text("zz"), text("hex")]);
+    assert!(matches!(err, FuncError::InvalidArgument(_)));
+    assert_eq!(err.to_string(), "invalid hexadecimal digit: \"z\"");
 }
 
 #[test]
@@ -528,14 +527,45 @@ fn convert_functions_use_encoding_names() {
         ),
         Datum::Bytea("café".as_bytes().to_vec())
     );
-    assert!(matches!(
-        call_err(
-            &registry,
-            "convert_from",
-            &[Datum::Bytea(vec![0xff]), text("NOT_AN_ENCODING")]
-        ),
-        FuncError::InvalidArgument(_)
-    ));
+    let err = call_err(
+        &registry,
+        "convert_from",
+        &[Datum::Bytea(vec![0xff]), text("NOT_AN_ENCODING")],
+    );
+    assert!(matches!(err, FuncError::InvalidArgument(_)));
+    assert_eq!(err.to_string(), "invalid source encoding name \"NOT_AN_ENCODING\"");
+
+    let err = call_err(
+        &registry,
+        "convert_to",
+        &[text("café"), text("NOT_AN_ENCODING")],
+    );
+    assert!(matches!(err, FuncError::InvalidArgument(_)));
+    assert_eq!(err.to_string(), "invalid destination encoding name \"NOT_AN_ENCODING\"");
+
+    let err = call_err(
+        &registry,
+        "convert",
+        &[
+            Datum::Bytea(b"caf\xe9".to_vec()),
+            text("NOT_AN_ENCODING"),
+            text("UTF8"),
+        ],
+    );
+    assert!(matches!(err, FuncError::InvalidArgument(_)));
+    assert_eq!(err.to_string(), "invalid source encoding name \"NOT_AN_ENCODING\"");
+
+    let err = call_err(
+        &registry,
+        "convert",
+        &[
+            Datum::Bytea(b"caf\xe9".to_vec()),
+            text("LATIN1"),
+            text("NOT_AN_ENCODING"),
+        ],
+    );
+    assert!(matches!(err, FuncError::InvalidArgument(_)));
+    assert_eq!(err.to_string(), "invalid destination encoding name \"NOT_AN_ENCODING\"");
 }
 
 #[test]

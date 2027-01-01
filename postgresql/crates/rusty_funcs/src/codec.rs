@@ -207,7 +207,7 @@ fn hex_value(digit: u8) -> Result<u8, String> {
         b'a'..=b'f' => Ok(digit - b'a' + 10),
         b'A'..=b'F' => Ok(digit - b'A' + 10),
         _ => Err(format!(
-            "invalid hexadecimal digit: {:?}",
+            "invalid hexadecimal digit: \"{}\"",
             char::from(digit)
         )),
     }

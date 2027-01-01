@@ -1035,14 +1035,16 @@ fn decode(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// Resolves an encoding name.
-fn resolve_encoding(name: &str) -> Result<Encoding, FuncError> {
-    Encoding::from_name(name).map_err(|error| FuncError::InvalidArgument(error.to_string()))
+fn resolve_encoding(name: &str, kind: &str) -> Result<Encoding, FuncError> {
+    Encoding::from_name(name).map_err(|_| {
+        FuncError::InvalidArgument(format!("invalid {kind} encoding name \"{name}\""))
+    })
 }
 
 /// `convert_from(bytea, source_encoding)`.
 fn convert_from(args: &[Datum]) -> Result<Datum, FuncError> {
     let bytes = bytea_arg(args, 0)?;
-    let encoding = resolve_encoding(text_arg(args, 1)?)?;
+    let encoding = resolve_encoding(text_arg(args, 1)?, "source")?;
     let text = convert_to_utf8(bytes, encoding)
         .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
     Ok(Datum::Text(text))
@@ -1051,7 +1053,7 @@ fn convert_from(args: &[Datum]) -> Result<Datum, FuncError> {
 /// `convert_to(text, destination_encoding)`.
 fn convert_to(args: &[Datum]) -> Result<Datum, FuncError> {
     let text = text_arg(args, 0)?;
-    let encoding = resolve_encoding(text_arg(args, 1)?)?;
+    let encoding = resolve_encoding(text_arg(args, 1)?, "destination")?;
     let bytes = convert_from_utf8(text, encoding)
         .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
     Ok(Datum::Bytea(bytes))
@@ -1060,8 +1062,8 @@ fn convert_to(args: &[Datum]) -> Result<Datum, FuncError> {
 /// `convert(bytea, source_encoding, destination_encoding)`.
 fn convert(args: &[Datum]) -> Result<Datum, FuncError> {
     let bytes = bytea_arg(args, 0)?;
-    let source = resolve_encoding(text_arg(args, 1)?)?;
-    let destination = resolve_encoding(text_arg(args, 2)?)?;
+    let source = resolve_encoding(text_arg(args, 1)?, "source")?;
+    let destination = resolve_encoding(text_arg(args, 2)?, "destination")?;
     let text = convert_to_utf8(bytes, source)
         .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
     let bytes = convert_from_utf8(&text, destination)
