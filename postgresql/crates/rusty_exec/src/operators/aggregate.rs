@@ -105,13 +105,59 @@ pub(crate) struct AggregatorConfig {
     pub registry: Rc<Registry>,
 }
 
+/// Index mapping group keys to group positions.
+enum GroupIndex {
+    Single(HashMap<HashKey, usize>),
+    Multi(HashMap<Vec<HashKey>, usize>),
+}
+
+impl GroupIndex {
+    fn new(group_width: usize) -> Self {
+        if group_width == 1 {
+            Self::Single(HashMap::new())
+        } else {
+            Self::Multi(HashMap::new())
+        }
+    }
+
+    fn get_single(&self, key: &HashKey) -> Option<usize> {
+        match self {
+            Self::Single(index) => index.get(key).copied(),
+            Self::Multi(_) => None,
+        }
+    }
+
+    fn insert_single(&mut self, key: HashKey, group: usize) {
+        if let Self::Single(index) = self {
+            index.insert(key, group);
+        }
+    }
+
+    fn get_multi(&self, key: &[HashKey]) -> Option<usize> {
+        match self {
+            Self::Multi(index) => index.get(key).copied(),
+            Self::Single(_) => None,
+        }
+    }
+
+    fn insert_multi(&mut self, key: Vec<HashKey>, group: usize) {
+        if let Self::Multi(index) = self {
+            index.insert(key, group);
+        }
+    }
+
+    fn is_single(&self) -> bool {
+        matches!(self, Self::Single(_))
+    }
+}
+
 /// Reusable hash-aggregation core.
 pub(crate) struct Aggregator {
     group_expressions: Vec<CompiledExpr>,
     aggregates: Vec<CompiledAggregate>,
     no_group: bool,
     groups: Vec<GroupState>,
-    index: HashMap<Vec<HashKey>, usize>,
+    index: GroupIndex,
     memory: MemoryAccount,
     finished: bool,
     budget: Option<usize>,
@@ -232,12 +278,13 @@ impl Aggregator {
             AggregateMode::Buffered
         };
         let row_width = config.input_types.len();
+        let index = GroupIndex::new(group_expressions.len());
         Self {
             group_expressions,
             aggregates,
             no_group: config.no_group,
             groups: Vec::new(),
-            index: HashMap::new(),
+            index,
             memory: config.memory,
             finished: false,
             budget: config.work_mem,
@@ -377,7 +424,7 @@ impl Aggregator {
                     aggregates,
                 });
                 // Keep the empty-key entry pointing at the single scalar group.
-                self.index.insert(Vec::new(), 0);
+                self.index.insert_multi(Vec::new(), 0);
             }
             let group = 0usize;
             for row in 0..batch.len() {
@@ -401,62 +448,112 @@ impl Aggregator {
             return Ok(());
         }
 
-        for row in 0..batch.len() {
-            key_scratch.clear();
-            key_scratch.extend(
-                group_vectors
-                    .iter()
-                    .map(|vector| HashKey::from_vector(vector, row)),
-            );
-            let group = match self.index.get(key_scratch.as_slice()).copied() {
-                Some(group) => group,
-                None => {
-                    let values: Vec<Datum> = group_vectors
-                        .iter()
-                        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
-                        .collect();
-                    let bytes: usize = values.iter().map(datum_width).sum::<usize>() + 64;
-                    self.memory.reserve(bytes)?;
-                    let aggregates = self
-                        .aggregates
-                        .iter()
-                        .map(|aggregate| AggregateSlot {
-                            state: if aggregate.order_by.is_empty() {
-                                AggregateState::init(aggregate.kind)
-                                    .with_order_descending(aggregate.order_descending)
-                            } else {
-                                AggregateState::init_ordered(aggregate.kind)
-                                    .with_order_descending(aggregate.order_descending)
-                            },
-                            seen: aggregate.distinct.then(HashSet::new),
-                            ordered: (!aggregate.order_by.is_empty()).then(Vec::new),
-                        })
-                        .collect();
-                    self.groups.push(GroupState { values, aggregates });
-                    let group = self.groups.len() - 1;
-                    // The new group owns the key buffer; leave a fresh scratch
-                    // for subsequent rows.
-                    let owned_key = std::mem::take(&mut key_scratch);
-                    self.index.insert(owned_key, group);
-                    group
-                }
-            };
-
-            for aggregate_index in 0..self.aggregates.len() {
-                if let Some(filter) = &filter_vectors[aggregate_index] {
-                    if !filter_passes(filter, row) {
-                        continue;
+        if self.index.is_single() {
+            for row in 0..batch.len() {
+                let key = HashKey::from_vector(&group_vectors[0], row);
+                let group = match self.index.get_single(&key) {
+                    Some(group) => group,
+                    None => {
+                        let values = vec![group_vectors[0].get(row).unwrap_or(Datum::Null)];
+                        let bytes: usize = values.iter().map(datum_width).sum::<usize>() + 64;
+                        self.memory.reserve(bytes)?;
+                        let aggregates = self
+                            .aggregates
+                            .iter()
+                            .map(|aggregate| AggregateSlot {
+                                state: if aggregate.order_by.is_empty() {
+                                    AggregateState::init(aggregate.kind)
+                                        .with_order_descending(aggregate.order_descending)
+                                } else {
+                                    AggregateState::init_ordered(aggregate.kind)
+                                        .with_order_descending(aggregate.order_descending)
+                                },
+                                seen: aggregate.distinct.then(HashSet::new),
+                                ordered: (!aggregate.order_by.is_empty()).then(Vec::new),
+                            })
+                            .collect();
+                        self.groups.push(GroupState { values, aggregates });
+                        let group = self.groups.len() - 1;
+                        self.index.insert_single(key, group);
+                        group
                     }
+                };
+
+                for aggregate_index in 0..self.aggregates.len() {
+                    if let Some(filter) = &filter_vectors[aggregate_index] {
+                        if !filter_passes(filter, row) {
+                            continue;
+                        }
+                    }
+                    let slot = &mut self.groups[group].aggregates[aggregate_index];
+                    accumulate_slot(
+                        slot,
+                        &argument_vectors[aggregate_index],
+                        &order_vectors[aggregate_index],
+                        row,
+                        &mut args_scratch,
+                        &mut key_scratch,
+                    )?;
                 }
-                let slot = &mut self.groups[group].aggregates[aggregate_index];
-                accumulate_slot(
-                    slot,
-                    &argument_vectors[aggregate_index],
-                    &order_vectors[aggregate_index],
-                    row,
-                    &mut args_scratch,
-                    &mut key_scratch,
-                )?;
+            }
+        } else {
+            for row in 0..batch.len() {
+                key_scratch.clear();
+                key_scratch.extend(
+                    group_vectors
+                        .iter()
+                        .map(|vector| HashKey::from_vector(vector, row)),
+                );
+                let group = match self.index.get_multi(key_scratch.as_slice()) {
+                    Some(group) => group,
+                    None => {
+                        let values: Vec<Datum> = group_vectors
+                            .iter()
+                            .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+                            .collect();
+                        let bytes: usize = values.iter().map(datum_width).sum::<usize>() + 64;
+                        self.memory.reserve(bytes)?;
+                        let aggregates = self
+                            .aggregates
+                            .iter()
+                            .map(|aggregate| AggregateSlot {
+                                state: if aggregate.order_by.is_empty() {
+                                    AggregateState::init(aggregate.kind)
+                                        .with_order_descending(aggregate.order_descending)
+                                } else {
+                                    AggregateState::init_ordered(aggregate.kind)
+                                        .with_order_descending(aggregate.order_descending)
+                                },
+                                seen: aggregate.distinct.then(HashSet::new),
+                                ordered: (!aggregate.order_by.is_empty()).then(Vec::new),
+                            })
+                            .collect();
+                        self.groups.push(GroupState { values, aggregates });
+                        let group = self.groups.len() - 1;
+                        // The new group owns the key buffer; leave a fresh scratch
+                        // for subsequent rows.
+                        let owned_key = std::mem::take(&mut key_scratch);
+                        self.index.insert_multi(owned_key, group);
+                        group
+                    }
+                };
+
+                for aggregate_index in 0..self.aggregates.len() {
+                    if let Some(filter) = &filter_vectors[aggregate_index] {
+                        if !filter_passes(filter, row) {
+                            continue;
+                        }
+                    }
+                    let slot = &mut self.groups[group].aggregates[aggregate_index];
+                    accumulate_slot(
+                        slot,
+                        &argument_vectors[aggregate_index],
+                        &order_vectors[aggregate_index],
+                        row,
+                        &mut args_scratch,
+                        &mut key_scratch,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -513,16 +610,24 @@ impl Aggregator {
         salt: u32,
     ) -> Result<(), ExecError> {
         let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); paths.len()];
-        let mut key_scratch: Vec<HashKey> = Vec::new();
-        for row in 0..rows.len() {
-            key_scratch.clear();
-            key_scratch.extend(
-                key_vectors
-                    .iter()
-                    .map(|vector| HashKey::from_vector(vector, row)),
-            );
-            let partition = partition_of(&key_scratch, paths.len(), salt);
-            buckets[partition].push(row);
+        if key_vectors.len() == 1 {
+            for row in 0..rows.len() {
+                let key = HashKey::from_vector(&key_vectors[0], row);
+                let partition = partition_of(std::slice::from_ref(&key), paths.len(), salt);
+                buckets[partition].push(row);
+            }
+        } else {
+            let mut key_scratch: Vec<HashKey> = Vec::new();
+            for row in 0..rows.len() {
+                key_scratch.clear();
+                key_scratch.extend(
+                    key_vectors
+                        .iter()
+                        .map(|vector| HashKey::from_vector(vector, row)),
+                );
+                let partition = partition_of(&key_scratch, paths.len(), salt);
+                buckets[partition].push(row);
+            }
         }
         for (partition, indices) in buckets.iter().enumerate() {
             if indices.is_empty() {
