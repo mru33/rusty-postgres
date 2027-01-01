@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -573,9 +573,11 @@ pub struct BufferPool {
     numa_report: NumaReport,
     wal: Option<WalWriterHandle>,
     failpoint: Latch<Option<Arc<dyn Failpoint>>>,
+    failpoint_enabled: AtomicBool,
     last_checkpoint: Latch<Option<Checkpoint>>,
     checksums: AtomicU8,
     codec: Latch<Option<PageCodec>>,
+    codec_enabled: AtomicBool,
     prefetch_policy: Latch<PrefetchPolicy>,
     prefetch_depth: Latch<usize>,
     prefetch_depth_hint: AtomicUsize,
@@ -648,9 +650,11 @@ impl BufferPool {
             },
             wal: None,
             failpoint: Latch::new(None),
+            failpoint_enabled: AtomicBool::new(false),
             last_checkpoint: Latch::new(None),
             checksums: AtomicU8::new(Checksums::Off as u8),
             codec: Latch::new(None),
+            codec_enabled: AtomicBool::new(false),
             prefetch_policy: Latch::new(PrefetchPolicy::Off),
             prefetch_depth: Latch::new(0),
             prefetch_depth_hint: AtomicUsize::new(0),
@@ -668,7 +672,9 @@ impl BufferPool {
 
     /// Installs or clears the crash-simulation hook.
     pub fn set_failpoint(&self, failpoint: Option<Arc<dyn Failpoint>>) {
+        let enabled = failpoint.is_some();
         *self.failpoint.write() = failpoint;
+        self.failpoint_enabled.store(enabled, Ordering::Release);
     }
 
     /// Selects whether pages are checksum-verified.
@@ -682,14 +688,35 @@ impl BufferPool {
         Checksums::from_u8(self.checksums.load(Ordering::Relaxed))
     }
 
+    #[inline]
+    fn codec_snapshot(&self) -> Option<PageCodec> {
+        if !self.codec_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        *self.codec.read()
+    }
+
+    #[inline]
+    fn failpoint_snapshot(&self) -> Option<Arc<dyn Failpoint>> {
+        if !self.failpoint_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        self.failpoint.read().clone()
+    }
+
     /// Installs or clears the optional page compression hook.
     pub fn set_page_codec(&self, codec: Option<PageCodec>) {
+        let enabled = codec.is_some();
         *self.codec.write() = codec;
+        self.codec_enabled.store(enabled, Ordering::Release);
     }
 
     /// Returns the installed page compression hook.
     #[must_use]
     pub fn page_codec(&self) -> Option<PageCodec> {
+        if !self.codec_enabled.load(Ordering::Acquire) {
+            return None;
+        }
         *self.codec.read()
     }
 
@@ -950,7 +977,7 @@ impl BufferPool {
                 }
                 let page = match &slot.compressed {
                     Some(bytes) => {
-                        let codec = *self.codec.read();
+                        let codec = self.codec_snapshot();
                         let codec = codec.ok_or_else(|| {
                             StorageError::Corrupt(format!(
                                 "buffer {index} holds compressed bytes without a codec"
@@ -978,7 +1005,7 @@ impl BufferPool {
                 "loaded page for {tag:?} failed its checksum"
             )));
         }
-        let codec = *self.codec.read();
+        let codec = self.codec_snapshot();
         let compressed = match codec {
             Some(codec) => Some(codec.compress(page.as_bytes())?),
             None => None,
@@ -1087,7 +1114,7 @@ impl BufferPool {
                 "loaded page for {tag:?} failed its checksum"
             )));
         }
-        let codec = *self.codec.read();
+        let codec = self.codec_snapshot();
         let compressed = match codec {
             Some(codec) => Some(codec.compress(page.as_bytes())?),
             None => None,
@@ -1268,7 +1295,7 @@ impl BufferPool {
         if checksums == Checksums::On {
             page.update_checksum();
         }
-        let compressed = match *self.codec.read() {
+        let compressed = match self.codec_snapshot() {
             Some(codec) => Some(codec.compress(page.as_bytes())?),
             None => None,
         };
@@ -1427,7 +1454,7 @@ impl BufferPool {
     /// Returns [`StorageError::Corrupt`] for an out-of-range id, a failed
     /// decompression or a bad checksum.
     pub fn page(&self, id: BufferId) -> Result<Page, StorageError> {
-        let codec = *self.codec.read();
+        let codec = self.codec_snapshot();
         let checksums = self.checksums();
         let inner = self.buffer_read(id)?;
         let slot = &inner.slots[id.slot];
@@ -1511,7 +1538,7 @@ impl BufferPool {
         F: FnMut(BufferTag, &Page) -> Result<(), StorageError>,
     {
         let wal = self.wal.as_ref();
-        let failpoint = self.failpoint.read().clone();
+        let failpoint = self.failpoint_snapshot();
         let mut flushed = 0;
         for shard in 0..self.shards.len() {
             flushed += self.flush_shard(shard, &mut writer, wal, failpoint.as_deref())?;
@@ -1552,7 +1579,7 @@ impl BufferPool {
     {
         let redo_lsn = self.wal_durable_lsn();
         let wal = self.wal.as_ref();
-        let failpoint = self.failpoint.read().clone();
+        let failpoint = self.failpoint_snapshot();
         let mut flushed = 0;
         for shard in 0..self.shards.len() {
             flushed += self.flush_shard(shard, &mut writer, wal, failpoint.as_deref())?;
@@ -1582,11 +1609,11 @@ impl BufferPool {
     {
         let shard = self.shard_for(tag);
         let wal = self.wal.as_ref();
-        let failpoint = self.failpoint.read().clone();
+        let failpoint = self.failpoint_snapshot();
         let mut writer = Some(writer);
 
         let resident = {
-            let inner = self.lock_shard(shard);
+            let inner = shard_read(&self.shards[shard].inner);
             match inner.index.get(&tag).copied() {
                 Some(index) if inner.slots[index].dirty => {
                     inner.slots[index].pin_count.fetch_add(1, Ordering::Relaxed);
