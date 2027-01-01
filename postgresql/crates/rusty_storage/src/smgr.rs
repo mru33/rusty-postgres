@@ -192,7 +192,7 @@ fn write_all_disk(disk: &mut dyn Disk, mut buf: &[u8], mut offset: u64) -> io::R
 #[derive(Debug)]
 pub struct RelationFile {
     base: PathBuf,
-    segments: BTreeMap<u32, Box<dyn Disk>>,
+    segments: Vec<Option<Box<dyn Disk>>>,
     /// Last known length of each segment in bytes.
     ///
     /// The cache is populated lazily from [`Disk::size`] and updated by every
@@ -246,11 +246,10 @@ impl RelationFile {
             &mut fallback,
         )?;
         fsync_directory(parent_dir(&base))?;
-        let mut segments = BTreeMap::new();
-        segments.insert(0, fd);
-        let mut known_sizes = Vec::new();
+        let mut segments = Vec::with_capacity(1);
+        segments.push(Some(fd));
         // O_TRUNC above guarantees the fresh segment is empty.
-        known_sizes.push(Some(0));
+        let known_sizes = vec![Some(0)];
         Ok(Self {
             base,
             segments,
@@ -288,21 +287,24 @@ impl RelationFile {
         mode: DataFileMode,
     ) -> Result<Self, StorageError> {
         let base = base.as_ref().to_path_buf();
-        let mut segments = BTreeMap::new();
+        let mut segments = Vec::new();
         let mut segment = 0u32;
         let mut fallback = false;
         loop {
             let path = segment_path(&base, segment);
             match open_relation_segment(&path, O_RDWR | O_CLOEXEC, mode, &mut fallback) {
                 Ok(fd) => {
-                    segments.insert(segment, fd);
+                    if segments.len() <= segment as usize {
+                        segments.resize_with(segment as usize + 1, || None);
+                    }
+                    segments[segment as usize] = Some(fd);
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => break,
                 Err(err) => return Err(StorageError::Io(err)),
             }
             segment += 1;
         }
-        if segments.is_empty() {
+        if segments.is_empty() || segments[0].is_none() {
             return Err(StorageError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("relation file {} not found", base.display()),
@@ -344,8 +346,8 @@ impl RelationFile {
     /// underneath the same relation code.
     #[must_use]
     pub fn with_disk(base: impl AsRef<Path>, disk: Box<dyn Disk>) -> Self {
-        let mut segments = BTreeMap::new();
-        segments.insert(0, disk);
+        let mut segments = Vec::with_capacity(1);
+        segments.push(Some(disk));
         Self {
             base: base.as_ref().to_path_buf(),
             segments,
@@ -362,7 +364,9 @@ impl RelationFile {
     /// Returns one segment's disk, if it is open.
     #[must_use]
     pub fn segment_disk(&self, segment: u32) -> Option<&dyn Disk> {
-        self.segments.get(&segment).map(|disk| disk.as_ref())
+        self.segments
+            .get(segment as usize)
+            .and_then(|disk| disk.as_deref())
     }
 
     /// Returns the relation's base path.
@@ -374,7 +378,7 @@ impl RelationFile {
     /// Returns the number of currently open segments.
     #[must_use]
     pub fn segment_count(&self) -> usize {
-        self.segments.len()
+        self.segments.iter().filter(|disk| disk.is_some()).count()
     }
 
     /// Returns the page-cache advice applied to reads and writes.
@@ -414,28 +418,31 @@ impl RelationFile {
     }
 
     fn ensure_segment(&mut self, segment: u32) -> Result<&mut Box<dyn Disk>, StorageError> {
-        use std::collections::btree_map::Entry;
-        let path = segment_path(&self.base, segment);
-        let mode = self.mode;
-        let previous_fallback = self.direct_fallback;
-        match self.segments.entry(segment) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let mut fallback = previous_fallback;
-                let disk = open_relation_segment(
-                    &path,
-                    O_RDWR | O_CREAT | O_CLOEXEC,
-                    mode,
-                    &mut fallback,
-                )?;
-                if fallback != previous_fallback {
-                    self.direct_fallback = fallback;
-                }
-                fsync_directory(parent_dir(&path))?;
-                self.directory_syncs += 1;
-                Ok(entry.insert(disk))
-            }
+        let idx = segment as usize;
+        if self.segments.len() <= idx {
+            self.segments.resize_with(idx + 1, || None);
         }
+        if self.segments[idx].is_none() {
+            let path = segment_path(&self.base, segment);
+            let mode = self.mode;
+            let previous_fallback = self.direct_fallback;
+            let mut fallback = previous_fallback;
+            let disk = open_relation_segment(
+                &path,
+                O_RDWR | O_CREAT | O_CLOEXEC,
+                mode,
+                &mut fallback,
+            )?;
+            if fallback != previous_fallback {
+                self.direct_fallback = fallback;
+            }
+            fsync_directory(parent_dir(&path))?;
+            self.directory_syncs += 1;
+            self.segments[idx] = Some(disk);
+        }
+        Ok(self.segments[idx]
+            .as_mut()
+            .expect("segment was just ensured"))
     }
 
     /// Ensures `segment` is at least `needed` bytes long, extending it with
@@ -484,8 +491,11 @@ impl RelationFile {
     fn reopen_segment_buffered(&mut self, segment: u32) -> Result<(), StorageError> {
         let path = segment_path(&self.base, segment);
         let fd = open_path(&path, O_RDWR | O_CLOEXEC, 0o600)?;
-        self.segments
-            .insert(segment, Box::new(FileDisk::from_file(File::from(fd))));
+        let idx = segment as usize;
+        if self.segments.len() <= idx {
+            self.segments.resize_with(idx + 1, || None);
+        }
+        self.segments[idx] = Some(Box::new(FileDisk::from_file(File::from(fd))));
         self.direct_fallback = true;
         Ok(())
     }
@@ -560,6 +570,7 @@ impl RelationFile {
     /// Returns [`StorageError::Io`] when the write fails.
     pub fn write_block(&mut self, block: u32, page: &Page) -> Result<(), StorageError> {
         let segment = segment_number(block);
+        let idx = segment as usize;
         let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
         let advice = self.advice;
         let direct = self.direct_active();
@@ -567,9 +578,15 @@ impl RelationFile {
         let mut fallback = false;
         self.ensure_capacity(segment, offset + PAGE_SIZE as u64)?;
         {
-            let disk = self.segments.get_mut(&segment).ok_or_else(|| {
-                StorageError::Corrupt(format!("segment {segment} missing after ensure_capacity"))
-            })?;
+            let disk = self
+                .segments
+                .get_mut(idx)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| {
+                    StorageError::Corrupt(format!(
+                        "segment {segment} missing after ensure_capacity"
+                    ))
+                })?;
             if advice != CacheAdvice::Normal {
                 if let Some(fd) = disk.raw_fd() {
                     advice_failed =
@@ -591,9 +608,13 @@ impl RelationFile {
         }
         if fallback {
             self.reopen_segment_buffered(segment)?;
-            let disk = self.segments.get_mut(&segment).ok_or_else(|| {
-                StorageError::Corrupt(format!("segment {segment} missing after reopen"))
-            })?;
+            let disk = self
+                .segments
+                .get_mut(idx)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| {
+                    StorageError::Corrupt(format!("segment {segment} missing after reopen"))
+                })?;
             write_all_disk(disk.as_mut(), page.as_bytes(), offset)?;
         }
         if advice != CacheAdvice::Normal {
@@ -801,7 +822,10 @@ impl RelationFile {
     /// pages.
     pub fn nblocks(&self) -> Result<u64, StorageError> {
         let mut end = 0u64;
-        for (&segment, disk) in &self.segments {
+        for (segment, disk) in self.segments.iter().enumerate() {
+            let Some(disk) = disk.as_ref() else {
+                continue;
+            };
             let length = disk.size()?;
             if length == 0 {
                 continue;
@@ -812,7 +836,7 @@ impl RelationFile {
                 )));
             }
             let blocks = length / PAGE_SIZE as u64;
-            end = end.max(u64::from(segment) * u64::from(RELSEG_SIZE) + blocks);
+            end = end.max((segment as u64) * u64::from(RELSEG_SIZE) + blocks);
         }
         Ok(end)
     }
@@ -823,7 +847,7 @@ impl RelationFile {
     ///
     /// Returns [`StorageError::Io`] when a sync fails.
     pub fn fsync(&mut self) -> Result<(), StorageError> {
-        for disk in self.segments.values_mut() {
+        for disk in self.segments.iter_mut().flatten() {
             disk.sync()?;
         }
         Ok(())
@@ -841,7 +865,7 @@ impl RelationFile {
     ///
     /// Returns [`StorageError::Io`] when a sync fails.
     pub fn fdatasync(&mut self) -> Result<(), StorageError> {
-        for disk in self.segments.values_mut() {
+        for disk in self.segments.iter_mut().flatten() {
             disk.datasync()?;
         }
         Ok(())
@@ -1098,7 +1122,12 @@ impl MappedRelation {
             .mappings
             .get(&segment)
             .map_or(0, |mapping| mapping.len() as u64);
-        let file_len = match self.relation.segments.get_mut(&segment) {
+        let file_len = match self
+            .relation
+            .segments
+            .get_mut(segment as usize)
+            .and_then(Option::as_mut)
+        {
             Some(disk) => disk.size()?,
             None => 0,
         };
@@ -1112,7 +1141,8 @@ impl MappedRelation {
                 let file_len = usize::try_from(file_len).unwrap_or(usize::MAX);
                 self.relation
                     .segments
-                    .get(&segment)
+                    .get(segment as usize)
+                    .and_then(|disk| disk.as_ref())
                     .and_then(|disk| disk.raw_fd())
                     .and_then(|fd| rusty_sys::Mmap::map(fd, file_len, 0, false).ok())
             };
