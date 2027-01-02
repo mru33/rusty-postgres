@@ -108,7 +108,7 @@ python3 scripts/perf_compare.py --mode both --rows 200 --point-selects 50 \
 docker rm -f rp-pg16
 ```
 
-Latest reference runs (2027-01-02, same host/harness, ephemeral Docker `postgres:16-alpine`, 200 rows / 50 point selects, **release** rusty build at `181432a`, two consecutive runs):
+Latest reference runs (2027-01-02, same host/harness, ephemeral Docker `postgres:16-alpine`, 200 rows / 50 point selects, **release** rusty build at `388f5fd`, two consecutive runs):
 
 | Workload | PostgreSQL (docker, 16-alpine) | rusty-postgres (release) | Gap |
 |---|---:|---:|---:|
