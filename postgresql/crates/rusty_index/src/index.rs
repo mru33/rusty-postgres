@@ -1327,6 +1327,65 @@ impl<C: KeyComparator> BTreeIndex<C> {
         Ok(true)
     }
 
+    /// Removes each `(key, tid)` entry and returns the number removed.
+    ///
+    /// The final index state is identical to calling [`delete`](Self::delete)
+    /// once per entry, but the meta page is written and the full-index WAL
+    /// snapshot is logged only once for the whole batch instead of once per
+    /// entry, which is the dominant cost of per-row index removal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::KeyTooLarge`] for an oversized key and
+    /// [`IndexError::Corrupt`] / [`IndexError::Storage`] on page or I/O
+    /// errors.
+    /// Removes each `(key, tid)` entry and returns the number removed.
+    ///
+    /// The final index state is identical to calling [`delete`](Self::delete)
+    /// once per entry, but the meta page is written and the full-index WAL
+    /// snapshot is logged only once for the whole batch instead of once per
+    /// entry, which is the dominant cost of per-row index removal. All page
+    /// traffic of the batch runs through a write-back cache so each touched
+    /// page reaches the file once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::KeyTooLarge`] for an oversized key and
+    /// [`IndexError::Corrupt`] / [`IndexError::Storage`] on page or I/O
+    /// errors.
+    pub fn delete_batch(&mut self, entries: &[(Vec<u8>, Tid)]) -> Result<u64, IndexError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        for (key, _) in entries {
+            Self::check_key(key)?;
+        }
+        self.store.begin_batch();
+        let inner = self.delete_batch_entries(entries);
+        // Always flush first: pages rewritten before an error must reach the
+        // file, matching the per-entry path where each write was immediate.
+        let flush = self.store.end_batch();
+        let removed = inner?;
+        flush?;
+        if removed > 0 {
+            self.collapse_root_links()?;
+            write_meta(&mut self.store, &self.meta)?;
+            self.log_snapshot(BTreeWalOp::Delete)?;
+        }
+        Ok(removed)
+    }
+
+    fn delete_batch_entries(&mut self, entries: &[(Vec<u8>, Tid)]) -> Result<u64, IndexError> {
+        let mut removed = 0u64;
+        for (key, tid) in entries {
+            let outcome = self.delete_at(self.meta.root, key, *tid)?;
+            if outcome.deleted {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     /// Removes every entry whose tuple identifier is in `dead_tids`.
     ///
     /// Dead entries are deleted from leaf posting lists, empty postings and

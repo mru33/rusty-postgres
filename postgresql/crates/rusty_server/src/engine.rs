@@ -3616,6 +3616,95 @@ impl IndexStorage {
         self.delete(key, anchored_tid)
     }
 
+    /// Removes the anchored entries for a group of rows with a single
+    /// backing-index batch call.
+    ///
+    /// Each item resolves its tuple identifier exactly like
+    /// [`delete_anchored`](Self::delete_anchored): redirect-chain candidates
+    /// are probed first and `fallback_tid` is used when no anchored entry
+    /// matches. All identifiers are resolved before any in-memory row is
+    /// tombstoned (the probes only read `rows`/`tid_pos`), the persistent
+    /// index is then updated through one batch (one meta write and one WAL
+    /// snapshot for the whole group), and the in-memory lookup structures
+    /// are maintained per item afterwards.
+    fn delete_anchored_batch(
+        &mut self,
+        items: &[(&[Datum], Vec<u64>, u64)],
+    ) -> Result<(), DbError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut anchored_tids: Vec<u64> = Vec::with_capacity(items.len());
+        for (key, candidates, fallback) in items {
+            let mut anchored_tid = *fallback;
+            for candidate in candidates {
+                if let Some(position) = self.tid_pos.get(candidate).copied() {
+                    if self
+                        .rows
+                        .get(position)
+                        .and_then(|slot| slot.as_ref())
+                        .is_some_and(|row| row.key == *key)
+                    {
+                        anchored_tid = *candidate;
+                        break;
+                    }
+                }
+            }
+            anchored_tids.push(anchored_tid);
+        }
+
+        let key_bytes: Vec<Vec<u8>> = items
+            .iter()
+            .map(|(key, _, _)| Self::key_bytes(key))
+            .collect();
+
+        match &mut self.backing {
+            IndexBacking::BTree(btree) => {
+                let batch: Vec<(Vec<u8>, rusty_index::Tid)> = key_bytes
+                    .iter()
+                    .zip(&anchored_tids)
+                    .map(|(bytes, tid)| (bytes.clone(), rusty_index::Tid::new(*tid)))
+                    .collect();
+                btree.delete_batch(&batch).map_err(index_error)?;
+            }
+            IndexBacking::Brin(_) => {}
+            IndexBacking::Gin { index, kinds } => {
+                // GIN posting-list maintenance has no batch API yet; keep the
+                // exact per-entry path so behavior stays identical.
+                for ((key, _, _), tid) in items.iter().zip(&anchored_tids) {
+                    for (column, kind) in kinds.iter().enumerate() {
+                        let value = key.get(column).unwrap_or(&Datum::Null);
+                        for entry_key in crate::gin_support::index_keys(*kind, column, value) {
+                            index
+                                .delete(&entry_key, rusty_index::Tid::new(*tid))
+                                .map_err(index_error)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (index, (key, _, _)) in items.iter().enumerate() {
+            let tid = anchored_tids[index];
+            self.remove_row_entry(key, tid);
+            let mut remove_key = false;
+            if let Some(entries) = self.eq_lookup.get_mut(&key_bytes[index]) {
+                if let Some(position) = entries
+                    .iter()
+                    .position(|(entry_tid, _)| *entry_tid == tid)
+                {
+                    entries.swap_remove(position);
+                }
+                remove_key = entries.is_empty();
+            }
+            if remove_key {
+                self.eq_lookup.remove(&key_bytes[index]);
+            }
+            self.tid_xmin.remove(&tid);
+        }
+        Ok(())
+    }
+
     /// Returns candidate tuple identifiers from the GIN posting lists.
     ///
     /// Returns `None` when the range carries no GIN-searchable condition or
@@ -27050,10 +27139,14 @@ impl EngineInner {
                         break;
                     }
                 }
-                for (i, (raw_tid, row)) in chunk.iter().enumerate() {
-                    let tid = tids[i];
-                    // Use pre-computed index data
-                    if !index_oids.is_empty() {
+                // Collect the chunk's index removals per index and apply them
+                // as one batch: one meta write and one full-index WAL snapshot
+                // per chunk instead of one per row.
+                if !index_oids.is_empty() {
+                    let mut collectors: Vec<Vec<(&[Datum], Vec<u64>, u64)>> =
+                        index_oids.iter().map(|_| Vec::new()).collect();
+                    for (i, (raw_tid, _row)) in chunk.iter().enumerate() {
+                        let tid = tids[i];
                         let heap_anchors: Vec<u64> = {
                             let Some(TableStorage::Heap(table)) = store.relations.get_mut(&rel_oid_u32) else {
                                 failure = Some(wrong_storage());
@@ -27069,16 +27162,26 @@ impl EngineInner {
                         };
                         let keys = &chunk_index_keys[i];
                         let matches = &chunk_index_matches[i];
-                        for (j, &index_oid) in index_oids.iter().enumerate() {
+                        for j in 0..index_oids.len() {
                             if !matches[j] {
                                 continue;
                             }
-                            if let Some(index) = store.indexes.get_mut(&index_oid) {
-                                let key = &keys[j];
-                                index.delete_anchored(key, &heap_anchors, *raw_tid)?;
-                            }
+                            collectors[j].push((&keys[j], heap_anchors.clone(), *raw_tid));
                         }
                     }
+                    if failure.is_some() {
+                        break;
+                    }
+                    for (j, &index_oid) in index_oids.iter().enumerate() {
+                        if collectors[j].is_empty() {
+                            continue;
+                        }
+                        if let Some(index) = store.indexes.get_mut(&index_oid) {
+                            index.delete_anchored_batch(&collectors[j])?;
+                        }
+                    }
+                }
+                for (raw_tid, row) in chunk.iter() {
                     if track_undo {
                         store.undo.borrow_mut().record(
                             xid_u32,

@@ -4,7 +4,14 @@
 //! read is validated (structural header checks plus a checksum), and every
 //! write refreshes the page checksum, so a torn or tampered page is always
 //! reported instead of being interpreted.
+//!
+//! A short-lived write-back cache can be opened with [`Store::begin_batch`]:
+//! while it is active, reads are served from memory and writes are held until
+//! [`Store::end_batch`] flushes them. The cache only ever spans a single
+//! synchronous batch call (which always flushes before returning), so no other
+//! reader of the relation file can observe stale pages.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use rusty_storage::{Page, RelationFile};
@@ -15,6 +22,8 @@ use crate::IndexError;
 pub(crate) struct Store {
     pub(crate) file: RelationFile,
     pub(crate) next_block: u32,
+    /// Pages rewritten during an active batch, held until [`Store::end_batch`].
+    batch: Option<HashMap<u32, Page>>,
 }
 
 impl Store {
@@ -23,6 +32,7 @@ impl Store {
         Ok(Self {
             file: RelationFile::create(path)?,
             next_block: 0,
+            batch: None,
         })
     }
 
@@ -35,7 +45,39 @@ impl Store {
         }
         let next_block = u32::try_from(blocks)
             .map_err(|_| IndexError::Corrupt("index relation is too large".into()))?;
-        Ok(Self { file, next_block })
+        Ok(Self {
+            file,
+            next_block,
+            batch: None,
+        })
+    }
+
+    /// Opens the write-back cache for one batch of operations.
+    ///
+    /// While open, [`Store::read`] serves pages from the cache and
+    /// [`Store::write`] holds them in memory; [`Store::end_batch`] must be
+    /// called to flush. Must not be called while another batch is active.
+    pub(crate) fn begin_batch(&mut self) {
+        debug_assert!(
+            self.batch.is_none(),
+            "begin_batch called while a batch is already open"
+        );
+        self.batch = Some(HashMap::new());
+    }
+
+    /// Closes the batch cache, writing every held page to the relation file.
+    ///
+    /// A missing cache (no open batch) is a no-op. Checksums are refreshed
+    /// here, once per page, instead of once per write.
+    pub(crate) fn end_batch(&mut self) -> Result<(), IndexError> {
+        let Some(batch) = self.batch.take() else {
+            return Ok(());
+        };
+        for (block, mut page) in batch {
+            page.update_checksum();
+            self.file.write_block(block, &page)?;
+        }
+        Ok(())
     }
 
     /// Returns the number of blocks currently in the relation.
@@ -54,12 +96,21 @@ impl Store {
     }
 
     /// Reads and validates the page at `block`.
+    ///
+    /// While a batch is open, a cached copy is returned without re-validating:
+    /// it was either validated on its way into the cache or produced by this
+    /// process's own page-building code.
     pub(crate) fn read(&mut self, block: u32) -> Result<Page, IndexError> {
         if block >= self.next_block {
             return Err(IndexError::Corrupt(format!(
                 "block {block} is outside the {}-block relation",
                 self.next_block
             )));
+        }
+        if let Some(batch) = &self.batch {
+            if let Some(page) = batch.get(&block) {
+                return Ok(page.clone());
+            }
         }
         let mut page = Page::new();
         self.file.read_block(block, &mut page)?;
@@ -74,12 +125,19 @@ impl Store {
     }
 
     /// Checksums and writes `page` to `block`.
+    ///
+    /// While a batch is open the page is only held in memory; the checksum is
+    /// applied by [`Store::end_batch`] when the page reaches the file.
     pub(crate) fn write(&mut self, block: u32, page: &mut Page) -> Result<(), IndexError> {
         if block >= self.next_block {
             return Err(IndexError::Corrupt(format!(
                 "cannot write block {block} outside the {}-block relation",
                 self.next_block
             )));
+        }
+        if let Some(batch) = &mut self.batch {
+            batch.insert(block, page.clone());
+            return Ok(());
         }
         page.update_checksum();
         self.file.write_block(block, page)?;
