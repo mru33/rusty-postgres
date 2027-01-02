@@ -912,7 +912,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
                     high_key: last_posting_separator(&postings),
                 });
             }
-            return self.split_leaf(block, &header, postings);
+            return self.split_leaf(block, &header, postings, items);
         }
 
         let mut postings = layout::read_leaf_postings(&page)?;
@@ -962,7 +962,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
                 high_key: last_posting_separator(&postings),
             })
         } else {
-            self.split_leaf(block, &header, postings)
+            self.split_leaf(block, &header, postings, items)
         }
     }
 
@@ -971,20 +971,11 @@ impl<C: KeyComparator> BTreeIndex<C> {
         block: u32,
         header: &PageHeader,
         postings: Vec<LeafPosting>,
+        items: Vec<Vec<u8>>,
     ) -> Result<InsertOutcome, IndexError> {
-        let costs: Vec<usize> = postings
-            .iter()
-            .map(|posting| {
-                layout::item_cost(
-                    layout::encode_leaf_posting_with(
-                        &posting.key,
-                        &posting.tids,
-                        &posting.payloads,
-                    )
-                    .len(),
-                )
-            })
-            .collect();
+        // Costs come from the already-encoded page items instead of
+        // re-encoding every posting a second time for the split decision.
+        let costs: Vec<usize> = items.iter().map(|item| layout::item_cost(item.len())).collect();
         let split = choose_split(&costs)?;
         let (left, right) = postings.split_at(split);
         let left_high = last_posting_separator(left);
@@ -1004,8 +995,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
         }
         let right_block = self.alloc_block()?;
 
-        let left_items = encode_postings(left);
-        let right_items = encode_postings(right);
+        let (left_items, right_items) = items.split_at(split);
 
         let left_header = PageHeader {
             kind: PageKind::Leaf,
@@ -1102,7 +1092,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
                 high_key: last_internal_separator(&entries),
             })
         } else {
-            self.split_internal(block, &header, entries, inserted)
+            self.split_internal(block, &header, entries, items, inserted)
         }
     }
 
@@ -1111,26 +1101,19 @@ impl<C: KeyComparator> BTreeIndex<C> {
         block: u32,
         header: &PageHeader,
         entries: Vec<InternalEntry>,
+        items: Vec<Vec<u8>>,
         inserted: bool,
     ) -> Result<InsertOutcome, IndexError> {
-        let costs: Vec<usize> = entries
-            .iter()
-            .map(|entry| layout::item_cost(layout::encode_internal(entry.child, &entry.high).len()))
-            .collect();
+        // Costs come from the already-encoded page items instead of
+        // re-encoding every entry a second time for the split decision.
+        let costs: Vec<usize> = items.iter().map(|item| layout::item_cost(item.len())).collect();
         let split = choose_split(&costs)?;
         let (left, right) = entries.split_at(split);
         let left_high = last_internal_separator(left);
         let right_high = last_internal_separator(right);
         let right_block = self.alloc_block()?;
 
-        let left_items: Vec<Vec<u8>> = left
-            .iter()
-            .map(|entry| layout::encode_internal(entry.child, &entry.high))
-            .collect();
-        let right_items: Vec<Vec<u8>> = right
-            .iter()
-            .map(|entry| layout::encode_internal(entry.child, &entry.high))
-            .collect();
+        let (left_items, right_items) = items.split_at(split);
 
         let left_header = PageHeader {
             kind: PageKind::Internal,
