@@ -108,18 +108,18 @@ python3 scripts/perf_compare.py --mode both --rows 200 --point-selects 50 \
 docker rm -f rp-pg16
 ```
 
-Latest reference run (2027-01-02, same host/harness, ephemeral Docker `postgres:16-alpine`, 200 rows / 50 point selects, **release** rusty build at `ef50bb8`):
+Latest reference runs (2027-01-02, same host/harness, ephemeral Docker `postgres:16-alpine`, 200 rows / 50 point selects, **release** rusty build at `181432a`, two consecutive runs):
 
 | Workload | PostgreSQL (docker, 16-alpine) | rusty-postgres (release) | Gap |
 |---|---:|---:|---:|
-| Insert batch (200 rows) | 4.16 ms (48,107 rows/s) | 15.60 ms (12,818 rows/s) | rusty 3.75x slower |
-| Point selects by PK (50) | 1.03 ms avg (975 q/s) | 0.84 ms avg (1,184 q/s) | rusty 0.82x faster |
-| Seq scan aggregate (200 rows) | 0.78 ms avg (1,276.1 q/s) | 2.14 ms avg (467.4 q/s) | rusty 2.73x slower |
-| Join aggregate (200 rows) | 1.21 ms avg (825.3 q/s) | 3.39 ms avg (295.1 q/s) | rusty 2.80x slower |
-| Update (PK range) | 3.05 ms avg (327.6 q/s) | 7.78 ms avg (128.6 q/s) | rusty 2.55x slower |
-| Delete (200 rows) | 2.30 ms (86,888 rows/s) | 19.17 ms (10,434 rows/s) | rusty 8.33x slower |
+| Insert batch (200 rows) | 2.78 ms (72,037 rows/s) | 2.95 ms (67,825 rows/s) | rusty 1.06x slower |
+| Point selects by PK (50) | 0.40 ms avg (2,485 q/s) | 0.37 ms avg (2,670 q/s) | rusty 0.93x faster |
+| Seq scan aggregate (200 rows) | 0.38 ms avg (2,664.8 q/s) | 0.75 ms avg (1,331.4 q/s) | rusty 2.00x slower |
+| Join aggregate (200 rows) | 0.57 ms avg (1,764.3 q/s) | 0.70 ms avg (1,424.2 q/s) | rusty 1.24x slower |
+| Update (PK range) | 1.33 ms avg (752.9 q/s) | 3.01 ms avg (332.4 q/s) | rusty 2.26x slower |
+| Delete (200 rows) | 1.37 ms (146,045 rows/s) | 12.74 ms (15,695 rows/s) | rusty 9.31x slower |
 
-The host was under load during this run (both engines slower than prior quiet runs), so absolute latencies are inflated; ratios are the comparable signal. Prior quiet runs showed point ~1.0-1.3x, aggregate ~1.6-2.7x, join ~1.4-1.8x, update ~1.5-2.5x, insert ~3-6x, delete ~7-14x.
+The immediately preceding run on the same binary measured insert 1.62x, point 0.96x, seq 1.88x, join 2.04x, update 1.90x, delete 8.27x; host load varies between consecutive runs, so read the ratios as ranges (insert ~1.1-1.6x, point ~0.9-1.0x, seq ~1.9-2.0x, join ~1.2-2.0x, update ~1.9-2.3x, delete ~8-9x). Compared with earlier sessions (insert ~3-6x, delete ~7-14x slower), insert is now near parity and point selects are at or slightly better than PostgreSQL.
 
 The read/aggregate improvement came from:
 
@@ -134,7 +134,7 @@ The read/aggregate improvement came from:
 - Executor grouped/DISTINCT/FILTER aggregate work: reused key/argument scratch buffers, borrowed column vectors, a cached scalar fast call for exact-signature functions and move-based output batching (the `count(*) FILTER (...)` micro-case improved ~12x).
 - Order-preserving near-linear index entry deletion (reverse TID map + tombstones + amortized compaction) replacing the previous linear-search/shift removal.
 
-Remaining gaps are concentrated in delete/insert throughput, which at 200 rows is dominated by per-row heap/B-tree page and WAL work rather than the in-memory index map, plus the general planner/executor fixed cost for shapes without a fast path. Debug builds remain substantially slower than release; use the release profile for performance measurements.
+Remaining gaps are concentrated in delete throughput (rusty ~8-9x slower at 200 rows), which is dominated by per-row heap/B-tree page and WAL work rather than the in-memory index map, plus seq/join aggregate and update paths at ~1.2-2.3x, and the general planner/executor fixed cost for shapes without a fast path. Debug builds remain substantially slower than release; use the release profile for performance measurements.
 
 ## What is implemented
 
