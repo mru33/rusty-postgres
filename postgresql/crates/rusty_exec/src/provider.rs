@@ -143,6 +143,17 @@ pub trait TableProvider {
     /// Returns [`ExecError`] when the scan cannot be started.
     fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError>;
 
+    /// Returns whether every scan batch contains all schema columns, in order,
+    /// converted according to their declared types.
+    ///
+    /// Providers may opt in when their batches are built with
+    /// [`Batch::from_rows`] or an equivalent conversion. The default retains
+    /// all columns so an unrecognized provider's conversion errors cannot be
+    /// hidden by projection.
+    fn guarantees_typed_batches(&self) -> bool {
+        false
+    }
+
     /// Computes simple scalar aggregates ([`ScanAggregate`]) directly over the
     /// sequential scan, returning one finalized datum per request.
     ///
@@ -406,6 +417,10 @@ impl TableCursor for InMemoryCursor {
 impl TableProvider for InMemoryTable {
     fn schema(&self) -> Vec<PlanColumn> {
         self.inner.borrow().schema.clone()
+    }
+
+    fn guarantees_typed_batches(&self) -> bool {
+        true
     }
 
     fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError> {

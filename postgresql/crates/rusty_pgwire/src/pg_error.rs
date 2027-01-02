@@ -191,6 +191,8 @@ pub mod sqlstate {
     pub const PROTOCOL_VIOLATION: &str = "08P01";
     /// Invalid text representation (`22P02`).
     pub const INVALID_TEXT_REPRESENTATION: &str = "22P02";
+    /// Invalid parameter value (`22023`).
+    pub const INVALID_PARAMETER_VALUE: &str = "22023";
     /// Division by zero (`22012`).
     pub const DIVISION_BY_ZERO: &str = "22012";
     /// Numeric value out of range (`22003`).
@@ -272,7 +274,7 @@ mod tests {
         let encoded = PgError::new(sqlstate::SYNTAX_ERROR, "boom").encode();
         assert_eq!(
             encoded,
-            b"E\x00\x00\x00\x19SERROR\x00C42601\x00Mboom\x00\x00".to_vec()
+            b"E\x00\x00\x00\x20SERROR\x00VERROR\x00C42601\x00Mboom\x00\x00".to_vec()
         );
     }
 }

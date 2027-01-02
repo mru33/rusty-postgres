@@ -27,7 +27,7 @@ use crate::index::Tid;
 use crate::memory::{MemoryAccount, row_width};
 use crate::operators::scan::WorkStealingQueue;
 use crate::subquery::Runtime;
-use crate::vector::Batch;
+use crate::vector::{Batch, Vector};
 
 /// Which syntactic side a join preserves for outer joins.
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +74,52 @@ enum JoinIndex {
     Multi(HashMap<Vec<HashKey>, Vec<usize>>),
 }
 
+enum ProbeKey {
+    Column(usize),
+    Computed(Vector),
+}
+
+struct PendingProbe {
+    batch: Batch,
+    keys: Vec<ProbeKey>,
+    row: usize,
+    match_offset: usize,
+}
+
+impl PendingProbe {
+    fn new(batch: Batch, pairs: &[(CompiledExpr, CompiledExpr)]) -> Result<Self, ExecError> {
+        let keys = pairs
+            .iter()
+            .map(|(probe, _)| {
+                if let Some(index) = probe.column_index() {
+                    if batch.column(index).is_none() {
+                        return Err(ExecError::InvalidBatch(format!(
+                            "expression references column {index} but the batch has {} columns",
+                            batch.width()
+                        )));
+                    }
+                    Ok(ProbeKey::Column(index))
+                } else {
+                    probe.eval(&batch).map(ProbeKey::Computed)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            batch,
+            keys,
+            row: 0,
+            match_offset: 0,
+        })
+    }
+
+    fn key(&self, index: usize) -> &Vector {
+        match &self.keys[index] {
+            ProbeKey::Column(column) => self.batch.column(*column).expect("validated column"),
+            ProbeKey::Computed(vector) => vector,
+        }
+    }
+}
+
 impl JoinIndex {
     fn new(width: usize) -> Self {
         if width == 1 {
@@ -110,6 +156,9 @@ struct HashJoinNode {
     build_cursor: usize,
     output: Vec<Vec<Datum>>,
     output_tids: Vec<Tid>,
+    /// Consumed rows remain empty until the buffered output has been drained.
+    output_position: usize,
+    pending_probe: Option<PendingProbe>,
     memory: MemoryAccount,
     batch_size: usize,
     build_width: usize,
@@ -186,6 +235,10 @@ impl HashJoinNode {
 
     /// Joins one probe batch, appending result rows to the output buffer.
     fn process_probe_batch(&mut self, batch: Batch) -> Result<(), ExecError> {
+        if self.join_filter.is_none() {
+            self.pending_probe = Some(PendingProbe::new(batch, &self.hash_pairs)?);
+            return Ok(());
+        }
         let key_vectors = self
             .hash_pairs
             .iter()
@@ -205,123 +258,6 @@ impl HashJoinNode {
         let mut key_scratch: Vec<HashKey> = Vec::with_capacity(key_vectors.len());
         let single_key = key_vectors.len() == 1;
 
-        // Fast path: no join filter. Avoid materializing candidate batches and
-        // emit matches directly.
-        if self.join_filter.is_none() {
-            if matches!(self.join_type, JoinType::Semi | JoinType::Anti) {
-                let anti = self.join_type == JoinType::Anti;
-                if anti && self.null_aware && self.build_has_null_key {
-                    return Ok(());
-                }
-                for row in 0..batch.len() {
-                    let (is_null, has_match) = if single_key {
-                        let key = HashKey::from_vector(&key_vectors[0], row);
-                        if matches!(key, HashKey::Null) {
-                            (true, false)
-                        } else {
-                            let matched = match &self.hash {
-                                JoinIndex::Single(map) => map.get(&key).is_some_and(|m| !m.is_empty()),
-                                JoinIndex::Multi(map) => map.get(std::slice::from_ref(&key)).is_some_and(|m| !m.is_empty()),
-                            };
-                            (false, matched)
-                        }
-                    } else {
-                        key_scratch.clear();
-                        key_scratch.extend(key_vectors.iter().map(|vector| HashKey::from_vector(vector, row)));
-                        if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
-                            (true, false)
-                        } else {
-                            let matched = match &self.hash {
-                                JoinIndex::Multi(map) => map.get(key_scratch.as_slice()).is_some_and(|m| !m.is_empty()),
-                                JoinIndex::Single(_) => false,
-                            };
-                            (false, matched)
-                        }
-                    };
-                    if is_null {
-                        continue;
-                    }
-                    let keep = if anti { !has_match } else { has_match };
-                    if keep {
-                        self.output.push(batch.row(row).unwrap_or_default());
-                        self.output_tids.push(batch.tid(row).unwrap_or(Tid::INVALID));
-                    }
-                }
-                return Ok(());
-            }
-
-            for row in 0..batch.len() {
-                let matches_slice: Option<&[usize]> = if single_key {
-                    let key = HashKey::from_vector(&key_vectors[0], row);
-                    if matches!(key, HashKey::Null) {
-                        None
-                    } else {
-                        match &self.hash {
-                            JoinIndex::Single(map) => map.get(&key).map(Vec::as_slice),
-                            JoinIndex::Multi(map) => map.get(std::slice::from_ref(&key)).map(Vec::as_slice),
-                        }
-                    }
-                } else {
-                    key_scratch.clear();
-                    key_scratch.extend(key_vectors.iter().map(|vector| HashKey::from_vector(vector, row)));
-                    if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
-                        None
-                    } else {
-                        match &self.hash {
-                            JoinIndex::Multi(map) => map.get(key_scratch.as_slice()).map(Vec::as_slice),
-                            JoinIndex::Single(_) => None,
-                        }
-                    }
-                };
-                let Some(matches) = matches_slice else {
-                    let is_null = if single_key {
-                        matches!(HashKey::from_vector(&key_vectors[0], row), HashKey::Null)
-                    } else {
-                        key_scratch.iter().any(|key| matches!(key, HashKey::Null))
-                    };
-                    if preserve_probe && (is_null || matches_slice.is_none()) {
-                        let probe_row = batch.row(row).unwrap_or_default();
-                        self.output.push(self.probe_only(probe_row));
-                        self.output_tids.push(batch.tid(row).unwrap_or(Tid::INVALID));
-                    }
-                    continue;
-                };
-                let probe_row = batch.row(row).unwrap_or_default();
-                let probe_tid = batch.tid(row).unwrap_or(Tid::INVALID);
-                let mut matched_any = false;
-                for &index in matches {
-                    matched_any = true;
-                    if preserve_build {
-                        self.matched_build[index] = true;
-                    }
-                    let build_tid = self.build_tids.get(index).copied().unwrap_or(Tid::INVALID);
-                    let combined = if self.build_first {
-                        let mut combined = self.build_rows[index].clone();
-                        combined.extend(probe_row.iter().cloned());
-                        combined
-                    } else {
-                        let mut combined = probe_row.clone();
-                        combined.extend(self.build_rows[index].iter().cloned());
-                        combined
-                    };
-                    let tid = if self.build_first {
-                        if build_tid != Tid::INVALID { build_tid } else { probe_tid }
-                    } else if probe_tid != Tid::INVALID {
-                        probe_tid
-                    } else {
-                        build_tid
-                    };
-                    self.output.push(combined);
-                    self.output_tids.push(tid);
-                }
-                if !matched_any && preserve_probe {
-                    self.output.push(self.probe_only(probe_row));
-                    self.output_tids.push(probe_tid);
-                }
-            }
-            return Ok(());
-        }
-
         let mut candidates: Vec<Vec<Datum>> = Vec::new();
         let mut candidate_tids: Vec<Tid> = Vec::new();
         let mut owner: Vec<usize> = Vec::new();
@@ -336,12 +272,18 @@ impl HashJoinNode {
                 } else {
                     match &self.hash {
                         JoinIndex::Single(map) => map.get(&key).map(Vec::as_slice),
-                        JoinIndex::Multi(map) => map.get(std::slice::from_ref(&key)).map(Vec::as_slice),
+                        JoinIndex::Multi(map) => {
+                            map.get(std::slice::from_ref(&key)).map(Vec::as_slice)
+                        }
                     }
                 }
             } else {
                 key_scratch.clear();
-                key_scratch.extend(key_vectors.iter().map(|vector| HashKey::from_vector(vector, row)));
+                key_scratch.extend(
+                    key_vectors
+                        .iter()
+                        .map(|vector| HashKey::from_vector(vector, row)),
+                );
                 if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
                     probe_has_null_key[row] = true;
                     None
@@ -450,6 +392,118 @@ impl HashJoinNode {
         Ok(())
     }
 
+    fn fill_probe_output(&mut self, pending: &mut PendingProbe) {
+        let (probe_is_left, preservation) = self.sides();
+        let preserve_build = if probe_is_left {
+            preservation.right
+        } else {
+            preservation.left
+        };
+        let preserve_probe = if probe_is_left {
+            preservation.left
+        } else {
+            preservation.right
+        };
+        let semi_or_anti = matches!(self.join_type, JoinType::Semi | JoinType::Anti);
+        let anti = self.join_type == JoinType::Anti;
+        if anti && self.null_aware && self.build_has_null_key {
+            pending.row = pending.batch.len();
+            return;
+        }
+        let mut key_scratch = Vec::with_capacity(pending.keys.len());
+        while pending.row < pending.batch.len() && self.output.len() < self.batch_size {
+            let row = pending.row;
+            let (is_null, matches) = if pending.keys.len() == 1 {
+                let key = HashKey::from_vector(pending.key(0), row);
+                if matches!(key, HashKey::Null) {
+                    (true, None)
+                } else {
+                    let matches = match &self.hash {
+                        JoinIndex::Single(map) => map.get(&key).map(Vec::as_slice),
+                        JoinIndex::Multi(map) => {
+                            map.get(std::slice::from_ref(&key)).map(Vec::as_slice)
+                        }
+                    };
+                    (false, matches)
+                }
+            } else {
+                key_scratch.clear();
+                key_scratch.extend(
+                    (0..pending.keys.len())
+                        .map(|index| HashKey::from_vector(pending.key(index), row)),
+                );
+                if key_scratch.iter().any(|key| matches!(key, HashKey::Null)) {
+                    (true, None)
+                } else {
+                    let matches = match &self.hash {
+                        JoinIndex::Multi(map) => map.get(key_scratch.as_slice()).map(Vec::as_slice),
+                        JoinIndex::Single(_) => None,
+                    };
+                    (false, matches)
+                }
+            };
+            if semi_or_anti {
+                let has_match = matches.is_some_and(|matches| !matches.is_empty());
+                if !is_null && (if anti { !has_match } else { has_match }) {
+                    self.output.push(pending.batch.row(row).unwrap_or_default());
+                    self.output_tids
+                        .push(pending.batch.tid(row).unwrap_or(Tid::INVALID));
+                }
+                pending.row += 1;
+                continue;
+            }
+            let Some(matches) = matches.filter(|matches| !matches.is_empty()) else {
+                if preserve_probe {
+                    let probe_row = pending.batch.row(row).unwrap_or_default();
+                    self.output.push(self.probe_only(probe_row));
+                    self.output_tids
+                        .push(pending.batch.tid(row).unwrap_or(Tid::INVALID));
+                }
+                pending.row += 1;
+                continue;
+            };
+            let probe_row = pending.batch.row(row).unwrap_or_default();
+            let probe_tid = pending.batch.tid(row).unwrap_or(Tid::INVALID);
+            let end = pending
+                .match_offset
+                .saturating_add(self.batch_size - self.output.len())
+                .min(matches.len());
+            for &index in &matches[pending.match_offset..end] {
+                if preserve_build {
+                    self.matched_build[index] = true;
+                }
+                let build_tid = self.build_tids.get(index).copied().unwrap_or(Tid::INVALID);
+                let combined = if self.build_first {
+                    let mut combined = self.build_rows[index].clone();
+                    combined.extend(probe_row.iter().cloned());
+                    combined
+                } else {
+                    let mut combined = probe_row.clone();
+                    combined.extend(self.build_rows[index].iter().cloned());
+                    combined
+                };
+                let tid = if self.build_first {
+                    if build_tid != Tid::INVALID {
+                        build_tid
+                    } else {
+                        probe_tid
+                    }
+                } else if probe_tid != Tid::INVALID {
+                    probe_tid
+                } else {
+                    build_tid
+                };
+                self.output.push(combined);
+                self.output_tids.push(tid);
+            }
+            pending.match_offset = end;
+            if end == matches.len() {
+                pending.row += 1;
+                pending.match_offset = 0;
+            }
+        }
+    }
+
     /// Builds a probe row with the build side null-extended.
     fn probe_only(&self, probe_row: Vec<Datum>) -> Vec<Datum> {
         if self.build_first {
@@ -485,16 +539,34 @@ impl ExecNode for HashJoinNode {
     fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
         loop {
             if !self.output.is_empty() {
-                let take = self.batch_size.min(self.output.len());
-                let rows: Vec<Vec<Datum>> = self.output.drain(..take).collect();
-                let tids: Vec<Tid> = self.output_tids.drain(..take).collect();
-                return Some(
-                    Batch::from_owned_rows(rows, &self.types).map(|b| b.with_tids(tids)),
-                );
+                let end = self
+                    .output_position
+                    .saturating_add(self.batch_size)
+                    .min(self.output.len());
+                let rows = self.output[self.output_position..end]
+                    .iter_mut()
+                    .map(std::mem::take)
+                    .collect();
+                let tids = self.output_tids[self.output_position..end].to_vec();
+                if end == self.output.len() {
+                    self.output.clear();
+                    self.output_tids.clear();
+                    self.output_position = 0;
+                } else {
+                    self.output_position = end;
+                }
+                return Some(Batch::from_owned_rows(rows, &self.types).map(|b| b.with_tids(tids)));
             }
             if !self.built {
                 if let Err(error) = self.build_side() {
                     return Some(Err(error));
+                }
+                continue;
+            }
+            if let Some(mut pending) = self.pending_probe.take() {
+                self.fill_probe_output(&mut pending);
+                if pending.row < pending.batch.len() {
+                    self.pending_probe = Some(pending);
                 }
                 continue;
             }
@@ -918,6 +990,8 @@ pub(crate) fn compile_hash(
         build_cursor: 0,
         output: Vec::new(),
         output_tids: Vec::new(),
+        output_position: 0,
+        pending_probe: None,
         memory: compiler.memory_account("hash join", compiler.work_mem()),
         batch_size: compiler.batch_size(),
         build_width,
@@ -1029,9 +1103,7 @@ impl ExecNode for NestedLoopNode {
                 let take = self.batch_size.min(self.output.len());
                 let rows: Vec<Vec<Datum>> = self.output.drain(..take).collect();
                 let tids: Vec<Tid> = self.output_tids.drain(..take).collect();
-                return Some(
-                    Batch::from_owned_rows(rows, &self.types).map(|b| b.with_tids(tids)),
-                );
+                return Some(Batch::from_owned_rows(rows, &self.types).map(|b| b.with_tids(tids)));
             }
             if self.right_rows.is_none() {
                 if let Err(error) = self.load_right() {
@@ -1301,4 +1373,86 @@ pub(crate) fn compile_nested_loop(
         batch_size: compiler.batch_size(),
         memory: compiler.memory_account("nested loop", compiler.work_mem()),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::{ExprCompiler, Layout};
+    use rusty_funcs::Registry;
+    use rusty_planner::query::Expr;
+    use rusty_types::oid::OID_INT4;
+    use std::rc::Rc;
+
+    struct EmptyNode;
+
+    impl ExecNode for EmptyNode {
+        fn schema(&self) -> &[PlanColumn] {
+            &[]
+        }
+
+        fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
+            None
+        }
+    }
+
+    #[test]
+    fn hash_join_buffers_only_one_output_batch_for_high_fanout() {
+        let rows = vec![vec![Datum::Int4(1)]; 200];
+        let probe = Batch::from_rows(&vec![vec![Datum::Int4(1)]; 10], &[OID_INT4]).unwrap();
+        let mut map = HashMap::new();
+        map.insert(HashKey::Int(1), (0..rows.len()).collect());
+        let layout = Layout::from_scan(1, &[PlanColumn::new("probe", OID_INT4)]);
+        let key = ExprCompiler::new(&layout, Rc::new(Registry::bootstrap()), &[])
+            .compile(&Expr::Var(Var {
+                varno: 1,
+                varattno: 1,
+                relation: "t".into(),
+                name: "probe".into(),
+                var_type: OID_INT4,
+                varlevelsup: 0,
+            }))
+            .unwrap();
+        let mut join = HashJoinNode {
+            schema: vec![
+                PlanColumn::new("build", OID_INT4),
+                PlanColumn::new("probe", OID_INT4),
+            ],
+            types: vec![OID_INT4, OID_INT4],
+            combined_types: vec![OID_INT4, OID_INT4],
+            build: Box::new(EmptyNode),
+            probe: Box::new(EmptyNode),
+            build_first: true,
+            join_type: JoinType::Inner,
+            null_aware: false,
+            hash_pairs: vec![(key.clone(), key)],
+            join_filter: None,
+            build_tids: vec![Tid::INVALID; rows.len()],
+            matched_build: vec![false; rows.len()],
+            build_rows: rows,
+            hash: JoinIndex::Single(map),
+            build_has_null_key: false,
+            built: true,
+            finished_probe: false,
+            build_cursor: 0,
+            output: Vec::new(),
+            output_tids: Vec::new(),
+            output_position: 0,
+            pending_probe: None,
+            memory: MemoryAccount::new("test join", None),
+            batch_size: 4,
+            build_width: 1,
+            probe_width: 1,
+        };
+        join.process_probe_batch(probe).unwrap();
+        assert!(join.output.is_empty());
+        for offset in [4, 8] {
+            let batch = join.next_batch().unwrap().unwrap();
+            assert_eq!(batch.len(), 4);
+            assert!(join.output.is_empty());
+            let pending = join.pending_probe.as_ref().unwrap();
+            assert_eq!(pending.row, 0);
+            assert_eq!(pending.match_offset, offset);
+        }
+    }
 }

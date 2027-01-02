@@ -276,6 +276,112 @@ fn comment_on_function_constraint_and_column() {
 }
 
 #[test]
+fn unicode_strings_in_non_expression_contexts() {
+    let sql = r"COMMENT ON TABLE t IS U&'caf#00E9 #D83D#DE00' UESCAPE '#'";
+    let Statement::Comment(comment) = parse_one(sql) else {
+        panic!("expected COMMENT");
+    };
+    assert_eq!(comment.comment.as_deref(), Some("café 😀"));
+    roundtrip(sql);
+
+    let sql = r"CREATE TYPE u_mood AS ENUM (U&'\006F\006B', U&'#D83D#DE00' UESCAPE '#')";
+    let Statement::CreateType(typ) = parse_one(sql) else {
+        panic!("expected CREATE TYPE");
+    };
+    assert_eq!(typ.labels, ["ok", "😀"]);
+    roundtrip(sql);
+
+    let sql = r"CREATE FUNCTION u_literal_func() RETURNS text LANGUAGE SQL AS U&'SELECT ''caf\00E9'''";
+    let Statement::CreateFunction(function) = parse_one(sql) else {
+        panic!("expected CREATE FUNCTION");
+    };
+    assert_eq!(function.body.as_deref(), Some("SELECT 'café'"));
+    roundtrip(sql);
+
+    let sql = r"COPY (SELECT 'x') TO STDOUT WITH (FORMAT csv, DELIMITER U&'\002c')";
+    let Statement::Copy(copy) = parse_one(sql) else {
+        panic!("expected COPY");
+    };
+    assert_eq!(
+        copy.options[1].value,
+        Some(CopyOptionValue::String(",".to_owned()))
+    );
+    roundtrip(sql);
+
+    for sql in [
+        r"SELECT DATE U&'2024-01-01'",
+        r"SELECT INTERVAL U&'\0031 day'",
+        r"SELECT U&'caf#00E9' UESCAPE E'#'",
+        r"SELECT U&'caf#00E9' UESCAPE $$#$$",
+        r"SELECT U&'#0041' /* comment */ UESCAPE '#'",
+        r"SELECT U&'test' AS uescape",
+    ] {
+        roundtrip(sql);
+        assert!(
+            rusty_sql::parse_sql_recover(sql).diagnostics.is_empty(),
+            "{sql}"
+        );
+    }
+
+    let Statement::Select(select) =
+        parse_one(r"SELECT DATE U&'2024-01-01', INTERVAL U&'\0031 day'")
+    else {
+        panic!("expected SELECT");
+    };
+    let SelectBody::Simple(body) = &select.body else {
+        panic!("expected simple SELECT");
+    };
+    assert!(matches!(
+        &body.targets[0].kind,
+        SelectItemKind::Expr(Expr { kind: ExprKind::TypedLiteral(literal), .. })
+            if literal.value == "2024-01-01"
+    ));
+    assert!(matches!(
+        &body.targets[1].kind,
+        SelectItemKind::Expr(Expr { kind: ExprKind::Interval(literal), .. })
+            if literal.value == "1 day"
+    ));
+
+    for sql in [
+        r"COMMENT ON TABLE t IS U&'\0000'",
+        r"COMMENT ON TABLE t IS U&'\D83D'",
+        r"COMMENT ON TABLE t IS U&'text' UESCAPE",
+        r"SELECT U&'text' UESCAPE",
+        r"SELECT U&'text' UESCAPE U&'#'",
+        r"SELECT U&'text' UESCAPE '##'",
+        r"SELECT U&'text' UESCAPE 5",
+        r#"SELECT U&'text' UESCAPE '"'"#,
+    ] {
+        assert!(parse_sql(sql).is_err(), "{sql}");
+        assert!(
+            !rusty_sql::parse_sql_recover(sql).diagnostics.is_empty(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn unicode_string_spans_after_inline_copy_data() {
+    let sql = "COPY t FROM STDIN;\nhello\n\\.\nSELECT U&'#0041' UESCAPE '#'";
+    let statements = parse_sql(sql).expect("parse");
+    let Statement::Select(select) = &statements[1] else {
+        panic!("expected SELECT");
+    };
+    let SelectBody::Simple(body) = &select.body else {
+        panic!("expected simple SELECT");
+    };
+    let SelectItemKind::Expr(expr) = &body.targets[0].kind else {
+        panic!("expected expression");
+    };
+    assert!(matches!(&expr.kind, ExprKind::Literal(Literal::String(value)) if value == "A"));
+    assert_eq!(expr.span.text(sql), "U&'#0041' UESCAPE '#'");
+
+    let invalid = "COPY t FROM STDIN;\nhello\n\\.\nSELECT U&'\\0000'";
+    let error = parse_sql(invalid).expect_err("invalid Unicode escape");
+    assert_eq!(error.position, invalid.find("U&").unwrap());
+}
+
+#[test]
 fn comment_on_materialized_view() {
     let comment = match parse_one("COMMENT ON MATERIALIZED VIEW mv IS 'x'") {
         Statement::Comment(comment) => comment,

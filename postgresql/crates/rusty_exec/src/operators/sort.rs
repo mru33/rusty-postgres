@@ -290,7 +290,7 @@ impl ExecNode for SortNode {
                 return Some(Err(error));
             }
         }
-        if let Some(rows) = &self.in_memory {
+        if let Some(rows) = &mut self.in_memory {
             if self.in_memory_position >= rows.len() {
                 return None;
             }
@@ -299,15 +299,17 @@ impl ExecNode for SortNode {
                 .saturating_add(self.batch_size)
                 .min(rows.len());
             let chunk: Vec<Vec<Datum>> = rows[self.in_memory_position..end]
-                .iter()
-                .map(|row| row.row.clone())
+                .iter_mut()
+                .map(|row| std::mem::take(&mut row.row))
                 .collect();
             let tids: Vec<Tid> = rows[self.in_memory_position..end]
                 .iter()
                 .map(|row| row.tid)
                 .collect();
             self.in_memory_position = end;
-            return Some(Batch::from_rows(&chunk, &self.types).map(|batch| batch.with_tids(tids)));
+            return Some(
+                Batch::from_owned_rows(chunk, &self.types).map(|batch| batch.with_tids(tids)),
+            );
         }
         let merge = self.merge.as_mut()?;
         if let Err(error) = crate::exec::check_cancelled(&self.cancel) {

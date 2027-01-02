@@ -170,7 +170,8 @@ impl QueryResult {
     /// Reads a `bytea` value, decoding PostgreSQL's hex or escape text form.
     pub fn get_bytes(&self, row: usize, col: usize) -> Result<Vec<u8>, ClientError> {
         match self.typed_cell(row, col, 17, "bytea")? {
-            Value::Text(text) => decode_bytea_text(text.as_bytes()),
+            Value::Text(text) => rusty_types::typeio::decode_bytea_text(text.as_bytes())
+                .map_err(|error| ClientError::Protocol(error.to_string())),
             Value::Binary(BinaryValue::Bytea(bytes)) => Ok(bytes),
             other => Err(self.conversion_error(col, "bytea", &format!("got {other:?}"))),
         }
@@ -220,65 +221,6 @@ impl QueryResult {
             "column {col} (\"{name}\") is not a valid {type_name}: {reason}"
         ))
     }
-}
-
-fn decode_bytea_text(input: &[u8]) -> Result<Vec<u8>, ClientError> {
-    if let Some(hex) = input.strip_prefix(b"\\x") {
-        if hex.len() & 1 != 0 {
-            return Err(ClientError::Protocol(
-                "bytea hex text has an odd number of digits".to_owned(),
-            ));
-        }
-        let mut out = Vec::with_capacity(hex.len() / 2);
-        for pair in hex.chunks(2) {
-            let text = std::str::from_utf8(pair)
-                .map_err(|_| ClientError::Protocol("bytea hex is not ASCII".to_owned()))?;
-            out.push(u8::from_str_radix(text, 16).map_err(|_| {
-                ClientError::Protocol("bytea hex contains a non-hex digit".to_owned())
-            })?);
-        }
-        return Ok(out);
-    }
-
-    let mut out = Vec::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        if input[index] != b'\\' {
-            out.push(input[index]);
-            index += 1;
-            continue;
-        }
-        index += 1;
-        let Some(&next) = input.get(index) else {
-            return Err(ClientError::Protocol(
-                "bytea text ends with a lone backslash".to_owned(),
-            ));
-        };
-        if (b'0'..=b'7').contains(&next) {
-            let mut value = 0u16;
-            let mut digits = 0;
-            while digits < 3 {
-                let Some(&digit) = input.get(index) else {
-                    break;
-                };
-                if !(b'0'..=b'7').contains(&digit) {
-                    break;
-                }
-                value = value * 8 + u16::from(digit - b'0');
-                index += 1;
-                digits += 1;
-            }
-            out.push(
-                u8::try_from(value).map_err(|_| {
-                    ClientError::Protocol("bytea octal escape exceeds 255".to_owned())
-                })?,
-            );
-        } else {
-            out.push(next);
-            index += 1;
-        }
-    }
-    Ok(out)
 }
 
 /// Data format used by a COPY operation.
@@ -736,8 +678,11 @@ impl<'a> Payload<'a> {
     }
 
     fn count(&mut self) -> Result<usize, ClientError> {
-        let count = self.i16()?;
-        usize::try_from(count).map_err(|_| ClientError::Protocol("negative item count".to_owned()))
+        let bytes: [u8; 2] = self
+            .take(2)?
+            .try_into()
+            .map_err(|_| ClientError::Protocol("truncated count".to_owned()))?;
+        Ok(usize::from(u16::from_be_bytes(bytes)))
     }
 
     fn cstring(&mut self) -> Result<String, ClientError> {
@@ -846,17 +791,25 @@ impl StatementTarget {
     }
 }
 
+fn wire_count(count: usize, description: &str) -> Result<u16, ClientError> {
+    u16::try_from(count).map_err(|_| {
+        ClientError::Protocol(format!(
+            "{description} exceeds the 65535-item protocol limit"
+        ))
+    })
+}
+
 /// Encodes `Parse`.
-pub(crate) fn parse(name: &str, sql: &str, parameter_oids: &[i32]) -> Vec<u8> {
+pub(crate) fn parse(name: &str, sql: &str, parameter_oids: &[i32]) -> Result<Vec<u8>, ClientError> {
+    let count = wire_count(parameter_oids.len(), "parameter type count")?;
     let mut payload = Vec::new();
     push_cstr(&mut payload, name);
     push_cstr(&mut payload, sql);
-    let count = i16::try_from(parameter_oids.len()).unwrap_or(i16::MAX);
     payload.extend_from_slice(&count.to_be_bytes());
-    for oid in &parameter_oids[..count as usize] {
+    for oid in parameter_oids {
         payload.extend_from_slice(&oid.to_be_bytes());
     }
-    frame(b'P', &payload)
+    Ok(frame(b'P', &payload))
 }
 
 /// Encodes `Bind` with text-format parameters.
@@ -865,15 +818,16 @@ pub(crate) fn bind(
     statement: &str,
     parameters: &[Option<&[u8]>],
     result_formats: &[i16],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ClientError> {
+    let count = wire_count(parameters.len(), "parameter count")?;
+    let formats = wire_count(result_formats.len(), "result format count")?;
     let mut payload = Vec::new();
     push_cstr(&mut payload, portal);
     push_cstr(&mut payload, statement);
     // Zero parameter format codes means "all text".
     payload.extend_from_slice(&0i16.to_be_bytes());
-    let count = i16::try_from(parameters.len()).unwrap_or(i16::MAX);
     payload.extend_from_slice(&count.to_be_bytes());
-    for parameter in &parameters[..count as usize] {
+    for parameter in parameters {
         match parameter {
             Some(bytes) => {
                 let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
@@ -883,12 +837,11 @@ pub(crate) fn bind(
             None => payload.extend_from_slice(&(-1i32).to_be_bytes()),
         }
     }
-    let formats = i16::try_from(result_formats.len()).unwrap_or(i16::MAX);
     payload.extend_from_slice(&formats.to_be_bytes());
-    for format in &result_formats[..formats as usize] {
+    for format in result_formats {
         payload.extend_from_slice(&format.to_be_bytes());
     }
-    frame(b'B', &payload)
+    Ok(frame(b'B', &payload))
 }
 
 /// Encodes `Bind` with explicit parameter and result format codes.
@@ -898,14 +851,14 @@ pub(crate) fn bind_with_formats(
     parameter_formats: &[FormatCode],
     parameters: &[Option<&[u8]>],
     result_formats: &[FormatCode],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ClientError> {
+    let count = wire_count(parameters.len(), "parameter count")?;
     let mut payload = Vec::new();
     push_cstr(&mut payload, portal);
     push_cstr(&mut payload, statement);
-    push_format_codes(&mut payload, parameter_formats);
-    let count = i16::try_from(parameters.len()).unwrap_or(i16::MAX);
+    push_format_codes(&mut payload, parameter_formats)?;
     payload.extend_from_slice(&count.to_be_bytes());
-    for parameter in &parameters[..count as usize] {
+    for parameter in parameters {
         match parameter {
             Some(bytes) => {
                 let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
@@ -915,16 +868,17 @@ pub(crate) fn bind_with_formats(
             None => payload.extend_from_slice(&(-1i32).to_be_bytes()),
         }
     }
-    push_format_codes(&mut payload, result_formats);
-    frame(b'B', &payload)
+    push_format_codes(&mut payload, result_formats)?;
+    Ok(frame(b'B', &payload))
 }
 
-fn push_format_codes(out: &mut Vec<u8>, formats: &[FormatCode]) {
-    let count = i16::try_from(formats.len()).unwrap_or(i16::MAX);
+fn push_format_codes(out: &mut Vec<u8>, formats: &[FormatCode]) -> Result<(), ClientError> {
+    let count = wire_count(formats.len(), "format count")?;
     out.extend_from_slice(&count.to_be_bytes());
-    for format in &formats[..count as usize] {
+    for format in formats {
         out.extend_from_slice(&format.code().to_be_bytes());
     }
+    Ok(())
 }
 
 /// Encodes `Describe`.
@@ -1083,7 +1037,7 @@ mod tests {
 
     #[test]
     fn parse_roundtrips_through_pgwire() {
-        let bytes = parse("stmt", "SELECT $1", &[23]);
+        let bytes = parse("stmt", "SELECT $1", &[23]).unwrap();
         assert_eq!(
             read_frontend_message(&mut bytes.as_slice()).unwrap(),
             FrontendMessage::Parse(ParseMessage {
@@ -1092,6 +1046,47 @@ mod tests {
                 parameter_types: vec![23],
             })
         );
+    }
+
+    #[test]
+    fn extended_query_counts_support_unsigned_range_and_reject_overflow() {
+        for count in [32768, 65535] {
+            let oids = vec![23; count];
+            let bytes = parse("", "SELECT 1", &oids).unwrap();
+            let FrontendMessage::Parse(message) =
+                read_frontend_message(&mut bytes.as_slice()).unwrap()
+            else {
+                panic!("expected Parse");
+            };
+            assert_eq!(message.parameter_types, oids);
+
+            let parameters = vec![None; count];
+            let bytes = bind("", "", &parameters, &[]).unwrap();
+            let FrontendMessage::Bind(message) =
+                read_frontend_message(&mut bytes.as_slice()).unwrap()
+            else {
+                panic!("expected Bind");
+            };
+            assert_eq!(message.parameters.len(), count);
+
+            let formats = vec![FormatCode::Binary; count];
+            let bytes = bind_with_formats("", "", &formats, &parameters, &[]).unwrap();
+            let FrontendMessage::Bind(message) =
+                read_frontend_message(&mut bytes.as_slice()).unwrap()
+            else {
+                panic!("expected Bind");
+            };
+            assert_eq!(message.parameter_formats.len(), count);
+            assert_eq!(message.parameters.len(), count);
+        }
+
+        let count = usize::from(u16::MAX) + 1;
+        assert!(parse("", "", &vec![23; count]).is_err());
+        assert!(bind("", "", &vec![None; count], &[]).is_err());
+        assert!(bind("", "", &[], &vec![0; count]).is_err());
+        assert!(bind_with_formats("", "", &vec![FormatCode::Text; count], &[], &[]).is_err());
+        assert!(bind_with_formats("", "", &[], &vec![None; count], &[]).is_err());
+        assert!(bind_with_formats("", "", &[], &[], &vec![FormatCode::Text; count]).is_err());
     }
 
     #[test]
@@ -1126,7 +1121,7 @@ mod tests {
 
     #[test]
     fn bind_encodes_text_parameters_and_nulls() {
-        let bytes = bind("p", "s", &[Some(b"42"), None, Some(b"hi")], &[]);
+        let bytes = bind("p", "s", &[Some(b"42"), None, Some(b"hi")], &[]).unwrap();
         // B, length, portal, statement, param format count, param count,
         // 3 values, result format count.
         let expected_payload: &[u8] = &[

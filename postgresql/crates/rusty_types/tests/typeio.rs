@@ -5,13 +5,13 @@ use rusty_types::datum::Datum;
 use rusty_types::network::{Cidr, Inet, MacAddr};
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET,
-    OID_INT2, OID_INT4, OID_INT4_ARRAY, OID_INT4RANGE, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB,
-    OID_MACADDR, OID_NUMERIC, OID_OID, OID_TEXT, OID_TEXT_ARRAY, OID_TIME, OID_TIMESTAMP,
-    OID_TIMESTAMPTZ, OID_UUID, OID_VARCHAR,
+    OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_BYTEA_ARRAY, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8,
+    OID_INET, OID_INT2, OID_INT4, OID_INT4_ARRAY, OID_INT4RANGE, OID_INT8, OID_INTERVAL, OID_JSON,
+    OID_JSONB, OID_MACADDR, OID_NUMERIC, OID_OID, OID_TEXT, OID_TEXT_ARRAY, OID_TIME,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_UUID, OID_VARCHAR,
 };
 use rusty_types::range::{Int4Range, RangeDatum};
-use rusty_types::typeio::{TypeIo, TypeIoError};
+use rusty_types::typeio::{TypeIo, TypeIoError, decode_bytea_text};
 use rusty_types::uuid::Uuid;
 
 /// Decodes a hex string.
@@ -132,6 +132,89 @@ fn bytea_binary_is_raw() {
         TypeIo::from_binary(OID_BYTEA, &hex("00ff10")).unwrap(),
         Datum::Bytea(vec![0, 255, 16])
     );
+}
+
+#[test]
+fn bytea_text_decoding_matches_postgres() {
+    let cases: &[(&str, &[u8])] = &[
+        ("", b""),
+        ("\\x", b""),
+        ("\\x \t\n\r", b""),
+        ("\\x 00ff\t41\n42\r ", b"\0\xffAB"),
+        ("  raw text  ", b"  raw text  "),
+        ("é", "é".as_bytes()),
+        (r"\000\377\\AB ", b"\0\xff\\AB "),
+        (r"\0000\3777", b"\x000\xff7"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            TypeIo::from_text(OID_BYTEA, input).unwrap(),
+            Datum::Bytea(expected.to_vec()),
+            "{input:?}"
+        );
+    }
+    assert_eq!(
+        decode_bytea_text(&[0xff, b'\\', b'\\', 0x80]).unwrap(),
+        vec![0xff, b'\\', 0x80]
+    );
+
+    for (input, code) in [
+        ("\\x0", "22023"),
+        ("\\x0 0", "22023"),
+        ("\\xGG", "22023"),
+        ("\\x00\u{b}", "22023"),
+        (r"\q", "22P02"),
+        (r"\1", "22P02"),
+        (r"\12", "22P02"),
+        (r"\400", "22P02"),
+        (r"\777", "22P02"),
+        ("\\", "22P02"),
+        ("bad\0text", "22021"),
+    ] {
+        assert_eq!(
+            TypeIo::from_text(OID_BYTEA, input).unwrap_err().sqlstate(),
+            code,
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn bytea_text_array_uses_bytea_input_parser() {
+    let datum = TypeIo::from_text(OID_BYTEA_ARRAY, r#"{"\\x00ff","\\377",NULL,""}"#).unwrap();
+    assert_eq!(
+        datum,
+        Datum::Array(vec![
+            Datum::Bytea(vec![0, 255]),
+            Datum::Bytea(vec![255]),
+            Datum::Null,
+            Datum::Bytea(vec![]),
+        ])
+    );
+    assert_eq!(
+        TypeIo::from_text(OID_BYTEA_ARRAY, r#"{"\\x0"}"#)
+            .unwrap_err()
+            .sqlstate(),
+        "22023"
+    );
+}
+
+#[test]
+fn bytea_escape_accepts_exactly_the_byte_sized_octal_range() {
+    let escaped: String = (0u16..=255).map(|byte| format!("\\{byte:03o}")).collect();
+    assert_eq!(
+        decode_bytea_text(escaped.as_bytes()).unwrap(),
+        (0u8..=255).collect::<Vec<_>>()
+    );
+    for value in 256..=511 {
+        let invalid = format!("\\{value:03o}");
+        assert_eq!(
+            decode_bytea_text(invalid.as_bytes())
+                .unwrap_err()
+                .sqlstate(),
+            "22P02"
+        );
+    }
 }
 
 #[test]

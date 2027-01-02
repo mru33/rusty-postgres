@@ -1028,18 +1028,7 @@ fn lower_bound(
     key: &CompiledOrderKey,
     registry: &Registry,
 ) -> Result<usize, ExecError> {
-    for index in start..end {
-        let value = order_values
-            .get(index)
-            .and_then(|keys| keys.first())
-            .unwrap_or(&Datum::Null);
-        if compare_order_key(registry, key.ascending, key.nulls_first, value, boundary)?
-            != Ordering::Less
-        {
-            return Ok(index);
-        }
-    }
-    Ok(end)
+    range_bound(order_values, start, end, boundary, key, registry, false)
 }
 
 /// First sorted position whose value is after `boundary`.
@@ -1051,18 +1040,41 @@ fn upper_bound(
     key: &CompiledOrderKey,
     registry: &Registry,
 ) -> Result<usize, ExecError> {
-    for index in start..end {
+    range_bound(order_values, start, end, boundary, key, registry, true)
+}
+
+/// Finds the first position on the requested side of a boundary in sorted keys.
+fn range_bound(
+    order_values: &[Vec<Datum>],
+    start: usize,
+    end: usize,
+    boundary: &Datum,
+    key: &CompiledOrderKey,
+    registry: &Registry,
+    strict: bool,
+) -> Result<usize, ExecError> {
+    let mut low = start;
+    let mut high = end;
+    while low < high {
+        let middle = low + (high - low) / 2;
         let value = order_values
-            .get(index)
+            .get(middle)
             .and_then(|keys| keys.first())
             .unwrap_or(&Datum::Null);
-        if compare_order_key(registry, key.ascending, key.nulls_first, value, boundary)?
-            == Ordering::Greater
-        {
-            return Ok(index);
+        let ordering =
+            compare_order_key(registry, key.ascending, key.nulls_first, value, boundary)?;
+        let found = if strict {
+            ordering == Ordering::Greater
+        } else {
+            ordering != Ordering::Less
+        };
+        if found {
+            high = middle;
+        } else {
+            low = middle + 1;
         }
     }
-    Ok(end)
+    Ok(low)
 }
 
 /// Incremental accumulator for window aggregates that support inverse
@@ -1480,21 +1492,9 @@ fn evaluate_aggregate(
             filter: &filter_vector,
             exclusion,
         };
-        for (row, slot) in out
-            .iter_mut()
-            .enumerate()
-            .take(partition_end)
-            .skip(partition_start)
-        {
-            *slot = evaluate_aggregate_frame(
-                window,
-                aggregate,
-                meta,
-                order_values,
-                registry,
-                row,
-                &inputs,
-            )?;
+        for (offset, bounds) in bounds.into_iter().enumerate() {
+            let row = partition_start + offset;
+            out[row] = evaluate_aggregate_frame(aggregate, meta, row, bounds, &inputs)?;
         }
         position = partition_end;
     }
@@ -1510,15 +1510,12 @@ struct FrameInputs<'a> {
 
 /// Recomputes one aggregate frame from scratch.
 fn evaluate_aggregate_frame(
-    window: &CompiledWindow,
     aggregate: &CompiledAggregate,
     meta: &[RowMeta],
-    order_values: &[Vec<Datum>],
-    registry: &Registry,
     position: usize,
+    (start, end): (usize, usize),
     inputs: &FrameInputs<'_>,
 ) -> Result<Datum, ExecError> {
-    let (start, end) = frame_bounds(&window.spec, meta, position, order_values, registry)?;
     let mut state =
         AggregateState::init(aggregate.kind).with_order_descending(aggregate.order_descending);
     let mut seen = aggregate.distinct.then(std::collections::HashSet::new);

@@ -806,7 +806,7 @@ fn take_i32(cursor: &mut &[u8]) -> i32 {
 #[test]
 fn extended_query_helpers_encode_expected_messages() {
     assert_eq!(
-        parse("", "SELECT 1", &[]),
+        parse("", "SELECT 1", &[]).unwrap(),
         b"P\0\0\0\x10\0SELECT 1\0\0\0".to_vec()
     );
     assert_eq!(
@@ -1468,7 +1468,7 @@ fn binary_parameter_and_result_formats() {
             pgwire::FrontendMessage::Parse(pgwire::ParseMessage {
                 name: String::new(),
                 query: "SELECT $1::int4".to_owned(),
-                parameter_types: Vec::new(),
+                parameter_types: vec![23],
             })
         );
         match read_frontend(&mut stream) {
@@ -3399,6 +3399,37 @@ fn typed_accessors_read_values() {
     assert!(result.get_bool(0, 2).unwrap());
     assert_eq!(result.get_bytes(0, 3).unwrap(), vec![1, 2]);
     assert_eq!(result.value(0, 4), Some("hello"));
+}
+
+#[test]
+fn bytea_text_accessor_decodes_and_rejects_malformed_values() {
+    let result = QueryResult {
+        command_tag: None,
+        columns: vec![text_column("data", 17)],
+        rows: vec![
+            vec![Some(b"\\x00 ff".to_vec())],
+            vec![Some(br" \000\377\\ ".to_vec())],
+            vec![Some(Vec::new())],
+            vec![Some(br"\q".to_vec())],
+            vec![Some(br"\12".to_vec())],
+            vec![Some(br"\400".to_vec())],
+            vec![Some(br"\x0 0".to_vec())],
+            vec![None],
+            vec![Some(vec![0xff])],
+        ],
+    };
+    assert_eq!(result.get_bytes(0, 0).unwrap(), vec![0, 255]);
+    assert_eq!(
+        result.get_bytes(1, 0).unwrap(),
+        vec![b' ', 0, 255, b'\\', b' ']
+    );
+    assert_eq!(result.get_bytes(2, 0).unwrap(), Vec::<u8>::new());
+    for row in 3..result.rows.len() {
+        assert!(matches!(
+            result.get_bytes(row, 0),
+            Err(ClientError::Protocol(_))
+        ));
+    }
 }
 
 #[test]

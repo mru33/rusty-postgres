@@ -8,7 +8,8 @@
 //! across sessions. Mutating a page goes through [`PageStore::modify`], which
 //! pins the buffer first and then takes the block's content latch. The FSM,
 //! visibility map, toast and WAL mutexes are leaves and are never held while
-//! waiting for a page latch. No latch is held across a scan filter callback.
+//! waiting for a page latch. DML holds a shared maintenance gate through index
+//! callbacks; vacuum holds it exclusively while reclaiming line pointers.
 //!
 //! HOT updates insert the new version on the same page, preserve the old
 //! version at a history line pointer and turn the old line pointer into a
@@ -21,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use rusty_mvcc::{
     Clog, CommandId, FreezeHorizon, FreezePlan, HeapTupleHeader, Snapshot, TransactionId,
@@ -51,7 +52,7 @@ use crate::tuple::{
     external_ids, overwrite_ctid, overwrite_header, set_hint_bits, tuple_ctid,
 };
 use crate::vm::{VisibilityMap, VisibilitySnapshot};
-use crate::wal::{HEAP_RMID, HeapRecord, apply_record_to_page};
+use crate::wal::{HEAP_RMID, HeapRecord, HeapRecordKind, apply_record_to_page};
 
 /// Suffix of the free space map fork.
 pub const FSM_FORK_SUFFIX: &str = ".fsm";
@@ -520,6 +521,10 @@ pub struct HeapTable {
     fsm: Mutex<FreeSpaceMap>,
     vm: Mutex<VisibilityMap>,
     nblocks: AtomicU32,
+    dml_vacuum_latch: RwLock<()>,
+    /// Serializes block reservation through initialization and publication.
+    /// Readers and vacuum treat every block below `nblocks` as initialized.
+    extend_latch: Mutex<()>,
     /// Last block used for an insert; avoids an FSM lookup on append-heavy
     /// workloads. `u32::MAX` means no hint.
     last_insert_block: AtomicU32,
@@ -567,6 +572,8 @@ impl HeapTable {
             fsm: Mutex::new(fsm),
             vm: Mutex::new(vm),
             nblocks: AtomicU32::new(0),
+            dml_vacuum_latch: RwLock::new(()),
+            extend_latch: Mutex::new(()),
             last_insert_block: AtomicU32::new(u32::MAX),
             toast_threshold: AtomicUsize::new(DEFAULT_TOAST_THRESHOLD),
             wal: Mutex::new(None),
@@ -605,6 +612,8 @@ impl HeapTable {
             fsm: Mutex::new(fsm),
             vm: Mutex::new(vm),
             nblocks: AtomicU32::new(nblocks),
+            dml_vacuum_latch: RwLock::new(()),
+            extend_latch: Mutex::new(()),
             last_insert_block: AtomicU32::new(last_insert_block),
             toast_threshold: AtomicUsize::new(DEFAULT_TOAST_THRESHOLD),
             wal: Mutex::new(None),
@@ -1183,6 +1192,10 @@ impl HeapTable {
     /// page, [`HeapError::UnsupportedType`] for an unrepresentable datum and
     /// [`HeapError`] for storage, toast or WAL failures.
     pub fn insert(&self, header: HeapTupleHeader, values: &[Datum]) -> Result<Tid, HeapError> {
+        let _dml = self
+            .dml_vacuum_latch
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let encoded = self.encode_values(&header, values)?;
         let tid = self.insert_encoded(&header, &encoded)?;
         self.notify_index(|maintenance| maintenance.on_insert(tid, values));
@@ -1204,6 +1217,10 @@ impl HeapTable {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
+        let _dml = self
+            .dml_vacuum_latch
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut encoded = Vec::with_capacity(rows.len());
         for (header, values) in rows {
             encoded.push((header.xmin(), self.encode_values(header, values)?));
@@ -1247,27 +1264,29 @@ impl HeapTable {
         let needed = encoded.len() + ItemId::SIZE + self.fillfactor_reserve();
         for _ in 0..INSERT_ATTEMPTS {
             let block = self.find_or_extend(needed)?;
-            let outcome = self.modify_main(block, |page| {
-                match page.insert_item(encoded) {
-                    Ok(index) => {
-                        let index = u16::try_from(index).map_err(|_| HeapError::TooLarge)?;
-                        let flags = page.flags();
-                        let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
-                        if was_visible {
-                            page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
-                        }
-                        let record = HeapRecord::insert(
-                            block,
-                            index,
-                            header.xmin().as_u32(),
-                            encoded.to_vec(),
-                        );
-                        self.log_heap_record_with_page_image(&record, block, page, header.xmin())?;
-                        Ok(InsertAttempt::Inserted(index, page.free_space(), was_visible))
+            let outcome = self.modify_main(block, |page| match page.insert_item(encoded) {
+                Ok(index) => {
+                    let index = u16::try_from(index).map_err(|_| HeapError::TooLarge)?;
+                    let flags = page.flags();
+                    let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
+                    if was_visible {
+                        page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
                     }
-                    Err(StorageError::NoSpace) => Ok(InsertAttempt::NoSpace(page.free_space())),
-                    Err(err) => Err(HeapError::Storage(err)),
+                    self.log_heap_insert_with_page_image(
+                        block,
+                        index,
+                        header.xmin(),
+                        encoded,
+                        page,
+                    )?;
+                    Ok(InsertAttempt::Inserted(
+                        index,
+                        page.free_space(),
+                        was_visible,
+                    ))
                 }
+                Err(StorageError::NoSpace) => Ok(InsertAttempt::NoSpace(page.free_space())),
+                Err(err) => Err(HeapError::Storage(err)),
             })?;
             match outcome {
                 InsertAttempt::Inserted(index, free, was_visible) => {
@@ -1301,9 +1320,16 @@ impl HeapTable {
 
             let mut used_new_page = false;
             let mut block = self.find_existing_block(needed);
+            let mut extend_guard = None;
             if block.is_none() {
-                block = Some(self.allocate_new_block()?);
-                used_new_page = true;
+                let guard = lock(&self.extend_latch);
+                if let Some(existing) = self.find_existing_block(needed) {
+                    block = Some(existing);
+                } else {
+                    block = Some(self.allocate_new_block()?);
+                    used_new_page = true;
+                    extend_guard = Some(guard);
+                }
             }
             let mut block = block.unwrap();
             let mut placed_any = false;
@@ -1368,6 +1394,7 @@ impl HeapTable {
                     }
                     i += placed.len();
                     self.nblocks.fetch_max(block + 1, AtomicOrdering::SeqCst);
+                    drop(extend_guard.take());
                     lock(&self.fsm).set(block, to_u16(free));
                     self.last_insert_block.store(block, AtomicOrdering::Relaxed);
                     if was_visible {
@@ -1376,6 +1403,7 @@ impl HeapTable {
                     placed_any = true;
                     break;
                 }
+                drop(extend_guard.take());
                 lock(&self.fsm).set(block, to_u16(free));
                 if self.last_insert_block.load(AtomicOrdering::Relaxed) == block {
                     self.last_insert_block.store(u32::MAX, AtomicOrdering::Relaxed);
@@ -1401,17 +1429,21 @@ impl HeapTable {
         if placed.len() == 1 {
             let (index, _) = placed[0];
             let (xid, encoded) = &rows[start];
-            let record = HeapRecord::insert(block, index, xid.as_u32(), encoded.clone());
-            self.log_heap_record_with_page_image(&record, block, page, *xid)?;
+            self.log_heap_insert_with_page_image(block, index, *xid, encoded, page)?;
         } else {
-            let items: Vec<(u16, &[u8])> = placed
+            let xid = rows[start].0;
+            let items = placed
                 .iter()
                 .enumerate()
-                .map(|(k, (offset, _))| (*offset, rows[start + k].1.as_slice()))
-                .collect();
-            let xid = rows[start].0;
-            let record = HeapRecord::multi_insert(block, xid.as_u32(), &items)?;
-            self.log_heap_record_with_page_image(&record, block, page, xid)?;
+                .map(|(k, (offset, _))| (*offset, rows[start + k].1.as_slice()));
+            self.log_heap_payload_with_page_image(
+                xid.as_u32(),
+                HeapRecordKind::MultiInsert as u8,
+                || HeapRecord::encode_multi_insert(block, xid.as_u32(), items),
+                block,
+                page,
+                xid,
+            )?;
         }
         Ok(())
     }
@@ -1500,6 +1532,10 @@ impl HeapTable {
         cid: CommandId,
         values: &[Datum],
     ) -> Result<(Tid, Tid, bool), HeapError> {
+        let _dml = self
+            .dml_vacuum_latch
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let new_header = HeapTupleHeader::new(xmax, cid);
         let encoded = self.encode_values(&new_header, values)?;
         if encoded.len() > MAX_ITEM_SIZE {
@@ -1657,7 +1693,7 @@ impl HeapTable {
         let count = page.item_count();
         let target = resolve_item(&page, usize::from(tid.offset))?;
         let mut anchors = Vec::new();
-        let mut push = |index: usize, anchors: &mut Vec<Tid>| {
+        let push = |index: usize, anchors: &mut Vec<Tid>| {
             let anchor = Tid::new(tid.block, u16::try_from(index).unwrap_or(u16::MAX));
             if !anchors.contains(&anchor) {
                 anchors.push(anchor);
@@ -1788,6 +1824,10 @@ impl HeapTable {
     /// Returns [`HeapError::Corrupt`] for an invalid `tid` and [`HeapError`]
     /// for storage or WAL failures.
     pub fn delete(&self, tid: Tid, xmax: TransactionId, cid: CommandId) -> Result<bool, HeapError> {
+        let _dml = self
+            .dml_vacuum_latch
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let changed = self.modify_main(tid.block, |page| {
             let (index, id) = resolve_item_id(page, usize::from(tid.offset))?;
             if id.is_unused() {
@@ -1859,24 +1899,28 @@ impl HeapTable {
         if tids.is_empty() {
             return Ok(0);
         }
-        let mut order: Vec<usize> = (0..tids.len()).collect();
-        order.sort_by_key(|&i| (tids[i].block, tids[i].offset));
+        let _dml = self
+            .dml_vacuum_latch
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut ordered_tids = tids.to_vec();
+        ordered_tids.sort_unstable();
 
         let mut deleted = 0usize;
         let mut pos = 0usize;
-        while pos < order.len() {
-            let block = tids[order[pos]].block;
+        while pos < ordered_tids.len() {
+            let block = ordered_tids[pos].block;
             let mut end = pos + 1;
-            while end < order.len() && tids[order[end]].block == block {
+            while end < ordered_tids.len() && ordered_tids[end].block == block {
                 end += 1;
             }
-            let block_indices = &order[pos..end];
+            let block_tids = &ordered_tids[pos..end];
 
             let (changed_flags, was_visible) = self.modify_main(block, |page| {
-                let mut changed = vec![false; block_indices.len()];
+                let mut changed = vec![false; block_tids.len()];
+                let mut changed_offsets = Vec::with_capacity(block_tids.len());
                 let mut was_visible = false;
-                for (slot, &ti) in block_indices.iter().enumerate() {
-                    let tid = tids[ti];
+                for (slot, &tid) in block_tids.iter().enumerate() {
                     let (index, id) = resolve_item_id(page, usize::from(tid.offset))?;
                     if id.is_unused() {
                         continue;
@@ -1907,15 +1951,29 @@ impl HeapTable {
                         page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
                         was_visible = true;
                     }
-                    let record = HeapRecord::mark_deleted(
-                        block,
-                        u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
-                        xmax.as_u32(),
-                        xmax.as_u32(),
-                        cid.as_u32(),
-                    );
-                    self.log_heap_record_with_page_image(&record, block, page, xmax)?;
+                    let offset = u16::try_from(index).map_err(|_| HeapError::TooLarge)?;
+                    changed_offsets.push(offset);
                     changed[slot] = true;
+                }
+                if !changed_offsets.is_empty() {
+                    let record = if changed_offsets.len() == 1 {
+                        HeapRecord::mark_deleted(
+                            block,
+                            changed_offsets[0],
+                            xmax.as_u32(),
+                            xmax.as_u32(),
+                            cid.as_u32(),
+                        )
+                    } else {
+                        HeapRecord::multi_delete(
+                            block,
+                            xmax.as_u32(),
+                            xmax.as_u32(),
+                            cid.as_u32(),
+                            &changed_offsets,
+                        )?
+                    };
+                    self.log_heap_record_with_page_image(&record, block, page, xmax)?;
                 }
                 Ok((changed, was_visible))
             })?;
@@ -1926,10 +1984,10 @@ impl HeapTable {
             if self.has_index.load(AtomicOrdering::Relaxed) {
                 let mut maintenance = lock(&self.index);
                 if let Some(entry) = maintenance.as_mut() {
-                    for (slot, &ti) in block_indices.iter().enumerate() {
+                    for (slot, &tid) in block_tids.iter().enumerate() {
                         if changed_flags[slot] {
                             deleted += 1;
-                            entry.on_delete(tids[ti]);
+                            entry.on_delete(tid);
                         }
                     }
                 } else {
@@ -2821,6 +2879,10 @@ impl HeapTable {
         clog: &Clog,
         current_xid: TransactionId,
     ) -> Result<VacuumStats, HeapError> {
+        let _vacuum = self
+            .dml_vacuum_latch
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // A vacuum may free space in earlier blocks; clear the append hint so
         // the next insert consults the FSM and can reuse reclaimed space.
         self.last_insert_block.store(u32::MAX, AtomicOrdering::Relaxed);
@@ -3090,6 +3152,7 @@ impl HeapTable {
     }
 
     fn ensure_block(&self, block: u32) -> Result<(), HeapError> {
+        let _extend = lock(&self.extend_latch);
         while self.nblocks() <= block {
             let page = self.empty_page();
             let appended = self.main.append(&page)?;
@@ -3167,6 +3230,10 @@ impl HeapTable {
         }
         drop(fsm);
 
+        let _extend = lock(&self.extend_latch);
+        if let Some(block) = self.find_existing_block(needed) {
+            return Ok(block);
+        }
         let page = self.empty_page();
         let block = self.main.append(&page)?;
         self.nblocks.fetch_max(block + 1, AtomicOrdering::SeqCst);
@@ -3194,12 +3261,49 @@ impl HeapTable {
         page: &mut Page,
         xid: TransactionId,
     ) -> Result<(), HeapError> {
+        self.log_heap_payload_with_page_image(
+            record.xid,
+            record.info(),
+            || record.encode(),
+            block,
+            page,
+            xid,
+        )
+    }
+
+    fn log_heap_insert_with_page_image(
+        &self,
+        block: u32,
+        offset: u16,
+        xid: TransactionId,
+        tuple: &[u8],
+        page: &mut Page,
+    ) -> Result<(), HeapError> {
+        self.log_heap_payload_with_page_image(
+            xid.as_u32(),
+            HeapRecordKind::Insert as u8,
+            || HeapRecord::encode_insert(block, offset, xid.as_u32(), tuple),
+            block,
+            page,
+            xid,
+        )
+    }
+
+    fn log_heap_payload_with_page_image(
+        &self,
+        record_xid: u32,
+        info: u8,
+        encode_payload: impl FnOnce() -> Result<Vec<u8>, HeapError>,
+        block: u32,
+        page: &mut Page,
+        xid: TransactionId,
+    ) -> Result<(), HeapError> {
         let mut wal = lock(&self.wal);
         let Some(writer) = wal.as_mut() else {
             return Ok(());
         };
-        let payload = record.encode()?;
-        let lsn = writer.append(record.xid, HEAP_RMID, record.info(), &payload)?;
+        let payload = encode_payload()?;
+        let lsn = writer.append(record_xid, HEAP_RMID, info, &payload)?;
         page.set_lsn(lsn.as_u64());
 
         let mut page_images = lock(&self.page_images);
@@ -3771,19 +3875,10 @@ struct RedirectMeta {
 }
 
 impl RedirectMeta {
-    fn collect(page: &Page) -> Result<Option<Self>, HeapError> {
-        let count = page.item_count();
-        let mut ids = Vec::with_capacity(count);
-        for index in 0..count {
-            ids.push(page.item_id(index)?);
-        }
-        Self::collect_from_ids(&ids)
-    }
-
     fn collect_from_ids(ids: &[ItemId]) -> Result<Option<Self>, HeapError> {
         let mut meta: Option<Self> = None;
         let count = ids.len();
-        for (index, id) in ids.iter().copied().enumerate() {
+        for id in ids.iter().copied() {
             if id.flags() != LP_REDIRECT {
                 continue;
             }
@@ -4050,7 +4145,7 @@ mod tests {
     use rusty_types::numeric::Numeric;
     use rusty_wal::{Lsn, PAGE_IMAGE_RMID, PageImage, TimelineId, WalReader};
     use std::cmp::Ordering;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn xid(raw: u32) -> TransactionId {
         TransactionId::from_u32(raw)
@@ -5707,6 +5802,74 @@ mod tests {
 
         let deleted_again = table.delete_batch(&tids[0..30], xid(20), cid(1)).unwrap();
         assert_eq!(deleted_again, 0);
+    }
+
+    #[test]
+    fn delete_batch_wal_replays_first_change_image_and_all_deletes() {
+        let dir = TempDir::new("heap_delete_batch_wal");
+        let wal_dir = dir.join("wal");
+        let table = std::sync::Arc::new(HeapTable::create(dir.join("heap")).unwrap());
+        let mut tids = Vec::new();
+        for id in 0..200i32 {
+            tids.push(
+                table
+                    .insert(HeapTupleHeader::new(xid(100), cid(0)), &[Datum::Int4(id)])
+                    .unwrap(),
+            );
+        }
+
+        table.enable_wal(&wal_dir).unwrap();
+        let mut requested: Vec<Tid> = tids.iter().step_by(20).take(10).copied().collect();
+        requested.reverse();
+        let touched_blocks: BTreeSet<u32> = requested.iter().map(|tid| tid.block()).collect();
+        assert!(touched_blocks.len() > 1);
+        requested.push(requested[0]);
+        assert_eq!(
+            table.delete_batch(&requested, xid(200), cid(1)).unwrap(),
+            10
+        );
+        table.flush_wal().unwrap();
+
+        let recovered = std::sync::Arc::new(HeapTable::create(dir.join("recovered")).unwrap());
+        for id in 0..200i32 {
+            recovered
+                .insert(HeapTupleHeader::new(xid(100), cid(0)), &[Datum::Int4(id)])
+                .unwrap();
+        }
+        let (records, images) = replay_heap_wal_full(&wal_dir, &recovered);
+        assert_eq!(records, touched_blocks.len());
+        assert!(records < 10);
+        assert_eq!(images, touched_blocks.len());
+        let mut reader = WalReader::open(
+            &wal_dir,
+            TimelineId::FIRST,
+            rusty_wal::DEFAULT_SEGMENT_SIZE,
+            Lsn::ZERO,
+        )
+        .unwrap();
+        let mut heap_payload_bytes = 0usize;
+        while let Some(record) = reader.next_record().unwrap() {
+            if record.rmid == crate::wal::HEAP_RMID {
+                heap_payload_bytes += record.payload.len();
+            }
+        }
+        let single_delete_bytes = crate::wal::HeapRecord::mark_deleted(0, 0, 200, 200, 1)
+            .encode()
+            .unwrap()
+            .len();
+        assert!(
+            heap_payload_bytes < single_delete_bytes * 10,
+            "multi-delete payloads used {heap_payload_bytes} bytes"
+        );
+        let image_counts = count_page_images_by_block(&wal_dir);
+        assert_eq!(image_counts.len(), touched_blocks.len());
+        for block in touched_blocks {
+            assert_eq!(image_counts.get(&block), Some(&1));
+            assert_eq!(
+                table.main.read(block).unwrap().as_bytes(),
+                recovered.main.read(block).unwrap().as_bytes()
+            );
+        }
     }
 
     #[test]
@@ -7471,7 +7634,11 @@ btree fill factor        70.00
                                     TransactionId::INVALID,
                                 )
                                 .unwrap()
-                                .unwrap();
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "worker {thread} step {step} cannot fetch live tid {tid}"
+                                    )
+                                });
                             let key = match &row.values[0] {
                                 Datum::Int4(value) => *value,
                                 other => panic!("unexpected {other:?}"),
@@ -8255,5 +8422,47 @@ btree fill factor        70.00
             }
         }
         assert_eq!(seen.len(), 200);
+    }
+
+    #[test]
+    fn batch_insert_multi_insert_wal_replays_identically() {
+        use crate::wal::{HEAP_RMID, HeapRecord, HeapRecordKind};
+
+        let dir = TempDir::new("heap_batch_wal");
+        let wal_dir = dir.join("wal");
+        let path = dir.join("heap");
+        let heap = HeapTable::create(&path).unwrap();
+        heap.enable_wal(&wal_dir).unwrap();
+        let rows: Vec<(HeapTupleHeader, Vec<Datum>)> = (0..8)
+            .map(|value| {
+                (
+                    HeapTupleHeader::new(xid(10), cid(0)),
+                    vec![Datum::Int4(value), Datum::Text(format!("row-{value}"))],
+                )
+            })
+            .collect();
+        heap.insert_batch(&rows).unwrap();
+        let original = all_pages(&heap);
+        heap.flush_wal().unwrap();
+        drop(heap);
+
+        let mut reader = WalReader::open(
+            &wal_dir,
+            TimelineId::FIRST,
+            rusty_wal::DEFAULT_SEGMENT_SIZE,
+            Lsn::ZERO,
+        )
+        .unwrap();
+        let mut kinds = Vec::new();
+        while let Some(record) = reader.next_record().unwrap() {
+            if record.rmid == HEAP_RMID {
+                kinds.push(HeapRecord::decode(&record.payload).unwrap().kind);
+            }
+        }
+        assert_eq!(kinds, vec![HeapRecordKind::MultiInsert]);
+
+        let replay = std::sync::Arc::new(HeapTable::create(dir.join("replay")).unwrap());
+        replay_heap_wal_full(&wal_dir, &replay);
+        assert_eq!(all_pages(&replay), original);
     }
 }

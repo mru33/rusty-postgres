@@ -25,6 +25,7 @@ use rusty_types::oid::{
 };
 use rusty_types::tsquery::TsQuery;
 use rusty_types::tsvector::TsVector;
+use rusty_types::typeio::decode_bytea_text;
 use rusty_types::uuid::Uuid;
 use rusty_types::xml::Xml;
 
@@ -1179,36 +1180,17 @@ fn to_xid8(value: &Datum) -> Result<Datum, FuncError> {
 fn to_bytea(value: &Datum) -> Result<Datum, FuncError> {
     match value {
         Datum::Bytea(bytes) => Ok(Datum::Bytea(bytes.clone())),
-        Datum::Text(text) => Ok(Datum::Bytea(parse_bytea_text(text)?)),
+        Datum::Text(text) => decode_bytea_text(text.as_bytes())
+            .map(Datum::Bytea)
+            .map_err(|error| {
+                let message = error.message().to_owned();
+                match error.sqlstate() {
+                    "22P02" => FuncError::InvalidTextRepresentation(message),
+                    "22023" => FuncError::InvalidArgument(message),
+                    sqlstate => FuncError::Runtime { sqlstate, message },
+                }
+            }),
         other => Err(undefined_cast(other, OID_BYTEA)),
-    }
-}
-
-/// Parses PostgreSQL's `bytea` input: hex (`\x...`), escape, or raw text.
-fn parse_bytea_text(text: &str) -> Result<Vec<u8>, FuncError> {
-    if let Some(hex) = text.strip_prefix("\\x") {
-        if hex.len() % 2 != 0 {
-            return Err(invalid_text("bytea", text));
-        }
-        let mut bytes = Vec::with_capacity(hex.len() / 2);
-        let digits = hex.as_bytes();
-        for pair in digits.chunks(2) {
-            let high = hex_digit(pair[0]).ok_or_else(|| invalid_text("bytea", text))?;
-            let low = hex_digit(pair[1]).ok_or_else(|| invalid_text("bytea", text))?;
-            bytes.push(high << 4 | low);
-        }
-        return Ok(bytes);
-    }
-    Ok(text.as_bytes().to_vec())
-}
-
-/// Decodes one hexadecimal digit.
-fn hex_digit(digit: u8) -> Option<u8> {
-    match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
-        b'A'..=b'F' => Some(digit - b'A' + 10),
-        _ => None,
     }
 }
 

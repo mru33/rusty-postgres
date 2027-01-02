@@ -100,8 +100,9 @@ impl<W: Write> CopyWriter<W> {
 
     /// Writes one row in PostgreSQL CSV COPY format.
     ///
-    /// Fields are comma-separated, `None` is an empty unquoted field, and
-    /// fields containing a comma, quote or line break are quoted.
+    /// Uses the default CSV delimiter, quote and NULL marker: fields are
+    /// comma-separated, `None` is an empty unquoted field, and empty strings
+    /// and fields containing a comma, quote or line break are quoted.
     ///
     /// # Errors
     ///
@@ -255,6 +256,9 @@ pub fn copy_text_row(values: &[Option<&str>]) -> Vec<u8> {
 }
 
 /// Encodes one row in PostgreSQL CSV COPY format, including the newline.
+///
+/// Uses the default CSV delimiter, quote and NULL marker. `None` is an
+/// unquoted empty field; empty strings and a lone `\.` value are quoted.
 pub fn copy_csv_row(values: &[Option<&str>]) -> Vec<u8> {
     let mut out = Vec::new();
     for (index, value) in values.iter().enumerate() {
@@ -264,9 +268,11 @@ pub fn copy_csv_row(values: &[Option<&str>]) -> Vec<u8> {
         let Some(value) = value else {
             continue;
         };
-        let needs_quotes = value
-            .bytes()
-            .any(|byte| matches!(byte, b',' | b'"' | b'\n' | b'\r'));
+        let needs_quotes = value.is_empty()
+            || (values.len() == 1 && *value == "\\.")
+            || value
+                .bytes()
+                .any(|byte| matches!(byte, b',' | b'"' | b'\n' | b'\r'));
         if needs_quotes {
             out.push(b'"');
             for byte in value.bytes() {
@@ -331,7 +337,7 @@ pub fn copy_binary_trailer() -> Vec<u8> {
 pub enum CopyTextFormat {
     /// PostgreSQL text COPY: backslash escapes, tab delimiter.
     Text,
-    /// PostgreSQL CSV COPY: quote doubling, comma delimiter.
+    /// PostgreSQL CSV COPY: configurable quoting, comma delimiter by default.
     Csv,
 }
 
@@ -342,9 +348,12 @@ pub struct CopyTextOptions {
     pub delimiter: u8,
     /// Quote character used by CSV.
     pub quote: u8,
-    /// Escape character used by text COPY.
+    /// Escape character used by text COPY and inside CSV quotes.
     pub escape: u8,
-    /// Byte sequence that represents SQL `NULL` in text COPY.
+    /// Byte sequence that represents SQL `NULL` (unquoted in CSV).
+    ///
+    /// Text COPY compares the raw field before decoding escapes. An empty
+    /// marker is supported in both text and CSV formats.
     pub null_marker: Vec<u8>,
     /// Whether the first row is a header to skip.
     pub header: bool,
@@ -468,6 +477,8 @@ impl<R: Read> CopyRowReader<R> {
 }
 
 /// Reads binary COPY rows from a stream of `CopyData` messages.
+///
+/// Legacy row OIDs are consumed but not returned with the row's fields.
 #[derive(Debug)]
 pub struct CopyBinaryReader<R: Read> {
     source: CopySource<R>,
@@ -502,7 +513,8 @@ impl<R: Read> CopyBinaryReader<R> {
     ///
     /// Returns [`PgWireError::TooLarge`] when a row exceeds `max_row_len`,
     /// [`PgWireError::Protocol`] for a bad signature, negative counts or
-    /// truncated data, and [`PgWireError::Io`] for I/O failures.
+    /// unsupported critical flags, invalid field lengths or truncated data,
+    /// and [`PgWireError::Io`] for I/O failures.
     pub fn next_row(&mut self) -> Result<Option<Vec<Option<Vec<u8>>>>, PgWireError> {
         if self.finished {
             return Ok(None);
@@ -518,7 +530,7 @@ impl<R: Read> CopyBinaryReader<R> {
                     .try_into()
                     .map_err(|_| PgWireError::Protocol("truncated binary COPY header"))?,
             );
-            if flags & !COPY_BINARY_FLAG_OIDS != 0 {
+            if flags as u32 & 0xffff_0000 & !(COPY_BINARY_FLAG_OIDS as u32) != 0 {
                 return Err(PgWireError::Protocol("unsupported binary COPY flags"));
             }
             let extension_len = i32::from_be_bytes(
@@ -544,11 +556,6 @@ impl<R: Read> CopyBinaryReader<R> {
             self.header_read = true;
         }
 
-        if self.flags & COPY_BINARY_FLAG_OIDS != 0 {
-            self.ensure(4)?;
-            self.source.consume(4);
-        }
-
         self.ensure(2)?;
         let count = i16::from_be_bytes(
             self.source.available()[..2]
@@ -563,16 +570,20 @@ impl<R: Read> CopyBinaryReader<R> {
         if count < 0 {
             return Err(PgWireError::Protocol("negative binary COPY field count"));
         }
-        if count as usize > self.max_row_len / 4 {
+        let has_oid = self.flags & COPY_BINARY_FLAG_OIDS != 0;
+        let total_fields = count as usize + usize::from(has_oid);
+        let min_row_len = 2 + total_fields * 4;
+        if min_row_len > self.max_row_len {
             return Err(PgWireError::TooLarge {
-                len: count as usize * 4,
+                len: min_row_len,
                 max: self.max_row_len,
             });
         }
 
         let mut fields = Vec::with_capacity((count as usize).min(64));
-        let mut row_len = 0usize;
-        for _ in 0..count {
+        let mut row_len = 2usize;
+        for index in 0..total_fields {
+            let is_oid = has_oid && index == 0;
             self.ensure(4)?;
             let len = i32::from_be_bytes(
                 self.source.available()[..4]
@@ -580,15 +591,18 @@ impl<R: Read> CopyBinaryReader<R> {
                     .map_err(|_| PgWireError::Protocol("truncated binary COPY field"))?,
             );
             self.source.consume(4);
+            row_len = row_len.saturating_add(4);
             if len == -1 {
-                fields.push(None);
+                if !is_oid {
+                    fields.push(None);
+                }
                 continue;
             }
             if len < 0 {
                 return Err(PgWireError::Protocol("invalid binary COPY field length"));
             }
             let len = len as usize;
-            row_len = row_len.saturating_add(4).saturating_add(len);
+            row_len = row_len.saturating_add(len);
             if row_len > self.max_row_len {
                 return Err(PgWireError::TooLarge {
                     len: row_len,
@@ -596,7 +610,9 @@ impl<R: Read> CopyBinaryReader<R> {
                 });
             }
             self.ensure(len)?;
-            fields.push(Some(self.source.available()[..len].to_vec()));
+            if !is_oid {
+                fields.push(Some(self.source.available()[..len].to_vec()));
+            }
             self.source.consume(len);
         }
         Ok(Some(fields))
@@ -706,59 +722,50 @@ fn parse_text_row(
     let mut fields = Vec::new();
     let mut field = Vec::new();
     let mut field_started = false;
-    let mut field_is_null = false;
+    let mut field_start = 0;
     let mut index = 0;
     while index < data.len() {
-        if !field_started && !options.null_marker.is_empty() {
-            let rest = &data[index..];
-            if rest.starts_with(&options.null_marker) {
-                let after = index + options.null_marker.len();
-                if after == data.len() {
-                    if eof {
-                        fields.push(None);
-                        return Ok(RowParse::Row(fields, after));
-                    }
-                    return Ok(RowParse::NeedMore);
-                }
-                let terminator = data[after];
-                if terminator == options.delimiter || terminator == b'\n' || terminator == b'\r' {
-                    if terminator == b'\r' && after + 1 == data.len() && !eof {
-                        return Ok(RowParse::NeedMore);
-                    }
-                    field_is_null = true;
-                    field_started = true;
-                    index = after;
-                    continue;
-                }
-            }
-        }
         let byte = data[index];
         match byte {
             b if b == options.delimiter => {
-                fields.push(finish_text_field(std::mem::take(&mut field), field_is_null));
-                field_is_null = false;
+                fields.push(finish_text_field(
+                    std::mem::take(&mut field),
+                    &data[field_start..index],
+                    &options.null_marker,
+                ));
                 field_started = false;
                 index += 1;
+                field_start = index;
             }
             b'\n' => {
-                if field.last() == Some(&b'\r') {
-                    field.pop();
-                }
-                fields.push(finish_text_field(std::mem::take(&mut field), field_is_null));
+                fields.push(finish_text_field(
+                    field,
+                    &data[field_start..index],
+                    &options.null_marker,
+                ));
                 return Ok(RowParse::Row(fields, index + 1));
             }
             b'\r' if index + 1 == data.len() && !eof => {
                 return Ok(RowParse::NeedMore);
             }
             b'\r' if data.get(index + 1) == Some(&b'\n') => {
-                fields.push(finish_text_field(std::mem::take(&mut field), field_is_null));
+                fields.push(finish_text_field(
+                    field,
+                    &data[field_start..index],
+                    &options.null_marker,
+                ));
                 return Ok(RowParse::Row(fields, index + 2));
             }
             b if b == options.escape => {
                 field_started = true;
                 if index + 1 >= data.len() {
                     if eof {
-                        return Err(PgWireError::Protocol("truncated COPY escape"));
+                        fields.push(finish_text_field(
+                            field,
+                            &data[field_start..index],
+                            &options.null_marker,
+                        ));
+                        return Ok(RowParse::Row(fields, data.len()));
                     }
                     return Ok(RowParse::NeedMore);
                 }
@@ -821,14 +828,22 @@ fn parse_text_row(
         }
     }
     if eof && (field_started || !fields.is_empty() || !field.is_empty()) {
-        fields.push(finish_text_field(field, field_is_null));
+        fields.push(finish_text_field(
+            field,
+            &data[field_start..],
+            &options.null_marker,
+        ));
         return Ok(RowParse::Row(fields, data.len()));
     }
     Ok(RowParse::NeedMore)
 }
 
-fn finish_text_field(field: Vec<u8>, is_null: bool) -> Option<Vec<u8>> {
-    if is_null { None } else { Some(field) }
+fn finish_text_field(field: Vec<u8>, raw: &[u8], null_marker: &[u8]) -> Option<Vec<u8>> {
+    if raw == null_marker {
+        None
+    } else {
+        Some(field)
+    }
 }
 
 fn parse_octal(bytes: &[u8]) -> (u8, usize) {
@@ -869,79 +884,54 @@ fn parse_csv_row(
     let mut field = Vec::new();
     let mut quoted = false;
     let mut in_quotes = false;
-    let mut after_quote = false;
     let mut field_started = false;
     let mut index = 0;
     while index < data.len() {
         let byte = data[index];
         if in_quotes {
-            if byte == options.quote {
-                if data.get(index + 1) == Some(&options.quote) {
-                    field.push(options.quote);
-                    index += 2;
-                } else if index + 1 == data.len() && !eof {
+            if byte == options.escape {
+                if let Some(&next) = data.get(index + 1) {
+                    if next == options.escape || next == options.quote {
+                        field.push(next);
+                        index += 2;
+                        continue;
+                    }
+                } else if !eof {
                     return Ok(RowParse::NeedMore);
-                } else {
-                    in_quotes = false;
-                    after_quote = true;
-                    index += 1;
                 }
+            }
+            if byte == options.quote {
+                in_quotes = false;
+                index += 1;
             } else {
                 field.push(byte);
                 index += 1;
             }
             continue;
         }
-        if after_quote {
-            match byte {
-                b if b == options.delimiter => {
-                    fields.push(finish_csv_field(std::mem::take(&mut field), quoted));
-                    quoted = false;
-                    after_quote = false;
-                    field_started = false;
-                    index += 1;
-                }
-                b'\n' => {
-                    fields.push(finish_csv_field(std::mem::take(&mut field), quoted));
-                    return Ok(RowParse::Row(fields, index + 1));
-                }
-                b'\r' if index + 1 == data.len() && !eof => {
-                    return Ok(RowParse::NeedMore);
-                }
-                b'\r' if data.get(index + 1) == Some(&b'\n') => {
-                    fields.push(finish_csv_field(std::mem::take(&mut field), quoted));
-                    return Ok(RowParse::Row(fields, index + 2));
-                }
-                _ => {
-                    return Err(PgWireError::Protocol(
-                        "unexpected byte after CSV closing quote",
-                    ));
-                }
-            }
-            continue;
-        }
         match byte {
             b if b == options.delimiter => {
-                fields.push(finish_csv_field(std::mem::take(&mut field), quoted));
+                fields.push(finish_csv_field(
+                    std::mem::take(&mut field),
+                    quoted,
+                    &options.null_marker,
+                ));
                 quoted = false;
                 field_started = false;
                 index += 1;
             }
             b'\n' => {
-                if field.last() == Some(&b'\r') {
-                    field.pop();
-                }
-                fields.push(finish_csv_field(std::mem::take(&mut field), quoted));
+                fields.push(finish_csv_field(field, quoted, &options.null_marker));
                 return Ok(RowParse::Row(fields, index + 1));
             }
             b'\r' if index + 1 == data.len() && !eof => {
                 return Ok(RowParse::NeedMore);
             }
             b'\r' if data.get(index + 1) == Some(&b'\n') => {
-                fields.push(finish_csv_field(std::mem::take(&mut field), quoted));
+                fields.push(finish_csv_field(field, quoted, &options.null_marker));
                 return Ok(RowParse::Row(fields, index + 2));
             }
-            b'"' if !field_started => {
+            b if b == options.quote => {
                 quoted = true;
                 in_quotes = true;
                 field_started = true;
@@ -958,16 +948,16 @@ fn parse_csv_row(
         if in_quotes {
             return Err(PgWireError::Protocol("unterminated quoted CSV field"));
         }
-        if field_started || !fields.is_empty() || !field.is_empty() || quoted || after_quote {
-            fields.push(finish_csv_field(field, quoted));
+        if field_started || !fields.is_empty() || !field.is_empty() {
+            fields.push(finish_csv_field(field, quoted, &options.null_marker));
             return Ok(RowParse::Row(fields, data.len()));
         }
     }
     Ok(RowParse::NeedMore)
 }
 
-fn finish_csv_field(field: Vec<u8>, quoted: bool) -> Option<Vec<u8>> {
-    if !quoted && field.is_empty() {
+fn finish_csv_field(field: Vec<u8>, quoted: bool, null_marker: &[u8]) -> Option<Vec<u8>> {
+    if !quoted && field == null_marker {
         None
     } else {
         Some(field)
@@ -994,6 +984,45 @@ mod tests {
             b"plain,,\"a,b\",\"say \"\"hi\"\"\"\n"
         );
         assert_eq!(copy_csv_row(&[Some("line\nbreak")]), b"\"line\nbreak\"\n");
+        assert_eq!(copy_csv_row(&[Some("\\.")]), b"\"\\.\"\n");
+        assert_eq!(copy_csv_row(&[Some("\\."), Some("x")]), b"\\.,x\n");
+    }
+
+    #[test]
+    fn csv_writer_preserves_empty_strings_and_nulls() {
+        let values = [
+            Some(""),
+            None,
+            Some("plain"),
+            Some(""),
+            None,
+            Some(""),
+            Some("a,b"),
+            Some("say \"hi\""),
+        ];
+        assert_eq!(
+            copy_csv_row(&values),
+            b"\"\",,plain,\"\",,\"\",\"a,b\",\"say \"\"hi\"\"\"\n"
+        );
+
+        let mut writer = CopyWriter::new(Vec::new(), 3);
+        writer.write_csv_row(&values).unwrap();
+        let stream = writer.finish().unwrap();
+        let mut reader = CopyRowReader::new_csv(stream.as_slice(), 1024, CopyTextOptions::csv());
+        assert_eq!(
+            reader.next_row().unwrap(),
+            Some(vec![
+                Some(Vec::new()),
+                None,
+                Some(b"plain".to_vec()),
+                Some(Vec::new()),
+                None,
+                Some(Vec::new()),
+                Some(b"a,b".to_vec()),
+                Some(b"say \"hi\"".to_vec()),
+            ])
+        );
+        assert_eq!(reader.next_row().unwrap(), None);
     }
 
     #[test]
@@ -1163,6 +1192,64 @@ mod tests {
     }
 
     #[test]
+    fn text_copy_empty_null_marker_and_raw_escapes() {
+        let mut options = CopyTextOptions::text();
+        options.null_marker.clear();
+        let input = b"\talpha\t\n\\t\tX\t";
+        let chunks: Vec<&[u8]> = input.chunks(1).collect();
+        assert_eq!(
+            text_rows(&chunks, options),
+            vec![
+                vec![None, Some(b"alpha".to_vec()), None],
+                vec![Some(b"\t".to_vec()), Some(b"X".to_vec()), None],
+            ]
+        );
+
+        let mut options = CopyTextOptions::text();
+        options.null_marker = b"NULL".to_vec();
+        let input = b"NULL\t\\116ULL\tNULLx\n";
+        let chunks: Vec<&[u8]> = input.chunks(1).collect();
+        assert_eq!(
+            text_rows(&chunks, options),
+            vec![vec![None, Some(b"NULL".to_vec()), Some(b"NULLx".to_vec())]]
+        );
+
+        let mut options = CopyTextOptions::text();
+        options.null_marker = b"\\".to_vec();
+        let input = b"\\\t\\\\\t\\\tX\tZ\n";
+        let chunks: Vec<&[u8]> = input.chunks(1).collect();
+        assert_eq!(
+            text_rows(&chunks, options),
+            vec![vec![
+                Some(b"\t\\".to_vec()),
+                Some(b"\tX".to_vec()),
+                Some(b"Z".to_vec()),
+            ]]
+        );
+    }
+
+    #[test]
+    fn text_copy_trailing_escape_at_eof() {
+        let mut options = CopyTextOptions::text();
+        options.null_marker = b"\\".to_vec();
+        assert_eq!(text_rows(&[b"\\"], options), vec![vec![Some(Vec::new())]]);
+
+        let mut options = CopyTextOptions::text();
+        options.null_marker.clear();
+        assert_eq!(text_rows(&[b"\\"], options), vec![vec![None]]);
+    }
+
+    #[test]
+    fn text_copy_preserves_escaped_carriage_return_at_line_end() {
+        let input = b"\\r\n\\r\r\n";
+        let chunks: Vec<&[u8]> = input.chunks(1).collect();
+        assert_eq!(
+            text_rows(&chunks, CopyTextOptions::text()),
+            vec![vec![Some(vec![b'\r'])], vec![Some(vec![b'\r'])]]
+        );
+    }
+
+    #[test]
     fn csv_copy_rows_with_embedded_newline() {
         let rows = csv_rows(&[b"a,b\n\"x,y\",\"line\nbreak\"\n"], CopyTextOptions::csv());
         assert_eq!(
@@ -1178,6 +1265,51 @@ mod tests {
     fn csv_copy_distinguishes_null_and_empty() {
         let rows = csv_rows(&[b",\"\"\n"], CopyTextOptions::csv());
         assert_eq!(rows, vec![vec![None, Some(Vec::new())]]);
+    }
+
+    #[test]
+    fn csv_copy_respects_custom_null_quote_and_escape() {
+        let mut options = CopyTextOptions::csv();
+        options.delimiter = b'|';
+        options.quote = b'\'';
+        options.escape = b'!';
+        options.null_marker = b"NULL".to_vec();
+        let input = b"NULL||''|'NULL'|NULLx|'a!'b!!c!x'|pre'mid'post|'line\r'\nNULL";
+        let chunks: Vec<&[u8]> = input.chunks(1).collect();
+        assert_eq!(
+            csv_rows(&chunks, options),
+            vec![
+                vec![
+                    None,
+                    Some(Vec::new()),
+                    Some(Vec::new()),
+                    Some(b"NULL".to_vec()),
+                    Some(b"NULLx".to_vec()),
+                    Some(b"a'b!c!x".to_vec()),
+                    Some(b"premidpost".to_vec()),
+                    Some(b"line\r".to_vec()),
+                ],
+                vec![None],
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_copy_custom_quote_can_also_be_escape() {
+        let mut options = CopyTextOptions::csv();
+        options.quote = b'\'';
+        options.escape = b'\'';
+        let input = b"'a''b',,'',x'y'z";
+        let chunks: Vec<&[u8]> = input.chunks(1).collect();
+        assert_eq!(
+            csv_rows(&chunks, options),
+            vec![vec![
+                Some(b"a'b".to_vec()),
+                None,
+                Some(Vec::new()),
+                Some(b"xyz".to_vec()),
+            ]]
+        );
     }
 
     #[test]
@@ -1233,13 +1365,67 @@ mod tests {
     #[test]
     fn binary_copy_skips_row_oids_when_flagged() {
         let header = copy_binary_header(0x0001_0000, &[]);
-        let mut row = vec![0, 0, 0, 7];
-        row.extend_from_slice(&copy_binary_row(&[Some(b"x")]));
+        let row = vec![0, 1, 0, 0, 0, 4, 0, 0, 0, 7, 0, 0, 0, 1, b'x'];
         let trailer = copy_binary_trailer();
         let stream = binary_stream(&[&header, &row, &trailer]);
         let mut reader = CopyBinaryReader::new(stream.as_slice(), 10_000, 10_000);
         assert_eq!(reader.next_row().unwrap(), Some(vec![Some(b"x".to_vec())]));
         assert_eq!(reader.flags(), 0x0001_0000);
+        assert_eq!(reader.next_row().unwrap(), None);
+    }
+
+    #[test]
+    fn binary_copy_ignores_noncritical_flags_and_rejects_critical_flags() {
+        let trailer = copy_binary_trailer();
+        let header = copy_binary_header(0xffff, &[]);
+        let stream = binary_stream(&[&header, &trailer]);
+        let mut reader = CopyBinaryReader::new(stream.as_slice(), 1024, 1024);
+        assert_eq!(reader.next_row().unwrap(), None);
+        assert_eq!(reader.flags(), 0xffff);
+
+        for flag in [0x0002_0000, i32::MIN] {
+            let header = copy_binary_header(flag, &[]);
+            let stream = binary_stream(&[&header, &trailer]);
+            let mut reader = CopyBinaryReader::new(stream.as_slice(), 1024, 1024);
+            assert!(matches!(reader.next_row(), Err(PgWireError::Protocol(_))));
+        }
+    }
+
+    #[test]
+    fn binary_copy_oid_lengths_and_fragmentation() {
+        let mut data = copy_binary_header(0x0001_0001, &[]);
+        for oid in [None, Some(&b""[..]), Some(&b"abcdefgh"[..])] {
+            let row = copy_binary_row(&[oid, Some(b"x")]);
+            data.extend_from_slice(&1i16.to_be_bytes());
+            data.extend_from_slice(&row[2..]);
+        }
+        data.extend_from_slice(&copy_binary_trailer());
+        let chunks: Vec<&[u8]> = data.chunks(1).collect();
+        let stream = binary_stream(&chunks);
+        let mut reader = CopyBinaryReader::new(stream.as_slice(), 1024, 1024);
+        for _ in 0..3 {
+            assert_eq!(reader.next_row().unwrap(), Some(vec![Some(b"x".to_vec())]));
+        }
+        assert_eq!(reader.next_row().unwrap(), None);
+        assert_eq!(reader.flags(), 0x0001_0001);
+    }
+
+    #[test]
+    fn binary_copy_rejects_invalid_or_oversized_oid() {
+        let header = copy_binary_header(0x0001_0000, &[]);
+        for row in [vec![0, 0, 255, 255, 255, 254], vec![0, 0, 0, 0, 0, 4, 1, 2]] {
+            let stream = binary_stream(&[&header, &row]);
+            let mut reader = CopyBinaryReader::new(stream.as_slice(), 1024, 1024);
+            assert!(matches!(reader.next_row(), Err(PgWireError::Protocol(_))));
+        }
+        let mut row = vec![0, 0, 0, 0, 0, 16];
+        row.extend_from_slice(&[0; 16]);
+        let stream = binary_stream(&[&header, &row]);
+        let mut reader = CopyBinaryReader::new(stream.as_slice(), 1024, 20);
+        assert!(matches!(
+            reader.next_row(),
+            Err(PgWireError::TooLarge { .. })
+        ));
     }
 
     #[test]

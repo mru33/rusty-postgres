@@ -18,6 +18,8 @@
 //! + -
 //! * / %
 //! ^
+//! AT TIME ZONE / AT LOCAL
+//! COLLATE
 //! unary + -
 //! ::  [ ]  .
 //! ```
@@ -132,6 +134,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>, ParseError> {
 /// synchronizes at a statement boundary and continues. Failed select targets
 /// become [`ExprKind::Error`] nodes. At most [`ERROR_BUDGET`] errors are
 /// recorded, followed by a final "too many errors" diagnostic.
+/// Lexical errors, including invalid Unicode string escapes, stop parsing.
 #[must_use]
 pub fn parse_sql_recover(sql: &str) -> ParseResult {
     if let Some(split) = split_inline_copy_data(sql) {
@@ -157,14 +160,11 @@ pub fn parse_sql_recover(sql: &str) -> ParseResult {
         }
         return result;
     }
-    match lex(sql) {
-        Err(error) => {
-            let parse_error = ParseError::from_lex(&error, sql);
-            ParseResult {
-                statements: Vec::new(),
-                diagnostics: vec![Diagnostic::from(parse_error).with_source(sql)],
-            }
-        }
+    match lex_with_offset(sql, sql, 0) {
+        Err(error) => ParseResult {
+            statements: Vec::new(),
+            diagnostics: vec![Diagnostic::from(error).with_source(sql)],
+        },
         Ok(tokens) => Parser::new(tokens, sql, true).parse_statements_recover(),
     }
 }
@@ -229,7 +229,68 @@ fn lex_with_offset(text: &str, source: &str, offset: usize) -> Result<Vec<Token>
             token.span.end += offset;
         }
     }
-    Ok(tokens)
+    resolve_unicode_strings(tokens)
+}
+
+fn resolve_unicode_strings(tokens: Vec<Token>) -> Result<Vec<Token>, ParseError> {
+    if !tokens
+        .iter()
+        .any(|token| matches!(token.kind, TokenKind::UnicodeString(_)))
+    {
+        return Ok(tokens);
+    }
+
+    // PostgreSQL resolves UESCAPE before grammar rules classify string tokens.
+    let mut resolved = Vec::with_capacity(tokens.len());
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(mut token) = tokens.next() {
+        if let TokenKind::UnicodeString(raw) = &token.kind {
+            let mut escape = '\\';
+            if matches!(tokens.peek().map(|t| &t.kind), Some(TokenKind::Ident(word)) if word == "uescape")
+            {
+                tokens.next();
+                let Some(escape_token) = tokens.next() else {
+                    return Err(ParseError::new(
+                        "UESCAPE must be followed by a simple string literal",
+                        token.span.end,
+                        "",
+                    ));
+                };
+                let TokenKind::String(text) = &escape_token.kind else {
+                    return Err(ParseError::new(
+                        "UESCAPE must be followed by a simple string literal",
+                        escape_token.span.start,
+                        escape_token.describe(),
+                    ));
+                };
+                let mut chars = text.chars();
+                escape = match (chars.next(), chars.next()) {
+                    (Some(c), None)
+                        if c.is_ascii()
+                            && !c.is_ascii_hexdigit()
+                            && !matches!(c, '+' | '\'' | '"')
+                            && !c.is_whitespace() =>
+                    {
+                        c
+                    }
+                    _ => {
+                        return Err(ParseError::new(
+                            "invalid Unicode escape character",
+                            escape_token.span.start,
+                            escape_token.describe(),
+                        ));
+                    }
+                };
+                token.span.end = escape_token.span.end;
+            }
+            let decoded = decode_unicode_escapes(raw, escape).map_err(|message| {
+                ParseError::new(message, token.span.start, token.describe())
+            })?;
+            token.kind = TokenKind::String(decoded);
+        }
+        resolved.push(token);
+    }
+    Ok(resolved)
 }
 
 fn attach_copy_data(statements: &mut [Statement], data: String) {
@@ -420,6 +481,13 @@ impl<'a> Parser<'a> {
         matches!(
             self.token_at(offset).kind,
             TokenKind::Ident(_) | TokenKind::QuotedIdent(_)
+        )
+    }
+
+    fn is_word_like(&self, offset: usize) -> bool {
+        matches!(
+            self.token_at(offset).kind,
+            TokenKind::Ident(_) | TokenKind::QuotedIdent(_) | TokenKind::Keyword(_)
         )
     }
 
@@ -966,20 +1034,32 @@ impl<'a> Parser<'a> {
             self.expect_keyword(Keyword::By)?;
             order_by = self.parse_order_by_list()?;
         }
+        let locking_before_limit = self.check_keyword(Keyword::For);
+        let mut locking = Vec::new();
+        if locking_before_limit {
+            while self.check_keyword(Keyword::For) {
+                locking.push(self.parse_locking_clause()?);
+            }
+        }
         let mut limit = None;
         let mut offset = None;
         let mut fetch = None;
+        let mut has_limit = false;
+        let mut has_offset = false;
         loop {
-            if self.eat_keyword(Keyword::Limit) {
+            if !has_limit && self.eat_keyword(Keyword::Limit) {
+                has_limit = true;
                 if self.eat_keyword(Keyword::All) {
                     limit = None;
                 } else {
                     limit = Some(self.parse_expr()?);
                 }
-            } else if self.eat_keyword(Keyword::Offset) {
+            } else if !has_offset && self.eat_keyword(Keyword::Offset) {
+                has_offset = true;
                 offset = Some(self.parse_expr()?);
                 let _ = self.eat_keyword(Keyword::Row) || self.eat_keyword(Keyword::Rows);
-            } else if self.check_keyword(Keyword::Fetch) {
+            } else if !has_limit && self.check_keyword(Keyword::Fetch) {
+                has_limit = true;
                 let fetch_start = self.peek().span.start;
                 self.bump();
                 fetch = Some(Box::new(self.parse_fetch_clause(fetch_start)?));
@@ -987,9 +1067,10 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let mut locking = Vec::new();
-        while self.check_keyword(Keyword::For) {
-            locking.push(self.parse_locking_clause()?);
+        if !locking_before_limit {
+            while self.check_keyword(Keyword::For) {
+                locking.push(self.parse_locking_clause()?);
+            }
         }
         Ok(SelectStmt {
             with,
@@ -1116,7 +1197,7 @@ impl<'a> Parser<'a> {
         let with = self.parse_with_clause()?;
         let with_span = with.span;
         match self.peek_keyword() {
-            Some(Keyword::Select) => {
+            Some(Keyword::Select | Keyword::Values | Keyword::Table) => {
                 Ok(Statement::Select(self.parse_select_stmt_with(Some(with))?))
             }
             Some(Keyword::Insert) => {
@@ -1212,8 +1293,9 @@ impl<'a> Parser<'a> {
                 span: table_span,
             })));
         }
-        if self.eat_keyword(Keyword::Values) {
+        if self.check_keyword(Keyword::Values) {
             let start = self.peek().span.start;
+            self.bump();
             let mut rows = Vec::new();
             loop {
                 self.expect_punct(Punct::LeftParen)?;
@@ -1433,7 +1515,9 @@ impl<'a> Parser<'a> {
 
     fn try_parse_qualified_wildcard(&mut self) -> Result<Option<(ObjectName, Span)>, ParseError> {
         let start = self.peek().span.start;
-        if !self.is_ident_like(0) {
+        if !self.is_ident_like(0)
+            && !matches!(self.peek().kind, TokenKind::Keyword(keyword) if keyword_can_be_name(keyword))
+        {
             return Ok(None);
         }
         let mut offset = 1;
@@ -1444,21 +1528,16 @@ impl<'a> Parser<'a> {
             if matches!(&self.token_at(offset + 1).kind, TokenKind::Operator(op) if op == "*") {
                 break;
             }
-            if self.is_ident_like(offset + 1) {
+            if self.is_word_like(offset + 1) {
                 offset += 2;
             } else {
                 return Ok(None);
             }
         }
-        let mut parts = vec![self.parse_ident()?];
-        while self.check_punct(Punct::Dot)
-            && matches!(
-                self.token_at(1).kind,
-                TokenKind::Ident(_) | TokenKind::QuotedIdent(_)
-            )
-        {
+        let mut parts = vec![self.parse_name_ident()?];
+        while self.check_punct(Punct::Dot) && self.is_word_like(1) {
             self.bump();
-            parts.push(self.parse_ident()?);
+            parts.push(self.parse_word_ident()?);
         }
         self.expect_punct(Punct::Dot)?;
         let star = self.advance();
@@ -1996,8 +2075,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn catalog_function(name: &str, args: Vec<Expr>, span: Span) -> Expr {
+        let mut expr = Self::system_function(name, args, span);
+        if let ExprKind::Function(call) = &mut expr.kind {
+            Self::qualify_catalog(&mut call.name);
+        }
+        expr
+    }
+
+    fn qualify_catalog(name: &mut ObjectName) {
+        name.parts.insert(
+            0,
+            Ident {
+                value: "pg_catalog".to_owned(),
+                quoted: false,
+                span: name.span,
+            },
+        );
+    }
+
     fn parse_comparison(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_like_level()?;
+        // Plain comparisons are non-associative; quantified operators have higher precedence.
+        let mut plain_comparison = false;
         loop {
             if self.check_word("overlaps") {
                 let start = expr.span.start;
@@ -2020,7 +2120,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 left_items.extend(right_items);
-                expr = Self::system_function("overlaps", left_items, self.span_from(start));
+                expr = Self::catalog_function("overlaps", left_items, self.span_from(start));
                 continue;
             }
             let op = match self.peek_operator().as_deref() {
@@ -2032,6 +2132,9 @@ impl<'a> Parser<'a> {
                 Some(">=") => BinaryOp::GtEq,
                 _ => break,
             };
+            if plain_comparison {
+                return Err(self.syntax_error());
+            }
             let start = expr.span.start;
             self.bump();
             if let Some(quantifier) = self.parse_quantifier() {
@@ -2048,6 +2151,7 @@ impl<'a> Parser<'a> {
             } else {
                 let right = self.parse_like_level()?;
                 expr = Self::binary(op, expr, right, self.span_from(start));
+                plain_comparison = true;
             }
         }
         Ok(expr)
@@ -2066,7 +2170,7 @@ impl<'a> Parser<'a> {
 
     fn parse_any_all_right(&mut self) -> Result<AnyAllRight, ParseError> {
         self.expect_punct(Punct::LeftParen)?;
-        let right = if self.check_keyword(Keyword::Select) {
+        let right = if self.looks_like_select() {
             AnyAllRight::Subquery(Box::new(self.parse_select_stmt()?))
         } else {
             AnyAllRight::Array(Box::new(self.parse_expr()?))
@@ -2117,7 +2221,7 @@ impl<'a> Parser<'a> {
                 };
             } else if self.eat_keyword(Keyword::In) {
                 self.expect_punct(Punct::LeftParen)?;
-                if self.check_keyword(Keyword::Select) {
+                if self.looks_like_select() {
                     let subquery = self.parse_select_stmt()?;
                     self.expect_punct(Punct::RightParen)?;
                     expr = Expr {
@@ -2298,11 +2402,57 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_exponent(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = self.parse_unary()?;
+        let mut expr = self.parse_at_time_zone()?;
         while self.eat_operator("^") {
             let start = expr.span.start;
-            let right = self.parse_unary()?;
+            let right = self.parse_at_time_zone()?;
             expr = Self::binary(BinaryOp::Exp, expr, right, self.span_from(start));
+        }
+        Ok(expr)
+    }
+
+    fn parse_at_time_zone(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_collation()?;
+        while self.check_word("at")
+            && matches!(self.word_at(1).as_deref(), Some("time" | "local"))
+        {
+            let start = expr.span.start;
+            self.bump();
+            if self.eat_word("local") {
+                let zone = Self::catalog_function(
+                    "current_setting",
+                    vec![Expr {
+                        kind: ExprKind::Literal(crate::ast::Literal::String(
+                            "TimeZone".to_owned(),
+                        )),
+                        span: self.span_from(start),
+                    }],
+                    self.span_from(start),
+                );
+                expr = Self::catalog_function("timezone", vec![zone, expr], self.span_from(start));
+            } else {
+                self.expect_word("time")?;
+                self.expect_word("zone")?;
+                let zone = self.parse_collation()?;
+                expr = Self::catalog_function("timezone", vec![zone, expr], self.span_from(start));
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_collation(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_unary()?;
+        while self.eat_keyword(Keyword::Collate) {
+            let start = expr.span.start;
+            let collation = self.parse_object_name()?;
+            expr = Expr {
+                kind: ExprKind::Collate {
+                    expr: Box::new(expr),
+                    collation,
+                },
+                span: self.span_from(start),
+            };
+            expr = self.parse_postfix_tail(expr)?;
         }
         Ok(expr)
     }
@@ -2333,7 +2483,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = self.parse_primary()?;
+        let expr = self.parse_primary()?;
+        self.parse_postfix_tail(expr)
+    }
+
+    fn parse_postfix_tail(&mut self, mut expr: Expr) -> Result<Expr, ParseError> {
         loop {
             let start = expr.span.start;
             if self.eat_punct(Punct::DoubleColon) {
@@ -2390,39 +2544,6 @@ impl<'a> Parser<'a> {
                     },
                     span: self.span_from(start),
                 };
-            } else if self.eat_keyword(Keyword::Collate) {
-                let collation = self.parse_object_name()?;
-                expr = Expr {
-                    kind: ExprKind::Collate {
-                        expr: Box::new(expr),
-                        collation,
-                    },
-                    span: self.span_from(start),
-                };
-            } else if self.check_word("at")
-                && matches!(self.word_at(1).as_deref(), Some("time" | "local"))
-            {
-                self.bump();
-                if self.eat_word("local") {
-                    let zone = Self::system_function(
-                        "current_setting",
-                        vec![Expr {
-                            kind: ExprKind::Literal(crate::ast::Literal::String(
-                                "TimeZone".to_owned(),
-                            )),
-                            span: self.span_from(start),
-                        }],
-                        self.span_from(start),
-                    );
-                    expr =
-                        Self::system_function("timezone", vec![zone, expr], self.span_from(start));
-                } else {
-                    self.expect_word("time")?;
-                    self.expect_word("zone")?;
-                    let zone = self.parse_unary()?;
-                    expr =
-                        Self::system_function("timezone", vec![zone, expr], self.span_from(start));
-                }
             } else {
                 break;
             }
@@ -2455,10 +2576,6 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::Parameter(index),
                     span: token.span,
                 })
-            }
-            TokenKind::UnicodeString(raw) => {
-                self.bump();
-                self.parse_unicode_string(raw, token.span)
             }
             TokenKind::BitString(value) => {
                 self.bump();
@@ -2664,7 +2781,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(_) | TokenKind::QuotedIdent(_) => self.parse_identifier_expr(),
             TokenKind::Keyword(keyword) if keyword_can_be_name(keyword) => {
-                self.parse_keyword_identifier_expr()
+                self.parse_identifier_expr()
             }
             _ => Err(self.syntax_error()),
         }
@@ -2697,29 +2814,6 @@ impl<'a> Parser<'a> {
         self.bump();
         self.expect_punct(Punct::RightParen)?;
         Ok(Some(precision))
-    }
-
-    /// Parses an expression that starts with a keyword usable as an object or
-    /// column name, such as `type`, `key` or `rows`.
-    fn parse_keyword_identifier_expr(&mut self) -> Result<Expr, ParseError> {
-        let start = self.peek().span.start;
-        let mut parts = vec![self.parse_word_ident()?];
-        while self.check_punct(Punct::Dot) {
-            self.bump();
-            parts.push(self.parse_word_ident()?);
-        }
-        let name_span = self.span_from(start);
-        if self.check_punct(Punct::LeftParen) {
-            let name = ObjectName {
-                parts,
-                span: name_span,
-            };
-            return self.parse_function_call(name, start);
-        }
-        Ok(Expr {
-            kind: ExprKind::ColumnRef(ColumnRef { parts }),
-            span: name_span,
-        })
     }
 
     fn starts_interval_literal(&self) -> bool {
@@ -2837,36 +2931,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_unicode_string(&mut self, raw: String, span: Span) -> Result<Expr, ParseError> {
-        let escape = if matches!(&self.peek().kind, TokenKind::Ident(word) if word == "uescape") {
-            self.bump();
-            let text = self.parse_string()?;
-            let mut chars = text.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None)
-                    if !c.is_ascii_hexdigit() && c != '+' && c != '\'' && !c.is_whitespace() =>
-                {
-                    c
-                }
-                _ => {
-                    return Err(ParseError::new(
-                        "invalid Unicode escape character",
-                        span.start,
-                        "UESCAPE",
-                    ));
-                }
-            }
-        } else {
-            '\\'
-        };
-        let decoded = decode_unicode_escapes(&raw, escape)
-            .map_err(|message| ParseError::new(message, span.start, format!("U&'{raw}'")))?;
-        Ok(Expr {
-            kind: ExprKind::Literal(Literal::String(decoded)),
-            span,
-        })
-    }
-
     fn parse_parenthesized_expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {
         self.expect_punct(Punct::LeftParen)?;
         let mut items = Vec::new();
@@ -2968,10 +3032,10 @@ impl<'a> Parser<'a> {
 
     fn parse_identifier_expr(&mut self) -> Result<Expr, ParseError> {
         let start = self.peek().span.start;
-        let mut parts = vec![self.parse_ident()?];
-        while self.check_punct(Punct::Dot) && self.is_ident_like(1) {
+        let mut parts = vec![self.parse_name_ident()?];
+        while self.check_punct(Punct::Dot) && self.is_word_like(1) {
             self.bump();
-            parts.push(self.parse_ident()?);
+            parts.push(self.parse_word_ident()?);
         }
         let name_span = self.span_from(start);
         if self.check_punct(Punct::LeftParen) {
@@ -2992,7 +3056,7 @@ impl<'a> Parser<'a> {
         mut name: ObjectName,
         start: usize,
     ) -> Result<Expr, ParseError> {
-        if name.parts.len() == 1 {
+        if name.parts.len() == 1 && !name.parts[0].quoted {
             match name.parts[0].value.as_str() {
                 "json_exists" => {
                     return self.parse_json_function(start, JsonFunctionKind::Exists);
@@ -3010,10 +3074,13 @@ impl<'a> Parser<'a> {
         self.expect_punct(Punct::LeftParen)?;
         if name.parts.len() == 1 {
             let base = name.parts[0].value.clone();
-            if matches!(
-                base.as_str(),
-                "json_object" | "json_array" | "json_objectagg" | "json_arrayagg"
-            ) {
+            let special_syntax = !name.parts[0].quoted;
+            if special_syntax
+                && matches!(
+                    base.as_str(),
+                    "json_object" | "json_array" | "json_objectagg" | "json_arrayagg"
+                )
+            {
                 let base_span = name.parts[0].span;
                 let (result_name, args, order_by) = self.parse_json_constructor_args(&base)?;
                 let call_name = if result_name == base {
@@ -3033,22 +3100,36 @@ impl<'a> Parser<'a> {
                 );
             }
             if base == "make_interval" {
-                let args = self.parse_make_interval_args(start)?;
+                let all = self.eat_keyword(Keyword::All);
+                if all
+                    && (self.check_punct(Punct::RightParen)
+                        || self.check_operator("*")
+                        || self.check_word("variadic"))
+                {
+                    return Err(self.syntax_error());
+                }
+                let args = self.parse_make_interval_args(start, all)?;
                 return self.finish_function_call(
                     name, args, false, false, false, Vec::new(), start,
                 );
             }
-            if base == "trim" && !self.call_has_named_argument() {
+            if special_syntax && base == "trim" {
+                if self.call_has_named_argument() {
+                    return Err(self.syntax_error());
+                }
                 let (trim_name, args) = self.parse_trim_args()?;
                 name.parts[0].value = trim_name;
+                Self::qualify_catalog(&mut name);
                 return self.finish_function_call(
                     name, args, false, false, false, Vec::new(), start,
                 );
             }
-            if let Some(args) = self.parse_special_function_args(&base)? {
-                return self.finish_function_call(
-                    name, args, false, false, false, Vec::new(), start,
-                );
+            if special_syntax {
+                if let Some(args) = self.parse_special_function_args(&base)? {
+                    return self.finish_function_call(
+                        name, args, false, false, false, Vec::new(), start,
+                    );
+                }
             }
         }
         let mut distinct = false;
@@ -3056,7 +3137,11 @@ impl<'a> Parser<'a> {
         let mut variadic = false;
         let mut args = Vec::new();
         let mut order_by = Vec::new();
-        if self.eat_keyword(Keyword::Distinct) {
+        let all = self.eat_keyword(Keyword::All);
+        if all && (self.check_punct(Punct::RightParen) || self.check_operator("*")) {
+            return Err(self.syntax_error());
+        }
+        if !all && self.eat_keyword(Keyword::Distinct) {
             distinct = true;
         }
         if self.check_operator("*")
@@ -3067,6 +3152,9 @@ impl<'a> Parser<'a> {
         } else if !self.check_punct(Punct::RightParen) {
             loop {
                 if self.eat_word("variadic") {
+                    if all {
+                        return Err(self.syntax_error());
+                    }
                     variadic = true;
                 }
                 if self.starts_named_argument() {
@@ -3222,7 +3310,11 @@ impl<'a> Parser<'a> {
     /// Parses the argument list of `make_interval`, supporting PostgreSQL's
     /// named-argument notation (`days => 2`, `days := 2`) by placing every
     /// argument in its positional slot and filling omitted parameters with 0.
-    fn parse_make_interval_args(&mut self, start: usize) -> Result<Vec<FunctionArg>, ParseError> {
+    fn parse_make_interval_args(
+        &mut self,
+        start: usize,
+        all: bool,
+    ) -> Result<Vec<FunctionArg>, ParseError> {
         const PARAMETERS: [&str; 7] = [
             "years", "months", "weeks", "days", "hours", "mins", "secs",
         ];
@@ -3268,7 +3360,13 @@ impl<'a> Parser<'a> {
                     }
                     positional.push(value);
                 }
-                if !self.eat_punct(Punct::Comma) || self.check_punct(Punct::RightParen) {
+                if !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+                if self.check_punct(Punct::RightParen) {
+                    if all {
+                        return Err(self.syntax_error());
+                    }
                     break;
                 }
             }
@@ -3546,6 +3644,9 @@ impl<'a> Parser<'a> {
                     args.push(FunctionArg::Expr(self.parse_expr()?));
                 }
             }
+        }
+        if args.is_empty() {
+            return Err(self.syntax_error());
         }
         self.expect_punct(Punct::RightParen)?;
         Ok((function.to_owned(), args))
@@ -4284,6 +4385,7 @@ impl<'a> Parser<'a> {
         stop: impl Fn(&str) -> bool,
     ) -> Result<TypeName, ParseError> {
         let start = self.peek().span.start;
+        let quoted = matches!(self.peek().kind, TokenKind::QuotedIdent(_));
         let mut words = Vec::new();
         match &self.peek().kind {
             TokenKind::Ident(value) | TokenKind::QuotedIdent(value) => {
@@ -4302,50 +4404,108 @@ impl<'a> Parser<'a> {
             _ => return Err(self.syntax_error()),
         }
         self.bump();
+        let mut qualified = false;
         while self.eat_punct(Punct::Dot) {
+            qualified = true;
             let part = self.parse_word_ident()?;
             if let Some(last) = words.last_mut() {
                 last.push('.');
                 last.push_str(&part.value);
             }
         }
-        let mut modifiers = Vec::new();
-        let mut array_dims = Vec::new();
-        loop {
-            if modifiers.is_empty() && self.check_punct(Punct::LeftParen) {
-                modifiers = self.parse_type_modifiers()?;
-                continue;
-            }
-            if self.check_word("array")
-                && matches!(self.token_at(1).kind, TokenKind::Punct(Punct::LeftBracket))
-            {
-                self.bump();
-                self.parse_type_array_dims(&mut array_dims)?;
-                continue;
-            }
-            match &self.peek().kind {
-                TokenKind::Ident(value) | TokenKind::QuotedIdent(value) => {
-                    if stop(value) || value == "at" {
-                        break;
-                    }
-                    words.push(value.clone());
-                    self.bump();
+
+        let base = words[0].clone();
+        let special = !quoted && !qualified;
+        if special {
+            match base.as_str() {
+                "double" if self.eat_word("precision") => {
+                    words.push("precision".to_owned());
                 }
-                TokenKind::Keyword(
-                    Keyword::With | Keyword::Without | Keyword::Zone | Keyword::To,
-                ) => {
-                    let keyword = self.peek_keyword().unwrap_or(Keyword::With);
-                    let text = keyword.as_str().to_ascii_lowercase();
-                    if stop(&text) {
-                        break;
+                "character" | "char" | "nchar" | "bit" => {
+                    if self.eat_word("varying") {
+                        words.push("varying".to_owned());
                     }
-                    self.bump();
-                    words.push(text);
                 }
-                _ => break,
+                "national" if self.eat_word("character") => {
+                    words.push("character".to_owned());
+                    if self.eat_word("varying") {
+                        words.push("varying".to_owned());
+                    }
+                }
+                "national" if self.eat_word("char") => {
+                    words.push("char".to_owned());
+                    if self.eat_word("varying") {
+                        words.push("varying".to_owned());
+                    }
+                }
+                _ => {}
             }
         }
-        self.parse_type_array_dims(&mut array_dims)?;
+
+        let mut modifiers = Vec::new();
+        if special && matches!(base.as_str(), "time" | "timestamp") {
+            if self.check_punct(Punct::LeftParen) {
+                modifiers = self.parse_type_modifiers()?;
+            }
+            if matches!(self.peek_keyword(), Some(Keyword::With | Keyword::Without))
+                && self.word_eq_at(1, "time")
+                && self.word_eq_at(2, "zone")
+            {
+                let qualifier = if self.eat_keyword(Keyword::With) {
+                    "with"
+                } else {
+                    self.expect_keyword(Keyword::Without)?;
+                    "without"
+                };
+                words.push(qualifier.to_owned());
+                words.push("time".to_owned());
+                self.bump();
+                words.push("zone".to_owned());
+                self.bump();
+            }
+        } else if special && base == "interval" {
+            if self.check_punct(Punct::LeftParen) {
+                modifiers = self.parse_type_modifiers()?;
+            } else if let Some(field) = self.peek_word().filter(|word| is_interval_field(word)) {
+                words.push(field.clone());
+                self.bump();
+                if self.eat_keyword(Keyword::To) {
+                    let Some(end) = self.peek_word() else {
+                        return Err(self.syntax_error());
+                    };
+                    let valid = matches!(
+                        (field.as_str(), end.as_str()),
+                        ("year", "month")
+                            | ("day", "hour" | "minute" | "second")
+                            | ("hour", "minute" | "second")
+                            | ("minute", "second")
+                    );
+                    if !valid {
+                        return Err(self.syntax_error());
+                    }
+                    words.push("to".to_owned());
+                    words.push(end);
+                    self.bump();
+                }
+                if words.last().is_some_and(|word| word == "second")
+                    && self.check_punct(Punct::LeftParen)
+                {
+                    modifiers = self.parse_type_modifiers()?;
+                }
+            }
+        } else if self.check_punct(Punct::LeftParen) {
+            modifiers = self.parse_type_modifiers()?;
+        }
+        let mut array_dims = Vec::new();
+        if self.eat_keyword(Keyword::Array) {
+            if self.check_punct(Punct::LeftBracket) {
+                self.parse_type_array_dims(&mut array_dims)?;
+            } else {
+                array_dims.push(None);
+            }
+        } else {
+            self.parse_type_array_dims(&mut array_dims)?;
+        }
         Ok(TypeName {
             words,
             modifiers,
@@ -4397,50 +4557,38 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let columns = if self.check_punct(Punct::LeftParen)
-            && !matches!(self.token_at(1).kind, TokenKind::Keyword(Keyword::Select))
-        {
-            self.bump();
-            let mut columns = Vec::new();
-            loop {
-                let mut column = self.parse_word_ident()?;
-                while self.eat_punct(Punct::Dot) {
-                    column = self.parse_word_ident()?;
-                }
-                while self.check_punct(Punct::LeftBracket) {
-                    self.skip_balanced_brackets()?;
-                }
-                columns.push(column);
-                if !self.eat_punct(Punct::Comma) {
-                    break;
+        let columns = if self.check_punct(Punct::LeftParen) {
+            let saved_index = self.index;
+            let saved_prev_end = self.prev_end;
+            match self.parse_insert_columns() {
+                Ok(columns) => columns,
+                Err(_) => {
+                    self.index = saved_index;
+                    self.prev_end = saved_prev_end;
+                    Vec::new()
                 }
             }
-            self.expect_punct(Punct::RightParen)?;
-            columns
         } else {
             Vec::new()
         };
         let overriding = self.parse_overriding_opt()?;
-        let source = if self.eat_keyword(Keyword::Values) {
-            let mut rows = Vec::new();
-            loop {
-                self.expect_punct(Punct::LeftParen)?;
-                let mut row = Vec::new();
-                if !self.check_punct(Punct::RightParen) {
-                    loop {
-                        row.push(self.parse_expr()?);
-                        if !self.eat_punct(Punct::Comma) {
-                            break;
-                        }
-                    }
-                }
-                self.expect_punct(Punct::RightParen)?;
-                rows.push(row);
-                if !self.eat_punct(Punct::Comma) {
-                    break;
-                }
+        let source = if self.check_keyword(Keyword::Values) {
+            let query = self.parse_select_stmt()?;
+            if matches!(&query.body, SelectBody::Values { .. })
+                && query.with.is_none()
+                && query.order_by.is_empty()
+                && query.limit.is_none()
+                && query.offset.is_none()
+                && query.fetch.is_none()
+                && query.locking.is_empty()
+            {
+                let SelectBody::Values { rows, .. } = query.body else {
+                    unreachable!();
+                };
+                InsertSource::Values(rows)
+            } else {
+                InsertSource::Select(Box::new(query))
             }
-            InsertSource::Values(rows)
         } else if self.eat_keyword(Keyword::Default) {
             self.expect_keyword(Keyword::Values)?;
             InsertSource::DefaultValues
@@ -4464,6 +4612,31 @@ impl<'a> Parser<'a> {
             returning,
             span: self.span_from(start),
         })
+    }
+
+    fn parse_insert_columns(&mut self) -> Result<Vec<Ident>, ParseError> {
+        // This production is speculative, so its token consumption must be reversible.
+        if !self.eat_punct(Punct::LeftParen) {
+            return Err(self.syntax_error());
+        }
+        let mut columns = Vec::new();
+        loop {
+            let mut column = self.parse_word_ident()?;
+            while self.eat_punct(Punct::Dot) {
+                column = self.parse_word_ident()?;
+            }
+            while self.check_punct(Punct::LeftBracket) {
+                self.skip_balanced_brackets()?;
+            }
+            columns.push(column);
+            if !self.eat_punct(Punct::Comma) {
+                break;
+            }
+        }
+        if !self.eat_punct(Punct::RightParen) {
+            return Err(self.syntax_error());
+        }
+        Ok(columns)
     }
 
     fn parse_on_conflict(&mut self) -> Result<Option<OnConflict>, ParseError> {
@@ -7215,7 +7388,9 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_balanced_brackets(&mut self) -> Result<(), ParseError> {
-        self.expect_punct(Punct::LeftBracket)?;
+        if !self.eat_punct(Punct::LeftBracket) {
+            return Err(self.syntax_error());
+        }
         let mut depth = 1usize;
         while depth > 0 {
             if self.eat_punct(Punct::LeftBracket) {
@@ -10933,6 +11108,9 @@ fn decode_unicode_escapes(raw: &str, escape: char) -> Result<String, String> {
     while index < chars.len() {
         let c = chars[index];
         if c != escape {
+            if c == '\0' {
+                return Err("invalid Unicode escape value".to_string());
+            }
             out.push(c);
             index += 1;
             continue;
@@ -10944,20 +11122,40 @@ fn decode_unicode_escapes(raw: &str, escape: char) -> Result<String, String> {
         if next == escape {
             out.push(escape);
             index += 1;
-        } else if next == '+' {
-            index += 1;
-            let code = read_hex(&chars, &mut index, 6)?;
-            out.push(
-                char::from_u32(code).ok_or_else(|| "invalid Unicode escape value".to_string())?,
-            );
         } else {
-            let code = read_hex(&chars, &mut index, 4)?;
+            let mut code = read_unicode_code(&chars, &mut index)?;
+            if (0xd800..=0xdbff).contains(&code) {
+                if chars.get(index) != Some(&escape) {
+                    return Err("invalid Unicode surrogate pair".to_string());
+                }
+                index += 1;
+                let low = read_unicode_code(&chars, &mut index)?;
+                if !(0xdc00..=0xdfff).contains(&low) {
+                    return Err("invalid Unicode surrogate pair".to_string());
+                }
+                code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+            } else if (0xdc00..=0xdfff).contains(&code) {
+                return Err("invalid Unicode surrogate pair".to_string());
+            }
+            if code == 0 {
+                return Err("invalid Unicode escape value".to_string());
+            }
             out.push(
                 char::from_u32(code).ok_or_else(|| "invalid Unicode escape value".to_string())?,
             );
         }
     }
     Ok(out)
+}
+
+fn read_unicode_code(chars: &[char], index: &mut usize) -> Result<u32, String> {
+    let digits = if chars.get(*index) == Some(&'+') {
+        *index += 1;
+        6
+    } else {
+        4
+    };
+    read_hex(chars, index, digits)
 }
 
 fn read_hex(chars: &[char], index: &mut usize, count: usize) -> Result<u32, String> {

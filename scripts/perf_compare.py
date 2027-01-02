@@ -125,10 +125,10 @@ class Pg:
             fields[chr(part[0])] = part[1:].decode(errors="replace")
         return fields.get("M", repr(payload))
 
-    def query(self, sql: str) -> tuple[list[str], list[list[str]], str]:
+    def query(self, sql: str) -> tuple[list[str], list[list[str | None]], str]:
         self._send(b"Q", sql.encode() + b"\x00")
         columns: list[str] = []
-        rows: list[list[str]] = []
+        rows: list[list[str | None]] = []
         tag = ""
         while True:
             typ, payload = self._recv_msg()
@@ -145,12 +145,12 @@ class Pg:
             elif typ == b"D":
                 ncols = struct.unpack("!H", payload[:2])[0]
                 off = 2
-                row = []
+                row: list[str | None] = []
                 for _ in range(ncols):
                     size = struct.unpack("!i", payload[off : off + 4])[0]
                     off += 4
                     if size == -1:
-                        row.append(None)  # type: ignore[arg-type]
+                        row.append(None)
                     else:
                         row.append(payload[off : off + size].decode(errors="replace"))
                         off += size
@@ -201,9 +201,20 @@ def fmt_ms(ms: float) -> str:
     return f"{ms:.2f}ms"
 
 
-def bench_query(conn: Pg, name: str, sql: str, iters: int = 1, warmup: bool = True) -> dict:
+def check_result(sql: str, rows: list[list[str | None]], tag: str,
+                 expected_rows: list[list[str | None]], expected_tag: str) -> None:
+    if rows != expected_rows or tag != expected_tag:
+        raise RuntimeError(
+            f"unexpected result for {sql!r}: rows={rows!r}, tag={tag!r}; "
+            f"expected rows={expected_rows!r}, tag={expected_tag!r}"
+        )
+
+
+def bench_query(conn: Pg, name: str, sql: str, expected_rows: list[list[str | None]],
+                expected_tag: str, iters: int = 1, warmup: bool = True) -> dict:
     if warmup:
-        conn.query(sql)
+        _cols, rows_out, tag = conn.query(sql)
+        check_result(sql, rows_out, tag, expected_rows, expected_tag)
     times = []
     rows = 0
     tag = ""
@@ -211,6 +222,7 @@ def bench_query(conn: Pg, name: str, sql: str, iters: int = 1, warmup: bool = Tr
         t0 = time.perf_counter()
         _cols, rows_out, tag = conn.query(sql)
         times.append(time.perf_counter() - t0)
+        check_result(sql, rows_out, tag, expected_rows, expected_tag)
         rows = len(rows_out)
     total = sum(times)
     avg = total / len(times)
@@ -226,7 +238,7 @@ def bench_query(conn: Pg, name: str, sql: str, iters: int = 1, warmup: bool = Tr
     }
 
 
-def run_workload(conn: Pg, rows_n: int, point_selects: int) -> list[dict]:
+def run_workload(conn: Pg, rows_n: int, point_selects: int, payload_padding: int = 0) -> list[dict]:
     results: list[dict] = []
 
     conn.query("DROP TABLE IF EXISTS bench_items")
@@ -237,14 +249,16 @@ def run_workload(conn: Pg, rows_n: int, point_selects: int) -> list[dict]:
     conn.query(f"INSERT INTO bench_groups VALUES {values}")
 
     # insert batch
+    padding = "x" * payload_padding
     value_sql = ",".join(
-        f"({i},{(i % 100) + 1},{i * 7 % 1000},'payload-{i}')"
+        f"({i},{(i % 100) + 1},{i * 7 % 1000},'payload-{i}{padding}')"
         for i in range(1, rows_n + 1)
     )
     insert_sql = f"INSERT INTO bench_items VALUES {value_sql}"
     t0 = time.perf_counter()
     _cols, _rows, tag = conn.query(insert_sql)
     insert_ms = (time.perf_counter() - t0) * 1000.0
+    check_result("insert batch", _rows, tag, [], f"INSERT 0 {rows_n}")
     results.append({
         "name": f"insert batch ({rows_n} rows)",
         "iters": 1,
@@ -258,13 +272,14 @@ def run_workload(conn: Pg, rows_n: int, point_selects: int) -> list[dict]:
 
     # point selects
     conn.query("SELECT id, v, payload FROM bench_items WHERE id = 1")
-    t0 = time.perf_counter()
+    point_ms = 0.0
     for i in range(1, point_selects + 1):
         pk = ((i - 1) % rows_n) + 1
+        t0 = time.perf_counter()
         _cols, rows, _tag = conn.query(f"SELECT id, v, payload FROM bench_items WHERE id = {pk}")
-        if len(rows) != 1:
-            raise RuntimeError(f"point select id={pk} returned {len(rows)} rows")
-    point_ms = (time.perf_counter() - t0) * 1000.0
+        point_ms += (time.perf_counter() - t0) * 1000.0
+        check_result(f"point select id={pk}", rows, _tag,
+                     [[str(pk), str(pk * 7 % 1000), f"payload-{pk}{padding}"]], "SELECT 1")
     results.append({
         "name": f"point selects ({point_selects} by PK)",
         "iters": point_selects,
@@ -281,6 +296,8 @@ def run_workload(conn: Pg, rows_n: int, point_selects: int) -> list[dict]:
         conn,
         f"seq scan aggregate ({rows_n} rows)",
         "SELECT count(*), sum(v) FROM bench_items",
+        [[str(rows_n), str(sum(i * 7 % 1000 for i in range(1, rows_n + 1)))]],
+        "SELECT 1",
         iters=5,
     ))
 
@@ -289,6 +306,8 @@ def run_workload(conn: Pg, rows_n: int, point_selects: int) -> list[dict]:
         conn,
         f"join aggregate ({rows_n} rows)",
         "SELECT count(*), sum(i.v) FROM bench_items i JOIN bench_groups g ON g.id = i.grp",
+        [[str(rows_n), str(sum(i * 7 % 1000 for i in range(1, rows_n + 1)))]],
+        "SELECT 1",
         iters=5,
     ))
 
@@ -297,9 +316,17 @@ def run_workload(conn: Pg, rows_n: int, point_selects: int) -> list[dict]:
         conn,
         "update (indexed/filter by PK range)",
         f"UPDATE bench_items SET v = v + 1 WHERE id <= {max(1, rows_n // 10)}",
+        [],
+        f"UPDATE {max(1, rows_n // 10)}",
         iters=5,
         warmup=False,
     ))
+    update_n = max(1, rows_n // 10)
+    sql = f"SELECT sum(v) FROM bench_items WHERE id <= {update_n}"
+    _cols, rows, tag = conn.query(sql)
+    check_result(sql, rows, tag,
+                 [[str(sum(i * 7 % 1000 for i in range(1, update_n + 1)) + 5 * update_n)]],
+                 "SELECT 1")
 
     # simple delete + count (delete a small slice each time is messy with warmup; do deterministic ops)
     # Use a dedicated table for delete benchmark.
@@ -311,6 +338,10 @@ def run_workload(conn: Pg, rows_n: int, point_selects: int) -> list[dict]:
     t0 = time.perf_counter()
     _cols, _rows, tag = conn.query(f"DELETE FROM bench_delete WHERE id <= {del_n}")
     del_ms = (time.perf_counter() - t0) * 1000.0
+    check_result("delete", _rows, tag, [], f"DELETE {del_n}")
+    sql = "SELECT count(*) FROM bench_delete"
+    _cols, rows, tag = conn.query(sql)
+    check_result(sql, rows, tag, [["0"]], "SELECT 1")
     results.append({
         "name": f"delete ({del_n} rows)",
         "iters": 1,
@@ -488,9 +519,11 @@ def main() -> None:
     ap.add_argument("--mode", choices=["both", "rusty", "postgres"], default="both")
     ap.add_argument("--rows", type=int, default=1000)
     ap.add_argument("--point-selects", type=int, default=200)
+    ap.add_argument("--payload-padding", type=int, default=0,
+                    help="number of extra ASCII bytes per payload (default: 0)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--keep", action="store_true")
-    ap.add_argument("--workdir")
+    ap.add_argument("--workdir", help="parent directory for the temporary benchmark directory")
     # rusty native
     ap.add_argument("--postgres", help="path to rusty postgres binary")
     ap.add_argument("--initdb", help="path to rusty initdb binary")
@@ -505,6 +538,10 @@ def main() -> None:
     ap.add_argument("--docker-down-volumes", action="store_true", help="also remove docker volumes on --docker-down")
     ap.add_argument("--docker-timeout", type=float, default=120.0)
     args = ap.parse_args()
+    if args.rows < 1 or args.point_selects < 1:
+        ap.error("--rows and --point-selects must be positive")
+    if args.payload_padding < 0:
+        ap.error("--payload-padding must be nonnegative")
 
     mode = args.mode
     docker_ok = docker_available()
@@ -515,14 +552,16 @@ def main() -> None:
         print(f"# perf_compare: falling back to rusty-only ({reason})", file=sys.stderr)
         mode = "rusty"
 
-    workdir = Path(args.workdir) if args.workdir else Path(tempfile.mkdtemp(prefix="rusty-perf-cmp-"))
-    workdir.mkdir(parents=True, exist_ok=True)
+    if args.workdir:
+        Path(args.workdir).mkdir(parents=True, exist_ok=True)
+    workdir = Path(tempfile.mkdtemp(prefix="rusty-perf-cmp-", dir=args.workdir))
 
     report: dict = {
         "mode_requested": args.mode,
         "mode_actual": mode,
         "rows": args.rows,
         "point_selects": args.point_selects,
+        "payload_padding": args.payload_padding,
         "rusty": None,
         "postgres": None,
     }
@@ -539,7 +578,7 @@ def main() -> None:
             rusty_info["initdb_bin"] = str(initdb_bin)
             conn = Pg(rusty_info["host"], rusty_info["port"], rusty_info["user"], rusty_info["db"])
             try:
-                results = run_workload(conn, args.rows, args.point_selects)
+                results = run_workload(conn, args.rows, args.point_selects, args.payload_padding)
             finally:
                 conn.close()
             report["rusty"] = {
@@ -568,7 +607,7 @@ def main() -> None:
                 pg_info["note"] = "baseline was already running (--no-docker-start)"
             conn = Pg(args.pg_host, args.pg_port, args.pg_user, args.pg_db)
             try:
-                results = run_workload(conn, args.rows, args.point_selects)
+                results = run_workload(conn, args.rows, args.point_selects, args.payload_padding)
             finally:
                 conn.close()
             report["postgres"] = pg_info
@@ -593,6 +632,9 @@ def main() -> None:
     print(f"- mode: {report['mode_actual']} (requested: {report['mode_requested']})")
     print(f"- rows: {args.rows}")
     print(f"- point_selects: {args.point_selects}")
+    print(f"- payload_padding: {args.payload_padding} bytes")
+    if "workdir" in report:
+        print(f"- workdir: {report['workdir']}")
     print()
     if report.get("rusty"):
         summarize_env(report["rusty"], "rusty-postgres")

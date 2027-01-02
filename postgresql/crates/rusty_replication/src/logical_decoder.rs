@@ -1409,6 +1409,19 @@ impl LogicalDecoder {
                     }
                 }
             }
+            HeapRecordKind::MultiDelete => {
+                for offset in heap.multi_delete_offsets().map_err(map_heap_error)? {
+                    if let Some(values) = self.tuple_store.remove(&(heap.block, offset)) {
+                        if let Some(old) = self.publish(
+                            relation_id,
+                            ChangeOp::Delete,
+                            columns_for(relation.as_ref(), &values),
+                        ) {
+                            self.push_change(xid, Change::Delete { relation_id, old }, lsn);
+                        }
+                    }
+                }
+            }
             HeapRecordKind::MarkUpdated => {}
         }
         if relation_id < FIRST_NORMAL_RELATION_OID {
@@ -2001,6 +2014,56 @@ mod tests {
                 assert_eq!(old[1].value.as_deref(), Some("gone"));
             }
             other => panic!("expected delete, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multi_delete_reconstructs_each_old_tuple() {
+        let mut wal = WalFixture::new("logical_multi_delete");
+        wal.logical(LogicalRecord::Begin {
+            xid: 80,
+            commit_time: 0,
+        });
+        wal.logical(LogicalRecord::Relation(relation(RELATION_ID)));
+        insert(
+            &mut wal,
+            80,
+            0,
+            0,
+            &[Datum::Int4(1), Datum::Text("first".to_owned())],
+        );
+        insert(
+            &mut wal,
+            80,
+            0,
+            1,
+            &[Datum::Int4(2), Datum::Text("second".to_owned())],
+        );
+        wal.heap(&HeapRecord::multi_delete(0, 80, 80, 0, &[1, 0]).unwrap());
+        wal.logical(LogicalRecord::Commit {
+            xid: 80,
+            commit_lsn: Lsn::new(1),
+            end_lsn: Lsn::new(2),
+            commit_time: 0,
+        });
+        let dir = wal.finish();
+
+        let decoder = decode(&dir, None);
+        let changes = &decoder.completed()[0].changes;
+        assert_eq!(changes.len(), 4);
+        match &changes[2] {
+            Change::Delete { old, .. } => {
+                assert_eq!(old[0].value.as_deref(), Some("2"));
+                assert_eq!(old[1].value.as_deref(), Some("second"));
+            }
+            other => panic!("expected first delete, got {other:?}"),
+        }
+        match &changes[3] {
+            Change::Delete { old, .. } => {
+                assert_eq!(old[0].value.as_deref(), Some("1"));
+                assert_eq!(old[1].value.as_deref(), Some("first"));
+            }
+            other => panic!("expected second delete, got {other:?}"),
         }
     }
 

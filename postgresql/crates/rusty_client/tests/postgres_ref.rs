@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use rusty_client::{
     BinaryValue, Client, ClientOptions, CopyFormat, CopyOptions, FormatCode, SslMode, Value,
+    decode_copy_csv, decode_copy_text, encode_copy_csv, encode_copy_text,
 };
 
 fn options_from_dsn(dsn: &str) -> Option<ClientOptions> {
@@ -102,6 +103,347 @@ fn reference_client() -> Client {
 
 #[test]
 #[ignore = "requires RUSTY_REF_DSN pointing at a stock PostgreSQL server"]
+fn bytea_text_input_and_output_match_stock_postgres() {
+    let mut client = reference_client();
+    for output in ["hex", "escape"] {
+        client
+            .simple_query(&format!("SET bytea_output = '{output}'"))
+            .unwrap();
+        for input in [
+            "",
+            "\\x",
+            "\\x \t\n\r",
+            "\\x00 ff\t41",
+            r" \000\377\\ ",
+            r"\0000\3777",
+            "é",
+        ] {
+            let expected = rusty_types::typeio::decode_bytea_text(input.as_bytes()).unwrap();
+            let result = client.execute("SELECT $1::bytea", &[Some(input)]).unwrap();
+            assert_eq!(result.get_bytes(0, 0).unwrap(), expected, "{input:?}");
+        }
+    }
+
+    for input in ["\\x0", "\\x0 0", "\\xGG", r"\q", r"\12", r"\400", "a\0b"] {
+        let expected = rusty_types::typeio::decode_bytea_text(input.as_bytes()).unwrap_err();
+        let error = client
+            .execute("SELECT $1::bytea", &[Some(input)])
+            .unwrap_err();
+        assert_eq!(error.sqlstate(), Some(expected.sqlstate()), "{input:?}");
+    }
+    client.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires RUSTY_REF_DSN pointing at a stock PostgreSQL server"]
+fn csv_custom_escape_matches_stock_postgres() {
+    let mut client = reference_client();
+    client
+        .simple_query("CREATE TEMP TABLE csv_escape_ref (a text, b text, c text, d text, e text)")
+        .unwrap();
+    let options = CopyOptions {
+        format: CopyFormat::Csv,
+        escape: Some('!'),
+        ..CopyOptions::default()
+    };
+    let input = b"\"a!zb\",\"a!\"b\",\"a!!b\",\"a!,b\",\"line!\nnext\"\n";
+    client
+        .copy_in_with_options("COPY csv_escape_ref FROM STDIN", &options, input)
+        .unwrap();
+    let result = client
+        .simple_query("SELECT a, b, c, d, e FROM csv_escape_ref")
+        .unwrap();
+    let reference: Vec<Option<String>> = result[0].rows[0]
+        .iter()
+        .map(|value| {
+            value
+                .as_ref()
+                .map(|bytes| String::from_utf8(bytes.clone()).unwrap())
+        })
+        .collect();
+    assert_eq!(
+        reference,
+        vec![
+            Some("a!zb".to_owned()),
+            Some("a\"b".to_owned()),
+            Some("a!b".to_owned()),
+            Some("a!,b".to_owned()),
+            Some("line!\nnext".to_owned()),
+        ]
+    );
+    assert_eq!(decode_copy_csv(input, &options).unwrap(), vec![reference]);
+    client.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires RUSTY_REF_DSN pointing at a stock PostgreSQL server"]
+fn csv_mixed_quoted_fields_match_stock_postgres() {
+    let mut client = reference_client();
+    client
+        .simple_query(
+            "CREATE TEMP TABLE csv_mixed_ref (a text, b text, c text, d text, e text, f text)",
+        )
+        .unwrap();
+    let default_options = CopyOptions {
+        format: CopyFormat::Csv,
+        null: Some("NULL".to_owned()),
+        ..CopyOptions::default()
+    };
+    let custom_options = CopyOptions {
+        format: CopyFormat::Csv,
+        delimiter: Some(';'),
+        quote: Some('\''),
+        escape: Some('!'),
+        null: Some("NULL".to_owned()),
+        ..CopyOptions::default()
+    };
+    let cases: [(&CopyOptions, &[u8], &str, &str); 2] = [
+        (
+            &default_options,
+            b"ab\"c,d\"ef,N\"UL\"L,NULL,a\"\"b,ab\"q\"\"r\"z,pre\"line\nbreak\"post\n",
+            "abc,def",
+            "abq\"rz",
+        ),
+        (
+            &custom_options,
+            b"ab'c;d'ef;N'UL'L;NULL;a''b;ab'q!'r'z;pre'line\nbreak'post\n",
+            "abc;def",
+            "abq'rz",
+        ),
+    ];
+    for (options, input, first, escaped) in cases {
+        client.simple_query("TRUNCATE csv_mixed_ref").unwrap();
+        client
+            .copy_in_with_options("COPY csv_mixed_ref FROM STDIN", options, input)
+            .unwrap();
+        let result = client
+            .simple_query("SELECT a, b, c, d, e, f FROM csv_mixed_ref")
+            .unwrap();
+        let reference: Vec<Option<String>> = result[0].rows[0]
+            .iter()
+            .map(|value| {
+                value
+                    .as_ref()
+                    .map(|bytes| String::from_utf8(bytes.clone()).unwrap())
+            })
+            .collect();
+        assert_eq!(
+            reference,
+            vec![
+                Some(first.to_owned()),
+                Some("NULL".to_owned()),
+                None,
+                Some("ab".to_owned()),
+                Some(escaped.to_owned()),
+                Some("preline\nbreakpost".to_owned()),
+            ]
+        );
+        assert_eq!(decode_copy_csv(input, options).unwrap(), vec![reference]);
+    }
+    client.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires RUSTY_REF_DSN pointing at a stock PostgreSQL server"]
+fn copy_record_terminators_match_stock_postgres() {
+    let mut client = reference_client();
+    client
+        .simple_query("CREATE TEMP TABLE copy_lines_ref (id int, value text)")
+        .unwrap();
+    let text = CopyOptions::default();
+    let csv = CopyOptions {
+        format: CopyFormat::Csv,
+        ..CopyOptions::default()
+    };
+    let cases: [(&CopyOptions, &[u8], &str); 7] = [
+        (&text, b"1\tfirst\n2\tsecond\n", "first"),
+        (&text, b"1\tfirst\r2\tsecond\r", "first"),
+        (&text, b"1\tfirst\r\n2\tsecond\r\n", "first"),
+        (&text, b"1\tfirst\\\nline\n2\tsecond\n", "first\nline"),
+        (&csv, b"1,first\n2,second\n", "first"),
+        (&csv, b"1,first\r2,second\r", "first"),
+        (
+            &csv,
+            b"1,\"first\r\nline\"\r\n2,second\r\n",
+            "first\r\nline",
+        ),
+    ];
+    for (options, input, first) in cases {
+        client.simple_query("TRUNCATE copy_lines_ref").unwrap();
+        client
+            .copy_in_with_options("COPY copy_lines_ref FROM STDIN", options, input)
+            .unwrap();
+        let result = client
+            .simple_query("SELECT id, value FROM copy_lines_ref ORDER BY id")
+            .unwrap();
+        let expected = vec![
+            vec![Some("1".to_owned()), Some(first.to_owned())],
+            vec![Some("2".to_owned()), Some("second".to_owned())],
+        ];
+        let reference: Vec<Vec<Option<String>>> = result[0]
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|value| {
+                        value
+                            .as_ref()
+                            .map(|bytes| String::from_utf8(bytes.clone()).unwrap())
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(reference, expected);
+        let decoded = match options.format {
+            CopyFormat::Csv => decode_copy_csv(input, options),
+            _ => decode_copy_text(input, options),
+        }
+        .unwrap();
+        assert_eq!(decoded, reference, "input: {input:?}");
+    }
+    for (options, input) in [
+        (&text, b"1\tfirst\n2\tsecond\r".as_slice()),
+        (&csv, b"1,first\n2,second\r".as_slice()),
+    ] {
+        client.simple_query("TRUNCATE copy_lines_ref").unwrap();
+        let error = client
+            .copy_in_with_options("COPY copy_lines_ref FROM STDIN", options, input)
+            .unwrap_err();
+        assert_eq!(error.sqlstate(), Some("22P04"));
+        let decoded = match options.format {
+            CopyFormat::Csv => decode_copy_csv(input, options),
+            _ => decode_copy_text(input, options),
+        };
+        assert!(decoded.is_err());
+    }
+    client.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires RUSTY_REF_DSN pointing at a stock PostgreSQL server"]
+fn csv_single_column_end_marker_roundtrips_with_stock_postgres() {
+    let mut client = reference_client();
+    client
+        .simple_query("CREATE TEMP TABLE csv_marker_ref (value text)")
+        .unwrap();
+    let default_options = CopyOptions {
+        format: CopyFormat::Csv,
+        ..CopyOptions::default()
+    };
+    let custom_options = CopyOptions {
+        format: CopyFormat::Csv,
+        quote: Some('\''),
+        escape: Some('\\'),
+        ..CopyOptions::default()
+    };
+    let rows = vec![vec![Some("before")], vec![Some("\\.")], vec![Some("after")]];
+    for options in [&default_options, &custom_options] {
+        client.simple_query("TRUNCATE csv_marker_ref").unwrap();
+        let input = encode_copy_csv(&rows, options);
+        client
+            .copy_in_with_options("COPY csv_marker_ref FROM STDIN", options, &input)
+            .unwrap();
+        let result = client
+            .simple_query("SELECT value FROM csv_marker_ref ORDER BY value COLLATE \"C\"")
+            .unwrap();
+        assert_eq!(
+            result[0].rows,
+            vec![
+                vec![Some(b"\\.".to_vec())],
+                vec![Some(b"after".to_vec())],
+                vec![Some(b"before".to_vec())],
+            ]
+        );
+        let output = client
+            .copy_out_with_options("COPY csv_marker_ref TO STDOUT", options)
+            .unwrap();
+        assert_eq!(output.data, input);
+    }
+    client.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires RUSTY_REF_DSN pointing at a stock PostgreSQL server"]
+fn copy_option_literals_match_stock_postgres_with_both_string_modes() {
+    let mut client = reference_client();
+    client
+        .simple_query("CREATE TEMP TABLE copy_literal_ref (id int, value text)")
+        .unwrap();
+    let text_options = CopyOptions {
+        delimiter: Some('|'),
+        null: Some("\\N'!".to_owned()),
+        ..CopyOptions::default()
+    };
+    let csv_options = CopyOptions {
+        format: CopyFormat::Csv,
+        delimiter: Some(';'),
+        quote: Some('\''),
+        escape: Some('\\'),
+        null: Some("\\N".to_owned()),
+        ..CopyOptions::default()
+    };
+    for mode in ["on", "off"] {
+        client
+            .simple_query(&format!("SET standard_conforming_strings = {mode}"))
+            .unwrap();
+        for (options, values) in [
+            (
+                &text_options,
+                vec![
+                    vec![Some("1"), None],
+                    vec![Some("2"), Some("\\N'!")],
+                    vec![Some("3"), Some("a|b")],
+                ],
+            ),
+            (
+                &csv_options,
+                vec![
+                    vec![Some("1"), None],
+                    vec![Some("2"), Some("\\N")],
+                    vec![Some("3"), Some("a'b\\c")],
+                ],
+            ),
+        ] {
+            client.simple_query("TRUNCATE copy_literal_ref").unwrap();
+            let input = match options.format {
+                CopyFormat::Csv => encode_copy_csv(&values, options),
+                _ => encode_copy_text(&values, options),
+            };
+            client
+                .copy_in_with_options("COPY copy_literal_ref FROM STDIN", options, &input)
+                .unwrap();
+            let result = client
+                .simple_query("SELECT id, value FROM copy_literal_ref ORDER BY id")
+                .unwrap();
+            let expected: Vec<Vec<Option<Vec<u8>>>> = values
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|value| value.map(|s| s.as_bytes().to_vec()))
+                        .collect()
+                })
+                .collect();
+            assert_eq!(result[0].rows, expected, "mode={mode}, options={options:?}");
+            let output = client
+                .copy_out_with_options("COPY copy_literal_ref TO STDOUT", options)
+                .unwrap();
+            assert_eq!(output.data, input, "mode={mode}, options={options:?}");
+        }
+    }
+    let nul_option = CopyOptions {
+        null: Some("bad\0marker".to_owned()),
+        ..CopyOptions::default()
+    };
+    let error = client
+        .copy_in_with_options("COPY copy_literal_ref FROM STDIN", &nul_option, b"")
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), Some("22021"));
+    client.simple_query("SELECT 1").unwrap();
+    client.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires RUSTY_REF_DSN pointing at a stock PostgreSQL server"]
 fn binary_parameters_and_results_work_against_stock_postgres() {
     let mut client = reference_client();
     let result = client
@@ -146,6 +488,118 @@ fn binary_parameters_and_results_work_against_stock_postgres() {
         .expect("connection remains usable");
     assert_eq!(after[0].rows[0][0].as_deref(), Some(b"1".as_slice()));
     client.close().expect("close");
+}
+
+#[test]
+#[ignore = "requires RUSTY_REF_DSN pointing at a stock PostgreSQL server"]
+fn typed_binary_parameters_declare_types_to_stock_postgres() {
+    let mut client = reference_client();
+    let result = client
+        .execute_typed(
+            "SELECT $1",
+            &[Value::Binary(BinaryValue::Int4(42))],
+            &[FormatCode::Binary],
+        )
+        .unwrap();
+    assert_eq!(
+        result.typed_rows().unwrap(),
+        vec![vec![Value::Binary(BinaryValue::Int4(42))]]
+    );
+
+    let result = client
+        .execute_typed(
+            "SELECT $1, $1::int8, $2::bytea, $3::int4, $4",
+            &[
+                Value::Binary(BinaryValue::Int4(42)),
+                Value::Text("\\x00ff".to_owned()),
+                Value::Null,
+                Value::Binary(BinaryValue::Unknown {
+                    type_oid: 25,
+                    bytes: b"word".to_vec(),
+                }),
+            ],
+            &[FormatCode::Binary],
+        )
+        .unwrap();
+    assert_eq!(
+        result.typed_rows().unwrap(),
+        vec![vec![
+            Value::Binary(BinaryValue::Int4(42)),
+            Value::Binary(BinaryValue::Int8(42)),
+            Value::Binary(BinaryValue::Bytea(vec![0, 255])),
+            Value::Null,
+            Value::Binary(BinaryValue::Text("word".to_owned())),
+        ]]
+    );
+    let result = client
+        .execute_typed(
+            "SELECT $1::int4, $2::int4, $3::text",
+            &[
+                Value::Binary(BinaryValue::Unknown {
+                    type_oid: 0,
+                    bytes: 42i32.to_be_bytes().to_vec(),
+                }),
+                Value::Text("5".to_owned()),
+                Value::Null,
+            ],
+            &[FormatCode::Binary],
+        )
+        .unwrap();
+    assert_eq!(
+        result.typed_rows().unwrap(),
+        vec![vec![
+            Value::Binary(BinaryValue::Int4(42)),
+            Value::Binary(BinaryValue::Int4(5)),
+            Value::Null,
+        ]]
+    );
+    client.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires RUSTY_REF_DSN pointing at a stock PostgreSQL server"]
+fn large_extended_parameter_counts_match_stock_postgres() {
+    let mut client = reference_client();
+    for count in [32768, 65535] {
+        let name = format!("large_params_{count}");
+        let statement = client
+            .prepare(&name, &format!("SELECT ${count}"), &vec![23; count])
+            .unwrap();
+        assert_eq!(statement.parameter_oids, vec![23; count]);
+
+        let mut text_parameters = vec![None; count];
+        text_parameters[count - 1] = Some("42");
+        let result = client.execute_prepared(&name, &text_parameters).unwrap();
+        assert_eq!(result.get_i32(0, 0).unwrap(), 42);
+
+        let mut binary_parameters = vec![Value::Null; count];
+        binary_parameters[count - 1] = Value::Binary(BinaryValue::Int4(42));
+        let result = client
+            .execute_prepared_typed(&name, &binary_parameters, &[FormatCode::Binary])
+            .unwrap();
+        assert_eq!(result.get_i32(0, 0).unwrap(), 42);
+        client.close_prepared(&name).unwrap();
+    }
+
+    let count = usize::from(u16::MAX) + 1;
+    assert!(
+        client
+            .prepare("too_many", "SELECT 1", &vec![23; count])
+            .is_err()
+    );
+    assert!(client.execute("SELECT 1", &vec![None; count]).is_err());
+    assert!(
+        client
+            .execute_typed("SELECT 1", &[], &vec![FormatCode::Text; count])
+            .is_err()
+    );
+    assert_eq!(
+        client.simple_query("SELECT 42").unwrap()[0]
+            .get_i32(0, 0)
+            .unwrap(),
+        42
+    );
+    client.close().unwrap();
 }
 
 #[test]

@@ -639,18 +639,24 @@ impl ToastRelation {
         if total_len > MAX_TUPLE_SIZE {
             return Err(HeapError::TooLarge);
         }
-        if self.index.get(toast_id, 0)?.is_some() {
-            return self.fetch_indexed(toast_id, total_len);
-        }
-        Err(HeapError::Storage(StorageError::Corrupt(format!(
-            "toast value {toast_id} has no index entry"
-        ))))
+        let Some(first_chunk) = self.index.get(toast_id, 0)? else {
+            return Err(HeapError::Storage(StorageError::Corrupt(format!(
+                "toast value {toast_id} has no index entry"
+            ))));
+        };
+        self.fetch_indexed(toast_id, total_len, first_chunk)
     }
 
-    fn fetch_indexed(&self, toast_id: u64, total_len: usize) -> Result<Vec<u8>, HeapError> {
+    fn fetch_indexed(
+        &self,
+        toast_id: u64,
+        total_len: usize,
+        first_chunk: (u32, u16),
+    ) -> Result<Vec<u8>, HeapError> {
         let mut out = Vec::with_capacity(total_len);
+        let mut indexed_chunk = Some(first_chunk);
         for sequence in 0..u32::try_from(MAX_CHUNKS).unwrap_or(u32::MAX) {
-            let Some((block, offset)) = self.index.get(toast_id, sequence)? else {
+            let Some((block, offset)) = indexed_chunk.take() else {
                 break;
             };
             let page = self.store.read(block)?;
@@ -666,12 +672,14 @@ impl ToastRelation {
                     "toast chunk has sequence {chunk_sequence}, expected {sequence}"
                 )));
             }
-            if next_block != TOAST_NO_NEXT_BLOCK
-                && self.index.get(toast_id, sequence + 1)? != Some((next_block, next_offset))
-            {
-                return Err(HeapError::Corrupt(
-                    "toast chain does not match the index".into(),
-                ));
+            if next_block != TOAST_NO_NEXT_BLOCK {
+                let next_chunk = self.index.get(toast_id, sequence + 1)?;
+                if next_chunk != Some((next_block, next_offset)) {
+                    return Err(HeapError::Corrupt(
+                        "toast chain does not match the index".into(),
+                    ));
+                }
+                indexed_chunk = next_chunk;
             }
             out.extend_from_slice(data);
             if out.len() > total_len {

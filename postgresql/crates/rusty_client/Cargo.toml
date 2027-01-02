@@ -10,6 +10,7 @@ description = "libpq-equivalent PostgreSQL client for Rusty PostgreSQL."
 rusty_crypto = { path = "../rusty_crypto" }
 rusty_pgwire = { path = "../rusty_pgwire" }
 rusty_tls = { path = "../rusty_tls" }
+rusty_types = { path = "../rusty_types" }
 
 [dev-dependencies]
 rusty_initdb = { path = "../rusty_initdb" }

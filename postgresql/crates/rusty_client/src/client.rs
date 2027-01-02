@@ -560,6 +560,8 @@ impl Client {
     ///
     /// Parameters are sent in text format; `None` is SQL `NULL`. Use an
     /// explicit cast such as `$1::int4` when the server cannot infer a type.
+    /// More than 65,535 parameters returns a protocol error without sending
+    /// the query.
     pub fn execute(
         &mut self,
         sql: &str,
@@ -571,8 +573,8 @@ impl Client {
             .collect();
 
         let mut batch = Vec::new();
-        batch.extend(protocol::parse("", sql, &[]));
-        batch.extend(protocol::bind("", "", &encoded, &[]));
+        batch.extend(protocol::parse("", sql, &[])?);
+        batch.extend(protocol::bind("", "", &encoded, &[])?);
         batch.extend(protocol::describe(StatementTarget::Portal, ""));
         batch.extend(protocol::execute("", 0));
         batch.extend(encode_sync());
@@ -583,9 +585,12 @@ impl Client {
     /// Runs one statement with typed parameters and explicit result formats.
     ///
     /// Each [`Value`] selects its own parameter format code: text values are
-    /// sent as text, typed binary values as binary, and `NULL` as text. Empty
+    /// sent as text, typed binary values as binary, and `NULL` as text. Binary
+    /// values with known OIDs declare them in Parse; text, `NULL` and
+    /// zero-OID binary parameter types are inferred by the server. Empty
     /// `result_formats` asks for text results; otherwise the slice supplies a
-    /// format per result column.
+    /// format per result column. More than 65,535 parameters or format codes
+    /// returns a protocol error without sending the query.
     pub fn execute_typed(
         &mut self,
         sql: &str,
@@ -594,16 +599,26 @@ impl Client {
     ) -> Result<QueryResult, ClientError> {
         let (formats, values) = encode_values(parameters);
         let references: Vec<Option<&[u8]>> = values.iter().map(|value| value.as_deref()).collect();
+        let mut parameter_oids: Vec<i32> = parameters
+            .iter()
+            .map(|value| match value {
+                Value::Binary(value) => value.type_oid().unwrap_or_default(),
+                Value::Null | Value::Text(_) => 0,
+            })
+            .collect();
+        if parameter_oids.iter().all(|oid| *oid == 0) {
+            parameter_oids.clear();
+        }
 
         let mut batch = Vec::new();
-        batch.extend(protocol::parse("", sql, &[]));
+        batch.extend(protocol::parse("", sql, &parameter_oids)?);
         batch.extend(protocol::bind_with_formats(
             "",
             "",
             &formats,
             &references,
             result_formats,
-        ));
+        )?);
         batch.extend(protocol::describe(StatementTarget::Portal, ""));
         batch.extend(protocol::execute("", 0));
         batch.extend(encode_sync());
@@ -612,6 +627,8 @@ impl Client {
     }
 
     /// Prepares `sql` as `name`, returning its parameter and column metadata.
+    /// More than 65,535 parameter OIDs returns a protocol error without sending
+    /// the query.
     pub fn prepare(
         &mut self,
         name: &str,
@@ -619,7 +636,7 @@ impl Client {
         parameter_oids: &[i32],
     ) -> Result<Statement, ClientError> {
         let mut batch = Vec::new();
-        batch.extend(protocol::parse(name, sql, parameter_oids));
+        batch.extend(protocol::parse(name, sql, parameter_oids)?);
         batch.extend(protocol::describe(StatementTarget::Statement, name));
         batch.extend(encode_sync());
         self.send_bytes(&batch)?;
@@ -719,7 +736,7 @@ impl Client {
             .collect();
 
         let mut batch = Vec::new();
-        batch.extend(protocol::bind("", statement, &encoded, &[]));
+        batch.extend(protocol::bind("", statement, &encoded, &[])?);
         batch.extend(protocol::describe(StatementTarget::Portal, ""));
         batch.extend(protocol::execute("", 0));
         batch.extend(encode_sync());
@@ -746,7 +763,7 @@ impl Client {
             &formats,
             &references,
             result_formats,
-        ));
+        )?);
         batch.extend(protocol::describe(StatementTarget::Portal, ""));
         batch.extend(protocol::execute("", 0));
         batch.extend(encode_sync());
@@ -773,7 +790,7 @@ impl Client {
             .iter()
             .map(|parameter| parameter.map(str::as_bytes))
             .collect();
-        let mut batch = protocol::bind(portal, statement, &encoded, &[]);
+        let mut batch = protocol::bind(portal, statement, &encoded, &[])?;
         batch.extend(encode_sync());
         self.send_bytes(&batch)?;
 
@@ -1583,8 +1600,8 @@ impl Client {
             .map(|parameter| parameter.map(str::as_bytes))
             .collect();
         let mut batch = Vec::new();
-        batch.extend(protocol::parse("", sql, &[]));
-        batch.extend(protocol::bind("", "", &encoded, &[]));
+        batch.extend(protocol::parse("", sql, &[])?);
+        batch.extend(protocol::bind("", "", &encoded, &[])?);
         batch.extend(protocol::describe(StatementTarget::Portal, ""));
         batch.extend(protocol::execute("", 0));
         self.send_bytes(&batch)
@@ -1648,7 +1665,7 @@ impl Client {
                 self.next_statement_name += 1;
                 local_names.insert((*sql).to_owned(), name.clone());
                 new_statements.push(((*sql).to_owned(), name.clone(), result_index));
-                wire.extend(protocol::parse(&name, sql, &[]));
+                wire.extend(protocol::parse(&name, sql, &[])?);
                 name
             };
 
@@ -1656,7 +1673,7 @@ impl Client {
                 .iter()
                 .map(|parameter| parameter.map(str::as_bytes))
                 .collect();
-            wire.extend(protocol::bind("", &name, &encoded, &[]));
+            wire.extend(protocol::bind("", &name, &encoded, &[])?);
             wire.extend(protocol::describe(StatementTarget::Portal, ""));
             wire.extend(protocol::execute("", 0));
         }

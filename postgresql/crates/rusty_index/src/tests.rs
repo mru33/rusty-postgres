@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use rusty_storage::RelationFile;
 use rusty_storage::page::Page;
+use rusty_storage::RelationFile;
 
 use crate::layout::{self, PageHeader, PageKind};
-use crate::{BTreeIndex, IndexError, MAX_KEY_SIZE, Tid};
+use crate::{BTreeIndex, IndexError, Tid, MAX_KEY_SIZE};
 
 struct TempDir {
     path: PathBuf,
@@ -90,6 +90,21 @@ fn empty_index_reports_empty() {
     assert_eq!(index.len().unwrap(), 0);
     assert_eq!(index.level(), 0);
     index.check().unwrap();
+}
+
+#[test]
+fn open_handles_observe_each_others_page_writes() {
+    let dir = TempDir::new("shared_page_cache");
+    let path = dir.join("idx");
+    let mut first: BTreeIndex = BTreeIndex::create(&path, false).unwrap();
+    let mut second: BTreeIndex = BTreeIndex::open(&path).unwrap();
+    first.insert(&key(1), Tid::new(11)).unwrap();
+
+    assert!(first.search(&key(2)).unwrap().is_empty());
+    let blocks_before = second.store.nblocks();
+    assert!(second.insert(&key(2), Tid::new(22)).unwrap());
+    assert_eq!(second.store.nblocks(), blocks_before);
+    assert_eq!(first.search(&key(2)).unwrap(), vec![Tid::new(22)]);
 }
 
 #[test]
@@ -420,6 +435,189 @@ fn bulk_build_matches_incremental() {
 }
 
 #[test]
+fn insert_batch_matches_incremental_results_and_order() {
+    let (_batch_dir, mut batch_index) = new_index("insert_batch", false);
+    let (_incremental_dir, mut incremental) = new_index("insert_batch_reference", false);
+    for number in 0..100u32 {
+        let item = (key(number), Tid::new(u64::from(number)));
+        assert!(batch_index.insert(&item.0, item.1).unwrap());
+        assert!(incremental.insert(&item.0, item.1).unwrap());
+    }
+
+    let entries = vec![
+        (key(20), Tid::new(20)),
+        (key(20), Tid::new(1_000)),
+        (key(20), Tid::new(1_000)),
+        (key(5), Tid::new(5_000)),
+        (key(200), Tid::new(200)),
+    ];
+    let batch_results = batch_index.insert_batch(&entries).unwrap();
+    let incremental_results = entries
+        .iter()
+        .map(|(key, tid)| incremental.insert(key, *tid).unwrap())
+        .collect::<Vec<_>>();
+
+    assert_eq!(batch_results, incremental_results);
+    for number in 0..=200u32 {
+        assert_eq!(
+            batch_index.search(&key(number)).unwrap(),
+            incremental.search(&key(number)).unwrap()
+        );
+    }
+    let batch_range: Vec<_> = batch_index
+        .range(&key(10), &key(30))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let incremental_range: Vec<_> = incremental
+        .range(&key(10), &key(30))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(batch_range, incremental_range);
+    batch_index.check().unwrap();
+}
+
+#[test]
+fn insert_batch_updates_internal_separators_without_splitting() {
+    let (_dir, mut index) = new_index("insert_batch_internal", false);
+    for number in (0..80u32).step_by(2) {
+        assert!(index
+            .insert(&large_key(number, 300), Tid::new(u64::from(number)))
+            .unwrap());
+    }
+    assert!(index.level() > 0);
+    let entries: Vec<_> = [3u32, 5, 73, 79]
+        .into_iter()
+        .map(|number| (large_key(number, 300), Tid::new(u64::from(number))))
+        .collect();
+    assert_eq!(index.insert_batch(&entries).unwrap(), vec![true; 4]);
+    for number in 0..80u32 {
+        let found = index.search(&large_key(number, 300)).unwrap();
+        if number % 2 == 0 || matches!(number, 3 | 5 | 73 | 79) {
+            assert_eq!(found, vec![Tid::new(u64::from(number))]);
+        } else {
+            assert!(found.is_empty(), "unexpected entry at {number}");
+        }
+    }
+    index.check().unwrap();
+}
+
+#[test]
+fn unique_insert_batch_preserves_existing_and_in_batch_conflicts() {
+    let (_dir, mut index) = new_index("unique_insert_batch", true);
+    assert!(index.insert(&key(1), Tid::new(1)).unwrap());
+    let entries = vec![
+        (key(1), Tid::new(2)),
+        (key(2), Tid::new(2)),
+        (key(2), Tid::new(3)),
+        (key(3), Tid::new(3)),
+    ];
+    assert_eq!(
+        index.insert_batch(&entries).unwrap(),
+        vec![false, true, false, true]
+    );
+    assert_eq!(index.search(&key(1)).unwrap(), vec![Tid::new(1)]);
+    assert_eq!(index.search(&key(2)).unwrap(), vec![Tid::new(2)]);
+    assert_eq!(index.search(&key(3)).unwrap(), vec![Tid::new(3)]);
+    index.check().unwrap();
+}
+
+#[test]
+fn insert_batch_wal_replays_once_per_page_and_is_idempotent() {
+    use crate::{BTreeRedo, BTREE_RMID};
+    use rusty_wal::{
+        Lsn, ResourceManager, TimelineId, WalConfig, WalReader, WalWriter, DEFAULT_SEGMENT_SIZE,
+    };
+
+    let dir = TempDir::new("insert_batch_wal");
+    let path = dir.join("idx");
+    let backup = dir.join("backup");
+    let wal_dir = dir.join("wal");
+    let mut index: BTreeIndex = BTreeIndex::create(&path, false).unwrap();
+    std::fs::copy(&path, &backup).unwrap();
+    index.attach_wal(WalWriter::create(&wal_dir, WalConfig::default()).unwrap());
+    let entries: Vec<_> = (0..100u32)
+        .map(|number| (key(number), Tid::new(u64::from(number))))
+        .collect();
+    assert!(index
+        .insert_batch(&entries)
+        .unwrap()
+        .iter()
+        .all(|added| *added));
+    index.flush_wal().unwrap();
+    let expected = index
+        .range(&[], &vec![u8::MAX; MAX_KEY_SIZE])
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    drop(index);
+
+    let mut reader =
+        WalReader::open(&wal_dir, TimelineId::FIRST, DEFAULT_SEGMENT_SIZE, Lsn::ZERO).unwrap();
+    let mut records = 0;
+    while let Some(record) = reader.next_record().unwrap() {
+        assert_eq!(record.rmid, BTREE_RMID);
+        records += 1;
+    }
+    assert_eq!(records, 2, "one snapshot for each of the two index pages");
+
+    std::fs::copy(&backup, &path).unwrap();
+    let mut recovered: BTreeIndex = BTreeIndex::open(&path).unwrap();
+    let mut redo = BTreeRedo {
+        index: &mut recovered,
+    };
+    let mut reader =
+        WalReader::open(&wal_dir, TimelineId::FIRST, DEFAULT_SEGMENT_SIZE, Lsn::ZERO).unwrap();
+    while let Some(record) = reader.next_record().unwrap() {
+        redo.redo(&record).unwrap();
+    }
+    drop(redo);
+    let once = recovered
+        .range(&[], &vec![u8::MAX; MAX_KEY_SIZE])
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut redo = BTreeRedo {
+        index: &mut recovered,
+    };
+    let mut reader =
+        WalReader::open(&wal_dir, TimelineId::FIRST, DEFAULT_SEGMENT_SIZE, Lsn::ZERO).unwrap();
+    while let Some(record) = reader.next_record().unwrap() {
+        redo.redo(&record).unwrap();
+    }
+    assert_eq!(once, expected);
+    assert_eq!(
+        recovered
+            .range(&[], &vec![u8::MAX; MAX_KEY_SIZE])
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        expected
+    );
+    recovered.check().unwrap();
+}
+
+#[test]
+fn insert_batch_falls_back_when_a_page_must_split() {
+    let (_dir, mut index) = new_index("insert_batch_split", false);
+    let entries: Vec<_> = (0..800u32)
+        .map(|number| (key(number), Tid::new(u64::from(number))))
+        .collect();
+    assert!(index
+        .insert_batch(&entries)
+        .unwrap()
+        .iter()
+        .all(|added| *added));
+    assert!(index.level() > 0);
+    assert_eq!(index.len().unwrap(), entries.len() as u64);
+    for (key, tid) in entries {
+        assert_eq!(index.search(&key).unwrap(), vec![tid]);
+    }
+    index.check().unwrap();
+}
+
+#[test]
 fn bulk_build_of_empty_index() {
     let (_dir, mut index) = new_index("bulk_empty", false);
     index.bulk_build(&[]).unwrap();
@@ -607,11 +805,9 @@ fn deleting_everything_leaves_a_valid_empty_index() {
             .unwrap();
     }
     for number in 0..300 {
-        assert!(
-            index
-                .delete(&key(number), Tid::new(u64::from(number)))
-                .unwrap()
-        );
+        assert!(index
+            .delete(&key(number), Tid::new(u64::from(number)))
+            .unwrap());
     }
     assert_eq!(index.len().unwrap(), 0);
     assert_eq!(index.level(), 0);

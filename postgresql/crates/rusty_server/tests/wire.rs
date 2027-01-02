@@ -808,6 +808,154 @@ fn v30_startup_does_not_negotiate_protocol_version() {
     handle.wait();
 }
 
+#[test]
+fn invalid_replication_startup_is_fatal_before_negotiation_or_authentication() {
+    let handle = start_server();
+    for (version, parameters, invalid) in [
+        (
+            PROTOCOL_VERSION_3_0,
+            vec![("user", "tester"), ("replication", "maybe")],
+            "maybe",
+        ),
+        (
+            PROTOCOL_VERSION_3_0,
+            vec![("user", "tester"), ("replication", "o")],
+            "o",
+        ),
+        (
+            PROTOCOL_VERSION_3_0,
+            vec![("user", "tester"), ("replication", "DATABASE")],
+            "DATABASE",
+        ),
+        (
+            PROTOCOL_VERSION_3_0,
+            vec![("user", "tester"), ("replication", "true ")],
+            "true ",
+        ),
+        (
+            PROTOCOL_VERSION_3_0,
+            vec![("user", "tester"), ("replication", "")],
+            "",
+        ),
+        (
+            PROTOCOL_VERSION_3_0,
+            vec![("replication", "bad"), ("replication", "true")],
+            "bad",
+        ),
+        (
+            PROTOCOL_VERSION_3_0,
+            vec![
+                ("user", "tester"),
+                ("replication", "true"),
+                ("replication", "bad"),
+            ],
+            "bad",
+        ),
+        (
+            PROTOCOL_VERSION_3_2,
+            vec![("_pq_.test", "x"), ("replication", "bad")],
+            "bad",
+        ),
+    ] {
+        let mut stream = connect(&handle);
+        stream
+            .write_all(&encode_startup_with_version(version, &parameters))
+            .unwrap();
+        let (tag, payload) = read_message(&mut stream);
+        assert_eq!(tag, b'E', "parameters: {parameters:?}");
+        assert_eq!(error_field(&payload, b'S').as_deref(), Some("FATAL"));
+        assert_eq!(error_field(&payload, b'V').as_deref(), Some("FATAL"));
+        assert_eq!(error_code(&payload), "22023");
+        assert_eq!(
+            error_field(&payload, b'M').as_deref(),
+            Some(format!("invalid value for parameter \"replication\": \"{invalid}\"").as_str())
+        );
+        assert_eq!(
+            error_field(&payload, b'H').as_deref(),
+            Some("Valid values are: \"false\", 0, \"true\", 1, \"database\".")
+        );
+        assert_eq!(
+            stream.read(&mut [0u8; 1]).unwrap(),
+            0,
+            "connection must close"
+        );
+    }
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn replication_aliases_and_duplicates_set_the_effective_mode() {
+    let handle = start_server();
+    for (values, enabled) in [
+        (vec!["false"], false),
+        (vec!["F"], false),
+        (vec!["of"], false),
+        (vec!["NO"], false),
+        (vec!["0"], false),
+        (vec!["true"], true),
+        (vec!["TR"], true),
+        (vec!["YES"], true),
+        (vec!["ON"], true),
+        (vec!["1"], true),
+        (vec!["database"], true),
+        (vec!["true", "false"], false),
+        (vec!["false", "t"], true),
+        (vec!["database", "false"], false),
+        (vec!["database", "false", "true"], true),
+    ] {
+        let mut stream = connect(&handle);
+        let mut parameters = vec![("user", "tester"), ("database", "testdb")];
+        parameters.extend(values.iter().map(|value| ("replication", *value)));
+        stream.write_all(&encode_startup(&parameters)).unwrap();
+        assert_eq!(read_until_ready(&mut stream)[0].0, b'R');
+        stream.write_all(&encode_query("IDENTIFY_SYSTEM")).unwrap();
+        let messages = read_until_ready(&mut stream);
+        assert_eq!(
+            messages.iter().any(|(tag, _)| *tag == b'D'),
+            enabled,
+            "replication values: {values:?}, tags: {:?}",
+            tags(&messages)
+        );
+        stream.write_all(&encode_terminate()).unwrap();
+    }
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn bytea_literal_simple_query_uses_type_input() {
+    let handle = start_server();
+    let mut stream = connect(&handle);
+    startup(&mut stream);
+    for (query, expected) in [
+        (r"SELECT '\x00 ff'::bytea", r"\x00ff"),
+        (r"SELECT ' \000\377\\ '::bytea", r"\x2000ff5c20"),
+    ] {
+        stream.write_all(&encode_query(query)).unwrap();
+        let messages = read_until_ready(&mut stream);
+        let row = messages.iter().find(|(tag, _)| *tag == b'D').unwrap();
+        assert_eq!(first_data_value(&row.1).as_deref(), Some(expected));
+    }
+    for (query, code) in [
+        (r"SELECT '\x0 0'::bytea", "22023"),
+        (r"SELECT '\400'::bytea", "22P02"),
+    ] {
+        stream.write_all(&encode_query(query)).unwrap();
+        let messages = read_until_ready(&mut stream);
+        let error = messages.iter().find(|(tag, _)| *tag == b'E').unwrap();
+        assert_eq!(error_code(&error.1), code);
+    }
+    stream.write_all(&encode_query("SELECT NULL::bytea")).unwrap();
+    let messages = read_until_ready(&mut stream);
+    let row = messages.iter().find(|(tag, _)| *tag == b'D').unwrap();
+    assert_eq!(first_data_value(&row.1), None);
+    stream.write_all(&encode_terminate()).unwrap();
+    drop(stream);
+    handle.shutdown();
+    handle.wait();
+}
+
 fn backend_key_data(messages: &[(u8, Vec<u8>)]) -> Option<(i32, i32)> {
     for (tag, payload) in messages {
         if *tag == b'K' && payload.len() == 8 {

@@ -32,6 +32,8 @@
 //! read through [`TableProvider`] and modifications write through
 //! [`TableSink`]; [`InMemoryTable`] is a ready-made implementation used by the
 //! tests and handy for embedding.
+//! Eligible plans discard unused scan columns only after the provider has
+//! returned a complete batch; other plans retain their full-width scans.
 //!
 //! # Memory
 //!
@@ -88,6 +90,7 @@ mod memory;
 mod merge;
 mod metrics;
 mod operators;
+mod projection;
 mod provider;
 mod push;
 mod recursive;

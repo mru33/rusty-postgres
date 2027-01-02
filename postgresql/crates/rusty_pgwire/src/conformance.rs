@@ -106,10 +106,10 @@ fn command_complete_frame() {
 #[test]
 fn error_and_notice_frames() {
     let fields = ErrorFields::new("ERROR", "42601", "syntax error");
-    let expected: &[u8] = b"E\x00\x00\x00\x21SERROR\x00C42601\x00Msyntax error\x00\x00";
+    let expected: &[u8] = b"E\x00\x00\x00\x28SERROR\x00VERROR\x00C42601\x00Msyntax error\x00\x00";
     assert_eq!(error_response(&fields), expected);
 
-    let expected_notice: &[u8] = b"N\x00\x00\x00\x21SERROR\x00C42601\x00Msyntax error\x00\x00";
+    let expected_notice: &[u8] = b"N\x00\x00\x00\x28SERROR\x00VERROR\x00C42601\x00Msyntax error\x00\x00";
     assert_eq!(notice_response(&fields), expected_notice);
 }
 
@@ -286,7 +286,7 @@ fn pg_error_frame() {
         .with_type_name("y")
         .with_constraint_name("n");
     let expected: &[u8] =
-        b"E\x00\x00\x00\x33SERROR\x00C23505\x00Mdup\x00Dd\x00Hh\x00P3\x00Ww\x00ss\x00tt\x00cc\x00dy\x00nn\x00\x00";
+        b"E\x00\x00\x00\x3aSERROR\x00VERROR\x00C23505\x00Mdup\x00Dd\x00Hh\x00P3\x00Ww\x00ss\x00tt\x00cc\x00dy\x00nn\x00\x00";
     assert_eq!(error.encode(), expected);
 }
 

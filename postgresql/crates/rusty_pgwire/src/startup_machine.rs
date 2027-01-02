@@ -5,13 +5,12 @@
 //! [`StartupAction`] values, which keeps policy (such as sending an
 //! `ErrorResponse`) out of the codec.
 
-use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::io::Read;
 
 use crate::{
-    CancelKey, PgError, PgWireError, ReplicationMode, StartupRequest, parse_replication_mode,
+    CancelKey, PgError, PgWireError, ReplicationMode, StartupRequest, parse_replication_parameters,
     read_startup, sqlstate,
 };
 
@@ -121,10 +120,11 @@ pub struct StartupOptions {
 }
 
 impl StartupOptions {
-    /// Parses an options string.
+    /// Parses an options string, honoring PostgreSQL's backslash escaping.
     pub fn parse(raw: &str) -> Self {
         let mut settings = Vec::new();
-        let mut tokens = raw.split_whitespace();
+        let tokens = split_startup_options(raw);
+        let mut tokens = tokens.iter().map(String::as_str);
         while let Some(token) = tokens.next() {
             let pair = if token == "-c" {
                 tokens.next()
@@ -150,6 +150,39 @@ impl StartupOptions {
             search_path,
         }
     }
+}
+
+fn split_startup_options(raw: &str) -> Vec<String> {
+    let mut chars = raw.chars().peekable();
+    let mut tokens = Vec::new();
+    while chars.peek().is_some() {
+        while chars.peek().is_some_and(|c| is_option_space(*c)) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut token = String::new();
+        while let Some(&ch) = chars.peek() {
+            if is_option_space(ch) {
+                break;
+            }
+            chars.next();
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    token.push(escaped);
+                }
+            } else {
+                token.push(ch);
+            }
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
+fn is_option_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
 /// Validated startup parameters.
@@ -184,17 +217,16 @@ impl StartupParams {
     ///
     /// # Errors
     ///
-    /// Returns [`StartupError::ProtocolViolation`] for duplicate or empty
-    /// keys, too many parameters, parameters that are too large, or an invalid
-    /// `replication` value. Returns [`StartupError::InvalidAuthorization`]
-    /// when `user` is missing or empty.
+    /// Returns [`StartupError::ProtocolViolation`] for empty keys, too many
+    /// parameters, or parameters that are too large. Invalid replication
+    /// values produce [`StartupError::InvalidReplication`], and a missing or
+    /// empty user produces [`StartupError::InvalidAuthorization`].
     pub fn from_parameters(parameters: &[(String, String)]) -> Result<Self, StartupError> {
         if parameters.len() > MAX_STARTUP_PARAMETERS {
             return Err(StartupError::ProtocolViolation(
                 "too many startup parameters",
             ));
         }
-        let mut seen = HashSet::new();
         for (key, value) in parameters {
             if key.is_empty() {
                 return Err(StartupError::ProtocolViolation(
@@ -206,13 +238,10 @@ impl StartupParams {
                     "startup parameter exceeds the size limit",
                 ));
             }
-            if !seen.insert(key.as_str()) {
-                return Err(StartupError::ProtocolViolation(
-                    "duplicate startup parameter",
-                ));
-            }
         }
 
+        let replication =
+            parse_replication_parameters(parameters).map_err(StartupError::invalid_replication)?;
         let get = |name: &str| {
             parameters
                 .iter()
@@ -234,13 +263,6 @@ impl StartupParams {
             .map(ClientEncoding::parse)
             .unwrap_or_default();
         let options = get("options").map(StartupOptions::parse);
-        let replication = get("replication")
-            .map(parse_replication_mode)
-            .transpose()
-            .map_err(|_| {
-                StartupError::ProtocolViolation("invalid replication startup parameter")
-            })?;
-
         let mut extra = Vec::new();
         for (key, value) in parameters {
             if !matches!(
@@ -277,16 +299,26 @@ pub enum StartupError {
     InvalidAuthorization(&'static str),
     /// The startup packet is malformed (`08P01`).
     ProtocolViolation(&'static str),
+    /// The replication startup parameter is invalid (`22023`).
+    InvalidReplication(String),
     /// The server has no connection slots left (`53300`).
     TooManyConnections,
 }
 
 impl StartupError {
+    /// Creates an error for an invalid replication startup value.
+    pub fn invalid_replication(value: &str) -> Self {
+        Self::InvalidReplication(format!(
+            "invalid value for parameter \"replication\": \"{value}\""
+        ))
+    }
+
     /// Returns the SQLSTATE code.
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidAuthorization(_) => sqlstate::INVALID_AUTHORIZATION,
             Self::ProtocolViolation(_) => sqlstate::PROTOCOL_VIOLATION,
+            Self::InvalidReplication(_) => sqlstate::INVALID_PARAMETER_VALUE,
             Self::TooManyConnections => sqlstate::TOO_MANY_CONNECTIONS,
         }
     }
@@ -295,13 +327,20 @@ impl StartupError {
     pub fn message(&self) -> &str {
         match self {
             Self::InvalidAuthorization(message) | Self::ProtocolViolation(message) => message,
+            Self::InvalidReplication(message) => message,
             Self::TooManyConnections => "sorry, too many clients already",
         }
     }
 
     /// Converts this failure into a fatal [`PgError`] for the client.
     pub fn to_pg_error(&self) -> PgError {
-        PgError::new(self.code(), self.message()).with_severity(crate::ErrorSeverity::Fatal)
+        let error =
+            PgError::new(self.code(), self.message()).with_severity(crate::ErrorSeverity::Fatal);
+        if matches!(self, Self::InvalidReplication(_)) {
+            error.with_hint("Valid values are: \"false\", 0, \"true\", 1, \"database\".")
+        } else {
+            error
+        }
     }
 }
 
@@ -682,14 +721,12 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_parameter_is_a_protocol_violation() {
+    fn duplicate_parameters_use_the_last_value() {
         let mut machine = StartupMachine::new();
-        let error = machine
+        machine
             .handle(startup(&[("user", "alice"), ("user", "bob")]))
-            .unwrap_err();
-        assert_eq!(error.code(), "08P01");
-        assert!(matches!(error, StartupError::ProtocolViolation(_)));
-        assert_eq!(machine.state(), &StartupState::Failed);
+            .unwrap();
+        assert_eq!(machine.params().unwrap().user, "bob");
     }
 
     #[test]
@@ -749,13 +786,71 @@ mod tests {
     }
 
     #[test]
+    fn startup_options_preserve_escaped_values() {
+        let raw =
+            r"-c my.setting=hello\ world -c search_path=public,\ pg_catalog -c my.slashes=a\\b";
+        let bytes = crate::encode_startup(&[("user", "alice"), ("options", raw)]);
+        let mut machine = StartupMachine::new();
+        assert_eq!(
+            machine.read_and_handle(&mut bytes.as_slice()).unwrap(),
+            StartupAction::Authenticate
+        );
+        let options = machine.params().unwrap().options.as_ref().unwrap();
+        assert_eq!(options.raw, raw);
+        assert_eq!(options.search_path.as_deref(), Some("public, pg_catalog"));
+        assert_eq!(
+            options.settings,
+            vec![
+                ("my.setting".to_owned(), "hello world".to_owned()),
+                ("search_path".to_owned(), "public, pg_catalog".to_owned()),
+                ("my.slashes".to_owned(), r"a\b".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn startup_options_follow_postgres_token_boundaries() {
+        let raw = "-cmy.setting=a\\ b\u{b}--my.slashes=a\\\\b\t-cmy.unicode=café\u{a0}fin -cmy.trailing=abc\\";
+        let options = StartupOptions::parse(raw);
+        assert_eq!(
+            options.settings,
+            vec![
+                ("my.setting".to_owned(), "a b".to_owned()),
+                ("my.slashes".to_owned(), r"a\b".to_owned()),
+                ("my.unicode".to_owned(), "café\u{a0}fin".to_owned()),
+                ("my.trailing".to_owned(), "abc".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
     fn invalid_replication_value_is_rejected() {
         let mut machine = StartupMachine::new();
         let error = machine
             .handle(startup(&[("user", "alice"), ("replication", "maybe")]))
             .unwrap_err();
-        assert!(matches!(error, StartupError::ProtocolViolation(_)));
+        assert!(matches!(error, StartupError::InvalidReplication(_)));
+        assert_eq!(error.code(), "22023");
+        assert_eq!(
+            error.message(),
+            "invalid value for parameter \"replication\": \"maybe\""
+        );
+        assert_eq!(
+            error.to_pg_error().hint.as_deref(),
+            Some("Valid values are: \"false\", 0, \"true\", 1, \"database\".")
+        );
         assert_eq!(machine.state(), &StartupState::Failed);
+    }
+
+    #[test]
+    fn replication_is_checked_in_order_before_missing_user() {
+        let error = StartupParams::from_parameters(&[
+            ("replication".into(), "bad".into()),
+            ("replication".into(), "true".into()),
+        ])
+        .unwrap_err();
+        assert_eq!(error.code(), "22023");
+        assert!(error.message().contains("\"bad\""));
     }
 
     #[test]
@@ -853,7 +948,10 @@ mod tests {
         );
         let params = machine.params().unwrap();
         assert_eq!(params.protocol_version, crate::PROTOCOL_VERSION_3_2);
-        assert_eq!(machine.protocol_version(), Some(crate::PROTOCOL_VERSION_3_2));
+        assert_eq!(
+            machine.protocol_version(),
+            Some(crate::PROTOCOL_VERSION_3_2)
+        );
     }
 
     #[test]

@@ -355,6 +355,47 @@ impl Vector {
         }
     }
 
+    /// Converts owned datums to a vector, moving common heap-backed values.
+    fn try_from_owned_datums(values: Vec<Datum>, type_oid: u32) -> Result<Self, ExecError> {
+        let is_text = matches!(
+            type_oid,
+            OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME | OID_CHAR
+        );
+        if is_text
+            && values
+                .iter()
+                .all(|value| matches!(value, Datum::Null | Datum::Text(_)))
+        {
+            return Ok(Self::Text(
+                values
+                    .into_iter()
+                    .map(|value| match value {
+                        Datum::Text(text) => Some(text),
+                        Datum::Null => None,
+                        _ => unreachable!("checked above"),
+                    })
+                    .collect(),
+            ));
+        }
+        if type_oid == OID_BYTEA
+            && values
+                .iter()
+                .all(|value| matches!(value, Datum::Null | Datum::Bytea(_)))
+        {
+            return Ok(Self::Bytes(
+                values
+                    .into_iter()
+                    .map(|value| match value {
+                        Datum::Bytea(bytes) => Some(bytes),
+                        Datum::Null => None,
+                        _ => unreachable!("checked above"),
+                    })
+                    .collect(),
+            ));
+        }
+        Self::try_from_datums(&values, type_oid)
+    }
+
     /// Builds a dictionary vector from a value vector and one code per row.
     ///
     /// A code of `None` (or one past the end of `values`) is SQL `NULL`.
@@ -888,7 +929,7 @@ impl Batch {
             for row in &mut rows {
                 values.push(std::mem::replace(&mut row[column], Datum::Null));
             }
-            columns.push(Vector::try_from_datums(&values, *type_oid)?);
+            columns.push(Vector::try_from_owned_datums(values, *type_oid)?);
         }
         Self::try_new_with_len(columns, len)
     }
@@ -1001,7 +1042,7 @@ impl Batch {
 mod tests {
     use super::{Batch, Vector};
     use rusty_types::datum::Datum;
-    use rusty_types::oid::{OID_INT4, OID_TEXT};
+    use rusty_types::oid::{OID_BYTEA, OID_INT4, OID_TEXT};
 
     #[test]
     fn vector_length_and_nulls() {
@@ -1086,6 +1127,55 @@ mod tests {
         assert_eq!(batch.rows(), rows);
         assert_eq!(batch.row(0), Some(rows[0].clone()));
         assert_eq!(batch.row(5), None);
+    }
+
+    #[test]
+    fn owned_rows_preserve_heap_values_and_nulls() {
+        let rows = vec![
+            vec![Datum::Text("payload".into()), Datum::Bytea(vec![1, 2])],
+            vec![Datum::Null, Datum::Null],
+        ];
+        let text_pointer = match &rows[0][0] {
+            Datum::Text(value) => value.as_ptr(),
+            _ => unreachable!(),
+        };
+        let bytes_pointer = match &rows[0][1] {
+            Datum::Bytea(value) => value.as_ptr(),
+            _ => unreachable!(),
+        };
+        let expected = Batch::from_rows(&rows, &[OID_TEXT, OID_BYTEA]).unwrap();
+        let batch = Batch::from_owned_rows(rows, &[OID_TEXT, OID_BYTEA]).unwrap();
+        assert_eq!(batch, expected);
+        match (&batch.columns()[0], &batch.columns()[1]) {
+            (Vector::Text(text), Vector::Bytes(bytes)) => {
+                assert_eq!(text[0].as_ref().unwrap().as_ptr(), text_pointer);
+                assert_eq!(bytes[0].as_ref().unwrap().as_ptr(), bytes_pointer);
+            }
+            _ => panic!("unexpected vector types"),
+        }
+    }
+
+    #[test]
+    fn owned_rows_preserve_conversions_and_errors() {
+        let rows = vec![vec![Datum::Int4(7)], vec![Datum::Null]];
+        assert_eq!(
+            Batch::from_owned_rows(rows.clone(), &[OID_TEXT]).unwrap(),
+            Batch::from_rows(&rows, &[OID_TEXT]).unwrap()
+        );
+        assert_eq!(
+            Batch::from_owned_rows(rows.clone(), &[OID_BYTEA])
+                .unwrap_err()
+                .to_string(),
+            Batch::from_rows(&rows, &[OID_BYTEA])
+                .unwrap_err()
+                .to_string()
+        );
+        assert_eq!(
+            Batch::from_owned_rows(vec![vec![], vec![]], &[])
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

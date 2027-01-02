@@ -81,6 +81,57 @@ fn with_materialized_ctes() {
 }
 
 #[test]
+fn with_clause_can_precede_values_or_table_query() {
+    let sql = "WITH cte AS (SELECT 2 AS x) VALUES (1), ((SELECT x FROM cte))";
+    let statement = parse_one(sql);
+    let Statement::Select(select) = &statement else {
+        panic!("expected SELECT");
+    };
+    assert!(select.with.is_some());
+    assert!(matches!(&select.body, SelectBody::Values { rows, .. } if rows.len() == 2));
+    assert!(rusty_sql::roundtrip_ok(&statement));
+    assert!(rusty_sql::parse_sql_recover(sql).diagnostics.is_empty());
+
+    let sql = "WITH src AS (VALUES (1)) TABLE src UNION ALL SELECT 2";
+    let statement = parse_one(sql);
+    let Statement::Select(select) = &statement else {
+        panic!("expected SELECT");
+    };
+    assert!(select.with.is_some());
+    let SelectBody::SetOp(set) = &select.body else {
+        panic!("expected UNION");
+    };
+    assert_eq!(set.op, SetOperator::Union);
+    assert!(set.all);
+    let SelectBody::Simple(left) = &set.left else {
+        panic!("expected TABLE query");
+    };
+    assert!(matches!(
+        &left.from[0].relation,
+        FromRelation::Table { name, .. } if name.parts[0].as_str() == "src"
+    ));
+    assert!(rusty_sql::roundtrip_ok(&statement));
+    assert!(rusty_sql::parse_sql_recover(sql).diagnostics.is_empty());
+}
+
+#[test]
+fn with_values_is_accepted_inside_cte() {
+    let sql = "WITH outer_cte AS (WITH inner_cte AS (SELECT 3 AS x) \
+               VALUES ((SELECT x FROM inner_cte))) SELECT * FROM outer_cte";
+    let statement = parse_one(sql);
+    let Statement::Select(select) = &statement else {
+        panic!("expected SELECT");
+    };
+    let outer = select.with.as_ref().expect("outer WITH");
+    let Statement::Select(inner) = outer.ctes[0].query.as_ref() else {
+        panic!("expected inner SELECT");
+    };
+    assert!(inner.with.is_some());
+    assert!(matches!(inner.body, SelectBody::Values { .. }));
+    assert!(rusty_sql::roundtrip_ok(&statement));
+}
+
+#[test]
 fn with_attached_to_insert_update_delete() {
     let statements = parse_sql(
         "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x; \
@@ -282,6 +333,59 @@ fn any_all_keeps_left_operand() {
     assert_eq!(third.quantifier, Quantifier::Some);
 }
 
+#[test]
+fn subquery_predicates_accept_all_select_forms() {
+    for query in [
+        "SELECT 1",
+        "VALUES (1), (2)",
+        "WITH q AS (SELECT 1) SELECT * FROM q",
+        "TABLE q",
+        "(SELECT 1) UNION SELECT 2",
+    ] {
+        for predicate in ["IN", "NOT IN", "= ANY", "<> ALL", "= SOME"] {
+            let sql = format!("SELECT a {predicate} ({query})");
+            let statement = parse_one(&sql);
+            let Statement::Select(select) = &statement else {
+                panic!("expected SELECT: {sql}");
+            };
+            let SelectBody::Simple(select) = &select.body else {
+                panic!("expected simple SELECT: {sql}");
+            };
+            let expr = first_expr_of(select, 0);
+            match predicate {
+                "IN" | "NOT IN" => assert!(
+                    matches!(&expr.kind, ExprKind::InSubquery { negated, .. } if *negated == (predicate == "NOT IN")),
+                    "expected IN subquery: {sql}"
+                ),
+                _ => assert!(
+                    matches!(
+                        &expr.kind,
+                        ExprKind::AnyAll(AnyAllExpr {
+                            right: AnyAllRight::Subquery(_),
+                            ..
+                        })
+                    ),
+                    "expected quantified subquery: {sql}"
+                ),
+            }
+            assert!(rusty_sql::roundtrip_ok(&statement), "round trip: {sql}");
+        }
+    }
+}
+
+#[test]
+fn subquery_predicates_preserve_expression_operands() {
+    let select = simple("SELECT a IN ((SELECT 1), 2), b = ANY ((SELECT ARRAY[1]) || ARRAY[2])");
+    assert!(matches!(
+        &first_expr_of(&select, 0).kind,
+        ExprKind::InList { list, .. } if list.len() == 2
+    ));
+    assert!(matches!(
+        &any_all(first_expr_of(&select, 1)).right,
+        AnyAllRight::Array(_)
+    ));
+}
+
 fn first_expr_of(select: &SimpleSelect, index: usize) -> &Expr {
     match &select.targets[index].kind {
         SelectItemKind::Expr(expr) => expr,
@@ -363,6 +467,49 @@ fn unicode_string_escapes() {
 }
 
 #[test]
+fn unicode_string_surrogate_pairs_and_escape_validation() {
+    for (sql, expected) in [
+        (r"SELECT U&'\D83D\DE00'", "😀"),
+        (r"SELECT U&'\+00D83D\DE00'", "😀"),
+        (r"SELECT U&'\D83D\+00DE00'", "😀"),
+        (r"SELECT U&'\+01F600'", "😀"),
+        (
+            r"SELECT U&'emoji: #D83D#DE00 ##' UESCAPE '#'",
+            "emoji: 😀 #",
+        ),
+        ("SELECT U&'\\D83D'\n'\\DE00'", "😀"),
+    ] {
+        let body = simple(sql);
+        let SelectItemKind::Expr(expr) = &body.targets[0].kind else {
+            panic!("expected expression: {sql}");
+        };
+        assert!(
+            matches!(&expr.kind, ExprKind::Literal(Literal::String(value)) if value == expected),
+            "{sql}"
+        );
+        assert_eq!(expr.span.text(sql), &sql["SELECT ".len()..], "{sql}");
+        assert!(rusty_sql::roundtrip_ok(&parse_one(sql)), "{sql}");
+    }
+
+    for sql in [
+        r"SELECT U&'\0000'",
+        r"SELECT U&'\+000000'",
+        r"SELECT U&'\+110000'",
+        r"SELECT U&'\123'",
+        r"SELECT U&'\DE00'",
+        r"SELECT U&'\D83D'",
+        r"SELECT U&'\D83D\\\DE00'",
+        r"SELECT U&'\D83D\0041'",
+        r"SELECT U&'#D83D#D83D' UESCAPE '#'",
+        r#"SELECT U&'hello' UESCAPE '"'"#,
+        "SELECT U&'hello' UESCAPE 'é'",
+        r"SELECT U&'hello' UESCAPE E'\n'",
+    ] {
+        assert!(parse_sql(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn numeric_underscores() {
     let select = simple("SELECT 1_000_000, 0xFF_FF, 1.5_0e1_0");
     for (index, expected) in ["1_000_000", "0xFF_FF", "1.5_0e1_0"].iter().enumerate() {
@@ -396,6 +543,109 @@ fn typed_literals() {
     assert_eq!(words[0], vec!["date"]);
     assert_eq!(words[1], vec!["time"]);
     assert_eq!(words[2], vec!["timestamp", "with", "time", "zone"]);
+}
+
+#[test]
+fn cast_type_names_do_not_consume_output_aliases() {
+    let sql = "SELECT 1::integer answer";
+    let body = simple(sql);
+    let target = &body.targets[0];
+    assert_eq!(target.alias.as_ref().map(Ident::as_str), Some("answer"));
+    let SelectItemKind::Expr(Expr {
+        kind: ExprKind::Cast { type_name, .. },
+        ..
+    }) = &target.kind else {
+        panic!("expected cast");
+    };
+    assert_eq!(type_name.words, ["integer"]);
+    assert_eq!(type_name.span.text(sql), "integer");
+
+    for (sql, words, alias) in [
+        (
+            "SELECT 1::double precision ratio",
+            vec!["double", "precision"],
+            "ratio",
+        ),
+        ("SELECT 1::numeric(10,2) amount", vec!["numeric"], "amount"),
+        (
+            "SELECT 'abc'::character varying(3) val",
+            vec!["character", "varying"],
+            "val",
+        ),
+        (
+            "SELECT 'abc'::national character varying(3) val",
+            vec!["national", "character", "varying"],
+            "val",
+        ),
+        (
+            "SELECT B'1'::bit varying(3) bits",
+            vec!["bit", "varying"],
+            "bits",
+        ),
+        (
+            "SELECT current_timestamp::timestamp(3) with time zone stamp",
+            vec!["timestamp", "with", "time", "zone"],
+            "stamp",
+        ),
+        (
+            "SELECT current_time::time(2) without time zone stamp",
+            vec!["time", "without", "time", "zone"],
+            "stamp",
+        ),
+        (
+            "SELECT '1 day'::interval day to second(2) duration",
+            vec!["interval", "day", "to", "second"],
+            "duration",
+        ),
+        (
+            "SELECT 'ok'::public.mood state",
+            vec!["public.mood"],
+            "state",
+        ),
+    ] {
+        let body = simple(sql);
+        let target = &body.targets[0];
+        assert_eq!(
+            target.alias.as_ref().map(Ident::as_str),
+            Some(alias),
+            "{sql}"
+        );
+        let SelectItemKind::Expr(Expr {
+            kind: ExprKind::Cast { type_name, .. },
+            ..
+        }) = &target.kind else {
+            panic!("expected cast: {sql}");
+        };
+        assert_eq!(type_name.words, words, "{sql}");
+        assert!(rusty_sql::roundtrip_ok(&parse_one(sql)), "{sql}");
+        assert!(
+            rusty_sql::parse_sql_recover(sql).diagnostics.is_empty(),
+            "{sql}"
+        );
+    }
+
+    let sql = "SELECT ARRAY[1]::integer ARRAY arr";
+    let body = simple(sql);
+    assert_eq!(
+        body.targets[0].alias.as_ref().map(Ident::as_str),
+        Some("arr")
+    );
+    let SelectItemKind::Expr(Expr {
+        kind: ExprKind::Cast { type_name, .. },
+        ..
+    }) = &body.targets[0].kind else {
+        panic!("expected array cast");
+    };
+    assert_eq!(type_name.array_dims, [None]);
+    assert!(rusty_sql::roundtrip_ok(&parse_one(sql)));
+
+    for sql in [
+        "SELECT CAST(1 AS integer garbage)",
+        "SELECT 1::integer answer extra",
+        "SELECT '1 day'::interval year to second duration",
+    ] {
+        assert!(parse_sql(sql).is_err(), "{sql}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -435,6 +685,60 @@ fn for_update_and_share_locking() {
     assert_eq!(select.locking[0].wait, LockWait::NoWait);
     assert_eq!(select.locking[1].strength, LockStrength::Share);
     assert_eq!(select.locking[1].wait, LockWait::SkipLocked);
+}
+
+#[test]
+fn locking_clauses_can_precede_pagination() {
+    let sql = "SELECT * FROM jobs ORDER BY id FOR UPDATE OF jobs SKIP LOCKED LIMIT 3 OFFSET 2";
+    let statement = parse_one(sql);
+    let Statement::Select(select) = &statement else {
+        panic!("expected SELECT");
+    };
+    assert!(select.limit.is_some());
+    assert!(select.offset.is_some());
+    assert_eq!(select.locking.len(), 1);
+    assert_eq!(select.locking[0].strength, LockStrength::Update);
+    assert_eq!(select.locking[0].wait, LockWait::SkipLocked);
+    assert_eq!(
+        select.locking[0].span.text(sql),
+        "FOR UPDATE OF jobs SKIP LOCKED"
+    );
+    assert_eq!(
+        rusty_sql::deparse_statement(&statement),
+        "SELECT * FROM jobs ORDER BY id LIMIT 3 OFFSET 2 FOR UPDATE OF jobs SKIP LOCKED"
+    );
+    assert!(rusty_sql::roundtrip_ok(&statement));
+    assert!(rusty_sql::parse_sql_recover(sql).diagnostics.is_empty());
+
+    for sql in [
+        "SELECT * FROM t FOR SHARE OFFSET 2 LIMIT 1",
+        "SELECT * FROM t FOR SHARE FETCH FIRST 1 ROW ONLY",
+        "SELECT * FROM t, u FOR UPDATE OF t FOR SHARE OF u OFFSET 2 FETCH FIRST 1 ROW ONLY",
+        "SELECT * FROM t, u OFFSET 2 FETCH FIRST 1 ROW ONLY FOR UPDATE OF t FOR SHARE OF u",
+        "SELECT * FROM (SELECT * FROM t FOR UPDATE LIMIT 1) AS selected_jobs",
+    ] {
+        let statement = parse_one(sql);
+        assert!(rusty_sql::roundtrip_ok(&statement), "{sql}");
+        assert!(
+            rusty_sql::parse_sql_recover(sql).diagnostics.is_empty(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn select_tail_rejects_duplicate_or_interleaved_clauses() {
+    for sql in [
+        "SELECT * FROM t LIMIT 1 LIMIT 2",
+        "SELECT * FROM t OFFSET 1 OFFSET 2",
+        "SELECT * FROM t LIMIT ALL FETCH FIRST 1 ROW ONLY",
+        "SELECT * FROM t FOR UPDATE LIMIT ALL FETCH FIRST 1 ROW ONLY",
+        "SELECT * FROM t LIMIT 1 FOR UPDATE OFFSET 2",
+        "SELECT * FROM t OFFSET 1 FOR UPDATE LIMIT 2",
+        "SELECT * FROM t, u FOR UPDATE OF t LIMIT 1 FOR SHARE OF u",
+    ] {
+        assert!(parse_sql(sql).is_err(), "{sql}");
+    }
 }
 
 #[test]
@@ -558,7 +862,7 @@ fn parenthesized_subquery_expression_is_not_a_select() {
 fn trim_call(sql: &str) -> (String, Vec<String>) {
     let select = simple(sql);
     let call = function_call(&select.targets[0]);
-    let name = call.name.parts[0].value.clone();
+    let name = call.name.parts.last().unwrap().value.clone();
     let args = call
         .args
         .iter()
@@ -629,4 +933,78 @@ fn trim_comma_form_keeps_source_order() {
     let (name, args) = trim_call("SELECT TRIM('xxaxx', 'x')");
     assert_eq!(name, "btrim");
     assert_eq!(args, vec!["xxaxx".to_owned(), "x".to_owned()]);
+}
+
+#[test]
+fn trim_syntax_binds_to_catalog_functions() {
+    for (sql, name) in [
+        ("SELECT TRIM(' abc ')", "btrim"),
+        ("SELECT TRIM('x' FROM 'xxax')", "btrim"),
+        ("SELECT TRIM('xxax', 'x')", "btrim"),
+        ("SELECT TRIM(LEADING 'x' FROM 'xxax')", "ltrim"),
+        ("SELECT TRIM(TRAILING 'x' FROM 'xxax')", "rtrim"),
+    ] {
+        let body = simple(sql);
+        let call = function_call(&body.targets[0]);
+        assert_eq!(
+            call.name.parts.iter().map(Ident::as_str).collect::<Vec<_>>(),
+            ["pg_catalog", name],
+            "{sql}"
+        );
+        assert!(rusty_sql::roundtrip_ok(&parse_one(sql)), "{sql}");
+        assert!(
+            rusty_sql::deparse_statement(&parse_one(sql))
+                .contains(&format!("pg_catalog.{name}(")),
+            "{sql}"
+        );
+    }
+
+    let body = simple("SELECT btrim(' abc ')");
+    let call = function_call(&body.targets[0]);
+    assert_eq!(
+        call.name.parts.iter().map(Ident::as_str).collect::<Vec<_>>(),
+        ["btrim"]
+    );
+    for sql in [
+        "SELECT trim(x => 'abc')",
+        "SELECT trim()",
+        "SELECT trim(LEADING)",
+    ] {
+        assert!(parse_sql(sql).is_err(), "{sql}");
+    }
+    assert!(parse_sql(r#"SELECT "trim"(x => 'abc')"#).is_ok());
+}
+
+#[test]
+fn quoted_function_names_do_not_trigger_sql_special_forms() {
+    for (sql, name, argument_count) in [
+        (r#"SELECT "trim"(' abc ')"#, "trim", 1),
+        (r#"SELECT "substring"('abc', 2)"#, "substring", 2),
+        (r#"SELECT "position"('ok')"#, "position", 1),
+        (r#"SELECT "overlay"('ok')"#, "overlay", 1),
+        (r#"SELECT "extract"('ok')"#, "extract", 1),
+        (r#"SELECT "xmlexists"('ok')"#, "xmlexists", 1),
+        (r#"SELECT "xmlforest"('ok')"#, "xmlforest", 1),
+        (r#"SELECT "json_exists"('hello')"#, "json_exists", 1),
+        (r#"SELECT "json_query"('ok')"#, "json_query", 1),
+        (r#"SELECT "json_table"('ok')"#, "json_table", 1),
+        (r#"SELECT "json_object"('hello')"#, "json_object", 1),
+        (r#"SELECT "json_array"('ok')"#, "json_array", 1),
+    ] {
+        let body = simple(sql);
+        let call = function_call(&body.targets[0]);
+        assert_eq!(call.name.parts.len(), 1, "{sql}");
+        assert_eq!(call.name.parts[0].value, name, "{sql}");
+        assert!(call.name.parts[0].quoted, "{sql}");
+        assert_eq!(call.args.len(), argument_count, "{sql}");
+        assert!(rusty_sql::roundtrip_ok(&parse_one(sql)), "{sql}");
+    }
+
+    for sql in [
+        r#"SELECT "trim"(' ' FROM ' abc ')"#,
+        r#"SELECT "substring"('abc' FROM 2)"#,
+        r#"SELECT "position"('a' IN 'abc')"#,
+    ] {
+        assert!(parse_sql(sql).is_err(), "{sql}");
+    }
 }

@@ -303,6 +303,420 @@ fn plan_error(executor: &Executor, plan: &Plan) -> ExecError {
     executor.execute(plan).unwrap_err()
 }
 
+#[test]
+fn sql_projected_join_prunes_unused_columns_without_changing_results() {
+    use rusty_catalog::{Attribute, BOOTSTRAP_SUPERUSER, Catalog, PUBLIC_NAMESPACE, RelKind};
+    use rusty_planner::{CostModel, Planner, analyze_statement};
+
+    let mut catalog = Catalog::bootstrap().unwrap();
+    let mut tables = Vec::new();
+    for (name, columns) in [
+        (
+            "left_data",
+            vec![("id", OID_INT4), ("grp", OID_TEXT), ("payload", OID_TEXT)],
+        ),
+        (
+            "right_data",
+            vec![("fk", OID_INT4), ("value", OID_INT4), ("payload", OID_TEXT)],
+        ),
+    ] {
+        let oid = catalog
+            .create_relation(PUBLIC_NAMESPACE, name, RelKind::Table, BOOTSTRAP_SUPERUSER)
+            .unwrap();
+        for (index, (name, oid_type)) in columns.iter().enumerate() {
+            catalog
+                .add_attribute(
+                    oid,
+                    Attribute::new(*name, Oid::new(*oid_type), (index + 1) as i16).unwrap(),
+                )
+                .unwrap();
+        }
+        tables.push((oid, columns));
+    }
+
+    let payload = "x".repeat(4096);
+    let left_rows = vec![
+        vec![
+            Datum::Int4(1),
+            Datum::Text("keep".into()),
+            Datum::Text(payload.clone()),
+        ],
+        vec![
+            Datum::Int4(2),
+            Datum::Text("skip".into()),
+            Datum::Text(payload.clone()),
+        ],
+        vec![
+            Datum::Int4(3),
+            Datum::Text("keep".into()),
+            Datum::Text(payload.clone()),
+        ],
+    ];
+    let right_rows = vec![
+        vec![
+            Datum::Int4(1),
+            Datum::Int4(10),
+            Datum::Text(payload.clone()),
+        ],
+        vec![
+            Datum::Int4(1),
+            Datum::Int4(11),
+            Datum::Text(payload.clone()),
+        ],
+        vec![
+            Datum::Int4(2),
+            Datum::Int4(20),
+            Datum::Text(payload.clone()),
+        ],
+        vec![Datum::Int4(3), Datum::Int4(30), Datum::Text(payload)],
+    ];
+    let mut optimized = Executor::new();
+    let mut baseline = Executor::with_config(ExecConfig::default().with_work_mem(1_000_000));
+    for ((oid, columns), rows) in tables.iter().zip([left_rows, right_rows]) {
+        let schema = columns
+            .iter()
+            .map(|(name, oid_type)| column(name, *oid_type))
+            .collect();
+        let table = InMemoryTable::from_rows(schema, rows).unwrap();
+        optimized.add_in_memory_table(*oid, table.clone());
+        baseline.add_in_memory_table(*oid, table);
+    }
+    let query = analyze_statement(
+        &catalog,
+        "SELECT a.id, b.value FROM left_data a JOIN right_data b ON a.id = b.fk \
+         WHERE a.grp = 'keep' AND b.value > 10",
+    )
+    .unwrap();
+    let mut model = CostModel::new();
+    model.enable_mergejoin = false;
+    model.enable_nestloop = false;
+    let plan = Planner::with_cost_model(&catalog, model)
+        .plan(&query)
+        .unwrap();
+    let (batches, metrics) = optimized.execute_analyzed(&plan).unwrap();
+    let (baseline_batches, baseline_metrics) = baseline.execute_analyzed(&plan).unwrap();
+    let rows: Vec<_> = batches.iter().flat_map(Batch::rows).collect();
+    assert_eq!(
+        rows,
+        baseline_batches
+            .iter()
+            .flat_map(Batch::rows)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Datum::Int4(1), Datum::Int4(11)],
+            vec![Datum::Int4(3), Datum::Int4(30)],
+        ]
+    );
+    let join_memory = |metrics: &rusty_exec::AnalyzedPlan| {
+        metrics
+            .nodes
+            .iter()
+            .find(|node| node.node == "Hash Join")
+            .unwrap()
+            .memory_peak
+    };
+    eprintln!(
+        "hash join accounted bytes: full={}, projected={}",
+        join_memory(&baseline_metrics),
+        join_memory(&metrics)
+    );
+    assert!(join_memory(&metrics) < join_memory(&baseline_metrics));
+
+    let query = analyze_statement(
+        &catalog,
+        "SELECT count(*), sum(a.id) FROM left_data a JOIN right_data b ON a.id = b.fk \
+         WHERE a.grp = 'keep' AND b.value > 10",
+    )
+    .unwrap();
+    let plan = Planner::with_cost_model(&catalog, model)
+        .plan(&query)
+        .unwrap();
+    let (batches, metrics) = optimized.execute_analyzed(&plan).unwrap();
+    let (baseline_batches, baseline_metrics) = baseline.execute_analyzed(&plan).unwrap();
+    assert_eq!(
+        batches.iter().flat_map(Batch::rows).collect::<Vec<_>>(),
+        vec![vec![Datum::Int8(2), Datum::Int8(4)]]
+    );
+    assert_eq!(
+        batches.iter().flat_map(Batch::rows).collect::<Vec<_>>(),
+        baseline_batches
+            .iter()
+            .flat_map(Batch::rows)
+            .collect::<Vec<_>>()
+    );
+    assert!(join_memory(&metrics) < join_memory(&baseline_metrics));
+}
+
+#[test]
+fn projected_scan_keeps_empty_rows_tids_and_conversion_errors() {
+    let schema = vec![column("id", OID_INT4), column("unused", OID_INT4)];
+    let rows = vec![
+        vec![Datum::Int4(1), Datum::Int4(2)],
+        vec![Datum::Int4(3), Datum::Int4(4)],
+    ];
+    let mut executor = Executor::with_config(ExecConfig::with_batch_size(1));
+    executor.add_in_memory_table(
+        main_oid(),
+        InMemoryTable::from_rows(schema.clone(), rows).unwrap(),
+    );
+    let source = scan(main_oid(), 1, &schema);
+    let source_tids: Vec<_> = executor
+        .execute(&source)
+        .unwrap()
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.len())
+                .map(|index| batch.tid(index))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let always_true = Expr::Const(Const {
+        value: ConstValue::Boolean(true),
+        const_type: OID_BOOL,
+    });
+    let plan = project(
+        filter(source, always_true.clone(), &schema),
+        vec![target(1, "constant", int4_const(7))],
+        vec![column("constant", OID_INT4)],
+    );
+    let batches = executor.execute(&plan).unwrap();
+    assert_eq!(
+        batches.iter().flat_map(Batch::rows).collect::<Vec<_>>(),
+        vec![vec![Datum::Int4(7)], vec![Datum::Int4(7)]]
+    );
+    let result_tids: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.len())
+                .map(|index| batch.tid(index))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(result_tids, source_tids);
+
+    let table = InMemoryTable::from_rows(
+        schema.clone(),
+        vec![vec![Datum::Int4(1), Datum::Text("not an integer".into())]],
+    )
+    .unwrap();
+    let mut bad = Executor::new();
+    let mut baseline = Executor::with_config(ExecConfig::default().with_work_mem(1_000_000));
+    bad.add_in_memory_table(main_oid(), table.clone());
+    baseline.add_in_memory_table(main_oid(), table);
+    let bad_plan = project(
+        filter(scan(main_oid(), 1, &schema), always_true, &schema),
+        vec![target(1, "id", var(1, 1, "id", OID_INT4))],
+        vec![column("id", OID_INT4)],
+    );
+    let error = plan_error(&bad, &bad_plan);
+    assert!(matches!(error, ExecError::Type(_)));
+    assert_eq!(
+        error.to_string(),
+        plan_error(&baseline, &bad_plan).to_string()
+    );
+}
+
+#[test]
+fn projection_preserves_errors_from_unverified_provider_batches() {
+    use rusty_exec::{TableCursor, TableProvider, Vector};
+
+    #[derive(Default)]
+    struct UnverifiedProvider;
+    #[derive(Default)]
+    struct SchemaMismatchProvider;
+    struct UnverifiedCursor(Option<Batch>);
+
+    impl TableProvider for UnverifiedProvider {
+        fn schema(&self) -> Vec<PlanColumn> {
+            vec![column("id", OID_INT4), column("unused", OID_INT4)]
+        }
+
+        fn scan(&self, _: usize) -> Result<Box<dyn TableCursor>, ExecError> {
+            let batch = Batch::try_new(vec![
+                Vector::Int4(vec![Some(1)]),
+                Vector::Text(vec![Some("not an integer".into())]),
+            ])?;
+            Ok(Box::new(UnverifiedCursor(Some(batch))))
+        }
+    }
+
+    impl TableProvider for SchemaMismatchProvider {
+        fn schema(&self) -> Vec<PlanColumn> {
+            vec![column("id", OID_INT4), column("unused", OID_TEXT)]
+        }
+
+        fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError> {
+            UnverifiedProvider.scan(batch_size)
+        }
+
+        fn guarantees_typed_batches(&self) -> bool {
+            true
+        }
+    }
+
+    impl TableCursor for UnverifiedCursor {
+        fn next_batch(&mut self) -> Result<Option<Batch>, ExecError> {
+            Ok(self.0.take())
+        }
+    }
+
+    let left = vec![column("id", OID_INT4), column("unused", OID_INT4)];
+    let right = vec![column("fk", OID_INT4)];
+    let mut combined = left.clone();
+    combined.extend(right.clone());
+    let plan = project(
+        hash_join(
+            scan(main_oid(), 1, &left),
+            scan(right_oid(), 2, &right),
+            combined,
+            JoinType::Inner,
+            vec![(var(2, 1, "fk", OID_INT4), var(1, 1, "id", OID_INT4))],
+            None,
+        ),
+        vec![target(1, "id", var(1, 1, "id", OID_INT4))],
+        vec![column("id", OID_INT4)],
+    );
+    fn assert_same_error<P: TableProvider + Default + 'static>(plan: &Plan, right: &[PlanColumn]) {
+        let right_table =
+            InMemoryTable::from_rows(right.to_vec(), vec![vec![Datum::Int4(1)]]).unwrap();
+        let mut optimized = Executor::new();
+        let mut baseline = Executor::with_config(ExecConfig::default().with_work_mem(1_000_000));
+        for executor in [&mut optimized, &mut baseline] {
+            executor.register_provider(main_oid(), P::default());
+            executor.add_in_memory_table(right_oid(), right_table.clone());
+        }
+        let error = plan_error(&optimized, plan);
+        assert!(matches!(error, ExecError::Type(_)));
+        assert_eq!(error.to_string(), plan_error(&baseline, plan).to_string());
+    }
+    assert_same_error::<UnverifiedProvider>(&plan, &right);
+    assert_same_error::<SchemaMismatchProvider>(&plan, &right);
+}
+
+#[test]
+fn projection_keeps_finite_hash_join_memory_limit() {
+    let left = vec![column("id", OID_INT4), column("payload", OID_TEXT)];
+    let right = vec![column("fk", OID_INT4)];
+    let mut combined = left.clone();
+    combined.extend(right.clone());
+    let plan = project(
+        hash_join(
+            scan(main_oid(), 1, &left),
+            scan(right_oid(), 2, &right),
+            combined,
+            JoinType::Inner,
+            vec![(var(2, 1, "fk", OID_INT4), var(1, 1, "id", OID_INT4))],
+            None,
+        ),
+        vec![target(1, "id", var(1, 1, "id", OID_INT4))],
+        vec![column("id", OID_INT4)],
+    );
+    let left_table = InMemoryTable::from_rows(
+        left,
+        vec![vec![Datum::Int4(1), Datum::Text("x".repeat(4096))]],
+    )
+    .unwrap();
+    let right_table = InMemoryTable::from_rows(right, vec![vec![Datum::Int4(1)]]).unwrap();
+    let mut unlimited = Executor::new();
+    let mut limited = Executor::with_config(ExecConfig::default().with_work_mem(256));
+    for executor in [&mut unlimited, &mut limited] {
+        executor.add_in_memory_table(main_oid(), left_table.clone());
+        executor.add_in_memory_table(right_oid(), right_table.clone());
+    }
+
+    assert_eq!(run(&unlimited, &plan), vec![vec![Datum::Int4(1)]]);
+    assert!(matches!(
+        plan_error(&limited, &plan),
+        ExecError::OutOfMemory {
+            limit: Some(256),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn projected_self_join_preserves_qualified_columns_and_tids() {
+    let schema = vec![
+        column("id", OID_INT4),
+        column("value", OID_INT4),
+        column("payload", OID_TEXT),
+    ];
+    let left_rows = [5, 11]
+        .into_iter()
+        .map(|value| {
+            vec![
+                Datum::Int4(1),
+                Datum::Int4(value),
+                Datum::Text("left".into()),
+            ]
+        })
+        .collect();
+    let right_rows = [10, 15]
+        .into_iter()
+        .map(|value| {
+            vec![
+                Datum::Int4(1),
+                Datum::Int4(value),
+                Datum::Text("right".into()),
+            ]
+        })
+        .collect();
+    let mut optimized = Executor::new();
+    let mut baseline = Executor::with_config(ExecConfig::default().with_work_mem(1_000_000));
+    for (oid, rows) in [(main_oid(), left_rows), (right_oid(), right_rows)] {
+        let table = InMemoryTable::from_rows(schema.clone(), rows).unwrap();
+        optimized.add_in_memory_table(oid, table.clone());
+        baseline.add_in_memory_table(oid, table);
+    }
+    let mut combined = schema.clone();
+    combined.extend(schema.clone());
+    let join = hash_join(
+        scan(right_oid(), 2, &schema),
+        scan(main_oid(), 1, &schema),
+        combined,
+        JoinType::Inner,
+        vec![(var(1, 1, "id", OID_INT4), var(2, 1, "id", OID_INT4))],
+        Some(compare(
+            OpKind::Lt,
+            var(1, 2, "value", OID_INT4),
+            var(2, 2, "value", OID_INT4),
+        )),
+    );
+    let plan = project(
+        join,
+        vec![target(1, "value", var(1, 2, "value", OID_INT4))],
+        vec![column("value", OID_INT4)],
+    );
+    let result = optimized.execute(&plan).unwrap();
+    let expected = baseline.execute(&plan).unwrap();
+    assert_eq!(
+        result.iter().flat_map(Batch::rows).collect::<Vec<_>>(),
+        vec![
+            vec![Datum::Int4(5)],
+            vec![Datum::Int4(5)],
+            vec![Datum::Int4(11)]
+        ]
+    );
+    assert_eq!(
+        result.iter().flat_map(Batch::rows).collect::<Vec<_>>(),
+        expected.iter().flat_map(Batch::rows).collect::<Vec<_>>()
+    );
+    let tids = |batches: &[Batch]| {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.len())
+                    .map(|index| batch.tid(index))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tids(&result), tids(&expected));
+}
+
 // ---------------------------------------------------------------------------
 // Scan / filter / project
 // ---------------------------------------------------------------------------
@@ -635,6 +1049,319 @@ fn hash_join_left_outer_preserves_probe_rows() {
         .collect();
     assert_eq!(unmatched.len(), 1);
     assert_eq!(unmatched[0][0], Datum::Int4(2));
+}
+
+#[test]
+fn hash_join_left_outer_preserves_unmatched_text_and_null_keys() {
+    let mut executor = Executor::new();
+    executor.add_in_memory_table(main_oid(), main_table());
+    executor.add_in_memory_table(
+        right_oid(),
+        InMemoryTable::from_rows(
+            right_schema(),
+            vec![
+                vec![Datum::Int4(11), Datum::Text("a".into())],
+                vec![Datum::Int4(12), Datum::Text("a".into())],
+                vec![Datum::Int4(13), Datum::Null],
+            ],
+        )
+        .unwrap(),
+    );
+    let plan = hash_join(
+        scan(right_oid(), 2, &right_schema()),
+        scan(main_oid(), 1, &main_schema()),
+        join_schema(),
+        JoinType::Left,
+        vec![(var(1, 2, "grp", OID_TEXT), var(2, 2, "label", OID_TEXT))],
+        None,
+    );
+    let rows = run(&executor, &plan);
+    assert_eq!(rows.len(), 7);
+    for id in [1, 3] {
+        let matches: Vec<_> = rows
+            .iter()
+            .filter(|row| row[0] == Datum::Int4(id))
+            .map(|row| row[3].clone())
+            .collect();
+        assert_eq!(matches, vec![Datum::Int4(11), Datum::Int4(12)]);
+    }
+    for id in [2, 4, 5] {
+        let unmatched: Vec<_> = rows
+            .iter()
+            .filter(|row| row[0] == Datum::Int4(id))
+            .collect();
+        assert_eq!(unmatched.len(), 1);
+        assert_eq!(&unmatched[0][3..], &[Datum::Null, Datum::Null]);
+    }
+}
+
+#[test]
+fn hash_join_streams_high_fanout_across_batches_with_tids() {
+    let mut executor = Executor::with_config(ExecConfig::with_batch_size(2));
+    executor.add_in_memory_table(main_oid(), main_table());
+    executor.add_in_memory_table(
+        right_oid(),
+        InMemoryTable::from_rows(
+            right_schema(),
+            (0..7)
+                .map(|index| vec![Datum::Int4(1), Datum::Text(format!("item{index}"))])
+                .collect(),
+        )
+        .unwrap(),
+    );
+    let probe = scan(main_oid(), 1, &main_schema());
+    let mut probe_tids = std::collections::HashMap::new();
+    for batch in executor.execute(&probe).unwrap() {
+        for (index, row) in batch.rows().iter().enumerate() {
+            let Datum::Int4(id) = &row[0] else {
+                panic!("expected integer id");
+            };
+            probe_tids.insert(*id, batch.tid(index));
+        }
+    }
+    for filter in [
+        None,
+        Some(compare(
+            OpKind::Eq,
+            var(2, 1, "fk", OID_INT4),
+            int4_const(1),
+        )),
+    ] {
+        let plan = hash_join(
+            scan(right_oid(), 2, &right_schema()),
+            probe.clone(),
+            join_schema(),
+            JoinType::Left,
+            join_pairs(),
+            filter,
+        );
+        let batches = executor.execute(&plan).unwrap();
+        assert!(batches.iter().all(|batch| batch.len() <= 2));
+        let mut rows = Vec::new();
+        for batch in &batches {
+            for (index, row) in batch.rows().into_iter().enumerate() {
+                let Datum::Int4(id) = &row[0] else {
+                    panic!("expected integer id");
+                };
+                assert_eq!(batch.tid(index), probe_tids[id]);
+                rows.push(row);
+            }
+        }
+        assert_eq!(rows.len(), 11);
+        for (index, row) in rows[..7].iter().enumerate() {
+            assert_eq!(row[0], Datum::Int4(1));
+            assert_eq!(row[4], Datum::Text(format!("item{index}")));
+        }
+        for (index, row) in rows[7..].iter().enumerate() {
+            assert_eq!(row[0], Datum::Int4(index as i32 + 2));
+            assert_eq!(&row[3..], &[Datum::Null, Datum::Null]);
+        }
+    }
+}
+
+#[test]
+fn hash_join_streaming_matches_filtered_path_across_join_types() {
+    let mut executor =
+        Executor::with_config(ExecConfig::with_batch_size(2).with_work_mem(1024 * 1024));
+    executor.add_in_memory_table(main_oid(), main_table());
+    executor.add_in_memory_table(
+        right_oid(),
+        InMemoryTable::from_rows(
+            right_schema(),
+            vec![
+                vec![Datum::Int4(1), Datum::Text("a".into())],
+                vec![Datum::Int4(1), Datum::Text("a".into())],
+                vec![Datum::Int4(1), Datum::Text("b".into())],
+                vec![Datum::Int4(3), Datum::Text("a".into())],
+                vec![Datum::Int4(8), Datum::Null],
+                vec![Datum::Null, Datum::Text("a".into())],
+            ],
+        )
+        .unwrap(),
+    );
+    for build_first in [false, true] {
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::Semi,
+            JoinType::Anti,
+        ] {
+            for composite in [false, true] {
+                for null_aware in [false, true] {
+                    let (build, probe, mut pairs, probe_schema) = if build_first {
+                        (
+                            scan(main_oid(), 1, &main_schema()),
+                            scan(right_oid(), 2, &right_schema()),
+                            vec![(var(2, 1, "fk", OID_INT4), var(1, 1, "id", OID_INT4))],
+                            right_schema(),
+                        )
+                    } else {
+                        (
+                            scan(right_oid(), 2, &right_schema()),
+                            scan(main_oid(), 1, &main_schema()),
+                            join_pairs(),
+                            main_schema(),
+                        )
+                    };
+                    if composite {
+                        pairs[0].0 = op(OpKind::Add, pairs[0].0.clone(), int4_const(0), OID_INT4);
+                        let pair = if build_first {
+                            (var(2, 2, "label", OID_TEXT), var(1, 2, "grp", OID_TEXT))
+                        } else {
+                            (var(1, 2, "grp", OID_TEXT), var(2, 2, "label", OID_TEXT))
+                        };
+                        pairs.push(pair);
+                    }
+                    let schema = if matches!(join_type, JoinType::Semi | JoinType::Anti) {
+                        probe_schema
+                    } else {
+                        join_schema()
+                    };
+                    let mut plan = hash_join(build, probe, schema, join_type, pairs, None);
+                    let Plan::HashJoin(node) = &mut plan else {
+                        unreachable!()
+                    };
+                    node.null_aware = null_aware;
+                    let rows_and_tids = |plan: &Plan| {
+                        executor
+                            .execute(plan)
+                            .unwrap()
+                            .iter()
+                            .flat_map(|batch| {
+                                batch
+                                    .rows()
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(index, row)| (row, batch.tid(index)))
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let streamed = rows_and_tids(&plan);
+                    let Plan::HashJoin(node) = &mut plan else {
+                        unreachable!()
+                    };
+                    node.join_filter = Some(compare(OpKind::Eq, int4_const(1), int4_const(1)));
+                    assert_eq!(
+                        streamed,
+                        rows_and_tids(&plan),
+                        "build_first={build_first} join_type={join_type:?} composite={composite} null_aware={null_aware}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hash_join_evaluates_all_probe_keys_before_limit() {
+    let mut executor =
+        Executor::with_config(ExecConfig::with_batch_size(4).with_work_mem(1024 * 1024));
+    let probe_schema = vec![column("id", OID_INT4)];
+    let build_schema = vec![column("fk", OID_INT4)];
+    let mut schema = probe_schema.clone();
+    schema.extend(build_schema.clone());
+    executor.add_in_memory_table(
+        main_oid(),
+        InMemoryTable::from_rows(
+            probe_schema.clone(),
+            vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)]],
+        )
+        .unwrap(),
+    );
+    executor.add_in_memory_table(
+        right_oid(),
+        InMemoryTable::from_rows(build_schema.clone(), vec![vec![Datum::Int4(-1)]]).unwrap(),
+    );
+    let key = op(
+        OpKind::Div,
+        var(1, 1, "id", OID_INT4),
+        op(
+            OpKind::Sub,
+            var(1, 1, "id", OID_INT4),
+            int4_const(2),
+            OID_INT4,
+        ),
+        OID_INT4,
+    );
+    let plan = limit(
+        hash_join(
+            scan(right_oid(), 2, &build_schema),
+            scan(main_oid(), 1, &probe_schema),
+            schema.clone(),
+            JoinType::Inner,
+            vec![(key, var(2, 1, "fk", OID_INT4))],
+            None,
+        ),
+        Some(1),
+        0,
+        &schema,
+    );
+    assert!(matches!(
+        plan_error(&executor, &plan),
+        ExecError::Function(FuncError::DivisionByZero)
+    ));
+}
+
+#[test]
+#[ignore = "manual hash-join first-batch scaling benchmark"]
+fn benchmark_hash_join_high_fanout_first_batch() {
+    let left = vec![column("id", OID_INT4), column("payload", OID_TEXT)];
+    let right = vec![column("fk", OID_INT4)];
+    let mut schema = left.clone();
+    schema.extend(right.clone());
+    let plan = limit(
+        hash_join(
+            scan(main_oid(), 1, &left),
+            scan(right_oid(), 2, &right),
+            schema.clone(),
+            JoinType::Inner,
+            vec![(var(2, 1, "fk", OID_INT4), var(1, 1, "id", OID_INT4))],
+            None,
+        ),
+        Some(1),
+        0,
+        &schema,
+    );
+    for build_count in [100, 500, 2000] {
+        let payload = "x".repeat(128);
+        let build_rows = (0..build_count)
+            .map(|_| vec![Datum::Int4(1), Datum::Text(payload.clone())])
+            .collect();
+        let probe_rows = (0..64).map(|_| vec![Datum::Int4(1)]).collect();
+        let mut executor = Executor::with_config(ExecConfig::with_batch_size(64));
+        executor.add_in_memory_table(
+            main_oid(),
+            InMemoryTable::from_rows(left.clone(), build_rows).unwrap(),
+        );
+        executor.add_in_memory_table(
+            right_oid(),
+            InMemoryTable::from_rows(right.clone(), probe_rows).unwrap(),
+        );
+        let mut timings = Vec::new();
+        for _ in 0..4 {
+            let start = std::time::Instant::now();
+            let rows = run(&executor, &plan);
+            timings.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(
+                rows,
+                vec![vec![
+                    Datum::Int4(1),
+                    Datum::Text(payload.clone()),
+                    Datum::Int4(1)
+                ]]
+            );
+        }
+        timings.remove(0);
+        timings.sort_by(f64::total_cmp);
+        eprintln!(
+            "build_rows={build_count} probe_rows=64 output_rows_before_limit={} median_ms={:.3}",
+            build_count * 64,
+            timings[1]
+        );
+    }
 }
 
 #[test]

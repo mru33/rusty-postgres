@@ -23,6 +23,7 @@ use rusty_types::oid::{
     OID_TEXT_ARRAY, OID_TIME, OID_TIME_ARRAY, OID_TIMESTAMP, OID_TIMESTAMP_ARRAY, OID_TIMESTAMPTZ,
     OID_TIMESTAMPTZ_ARRAY, OID_TIMETZ, OID_TIMETZ_ARRAY, OID_UUID, OID_UUID_ARRAY, OID_VARCHAR,
 };
+use rusty_types::typeio::decode_bytea_text;
 use rusty_types::{Date, Datum, Interval, Numeric, Time, TimeTz, Timestamp, TimestampTz, Uuid};
 
 use crate::PgWireError;
@@ -147,7 +148,10 @@ fn decode_text(type_oid: u32, text: &str, depth: usize) -> Result<Datum, PgWireE
         OID_FLOAT4 => Datum::Float4(parse_number(text, "invalid float4 value")?),
         OID_FLOAT8 => Datum::Float8(parse_number(text, "invalid float8 value")?),
         OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME | OID_CHAR => Datum::Text(text.to_owned()),
-        OID_BYTEA => Datum::Bytea(decode_bytea_text(text)?),
+        OID_BYTEA => Datum::Bytea(
+            decode_bytea_text(text.as_bytes())
+                .map_err(|_| PgWireError::Protocol("invalid bytea text"))?,
+        ),
         OID_NUMERIC => Datum::Numeric(
             Numeric::parse(text).map_err(|_| PgWireError::Protocol("invalid numeric value"))?,
         ),
@@ -225,32 +229,6 @@ fn parse_number<T: FromStr>(text: &str, reason: &'static str) -> Result<T, PgWir
     text.trim()
         .parse()
         .map_err(|_| PgWireError::Protocol(reason))
-}
-
-fn decode_bytea_text(text: &str) -> Result<Vec<u8>, PgWireError> {
-    let Some(hex) = text.strip_prefix("\\x") else {
-        return Ok(text.as_bytes().to_vec());
-    };
-    if hex.len() % 2 != 0 {
-        return Err(PgWireError::Protocol("odd number of hex digits in bytea"));
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    let bytes = hex.as_bytes();
-    for pair in bytes.chunks_exact(2) {
-        let high = hex_digit(pair[0])?;
-        let low = hex_digit(pair[1])?;
-        out.push(high << 4 | low);
-    }
-    Ok(out)
-}
-
-fn hex_digit(byte: u8) -> Result<u8, PgWireError> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(PgWireError::Protocol("invalid hex digit in bytea")),
-    }
 }
 
 fn encode_binary(value: &Datum, depth: usize) -> Result<Vec<u8>, PgWireError> {
@@ -925,6 +903,47 @@ mod tests {
             decode_parameter(OID_TEXT, FormatCode::Text, &[0xff]),
             Err(PgWireError::InvalidUtf8)
         ));
+    }
+
+    #[test]
+    fn bytea_text_decodes_escapes_and_validates_input() {
+        for (text, expected) in [
+            ("\\x00 ff", b"\0\xff".as_slice()),
+            (r" \000\377\\ ", b" \0\xff\\ ".as_slice()),
+            ("", b"".as_slice()),
+        ] {
+            assert_eq!(
+                decode_parameter(OID_BYTEA, FormatCode::Text, text.as_bytes()).unwrap(),
+                Datum::Bytea(expected.to_vec())
+            );
+        }
+        for text in [r"\q", r"\12", r"\400", "\\x0 0", "x\0y"] {
+            assert!(matches!(
+                decode_parameter(OID_BYTEA, FormatCode::Text, text.as_bytes()),
+                Err(PgWireError::Protocol(_))
+            ));
+        }
+        assert!(matches!(
+            decode_parameter(OID_BYTEA, FormatCode::Text, &[0xff]),
+            Err(PgWireError::InvalidUtf8)
+        ));
+        assert_eq!(
+            decode_parameter(OID_BYTEA, FormatCode::Binary, &[0, 255, b'\\']).unwrap(),
+            Datum::Bytea(vec![0, 255, b'\\'])
+        );
+        assert_eq!(
+            decode_parameter(
+                OID_BYTEA_ARRAY,
+                FormatCode::Text,
+                br#"{"\\x00 ff","\\377",NULL}"#,
+            )
+            .unwrap(),
+            Datum::Array(vec![
+                Datum::Bytea(vec![0, 255]),
+                Datum::Bytea(vec![255]),
+                Datum::Null,
+            ])
+        );
     }
 
     #[test]

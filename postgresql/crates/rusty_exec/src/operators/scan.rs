@@ -19,7 +19,7 @@ use crate::error::ExecError;
 use crate::exec::{Compiler, ExecNode};
 use crate::expr::{CompiledExpr, Layout};
 use crate::index::Tid;
-use crate::memory::{MemoryAccount, row_width};
+use crate::memory::{MemoryAccount, batch_width};
 use crate::operators::predicate_mask_ex;
 use crate::provider::TableCursor;
 use crate::vector::Batch;
@@ -174,8 +174,7 @@ impl ParallelCursor {
 
         let mut memory = MemoryAccount::new("parallel scan", self.work_mem);
         for (batch, _) in &batches {
-            let bytes: usize = batch.rows().iter().map(|row| row_width(row)).sum();
-            memory.reserve(bytes)?;
+            memory.reserve(batch_width(batch))?;
         }
         Ok(batches)
     }

@@ -79,6 +79,13 @@ Scope: curated subset only (not the full PG regress suite, not a live differenti
 ## Performance comparison
 
 Performance parity is a goal, not current reality. Measured side-by-side with the same harness (`scripts/perf_compare.py`) on the same host.
+The harness checks point-select and aggregate results, affected-row tags, and
+the final update/delete state; result checks are outside the timed queries.
+These checks do not establish full PostgreSQL compatibility.
+The benchmark drops and recreates tables named `bench_items`, `bench_groups`,
+and `bench_delete` on the reference database; use a disposable database.
+Use `--payload-padding 1024` to append 1,024 repeated ASCII bytes to each
+payload and compare narrow versus wide rows; the default is zero padding.
 
 **Measurement setup (2026-12-30):** Linux 6.18 (WSL2) x86_64, AMD Ryzen 7 PRO 8840HS (16 logical CPUs), rustc 1.100.1, `CARGO_TARGET_DIR=$HOME/rusty_postgres/verify-target`, `CARGO_INCREMENTAL=0`, single client, fresh `initdb` data dir per run, heap tables.
 
@@ -101,18 +108,18 @@ python3 scripts/perf_compare.py --mode both --rows 200 --point-selects 50 \
 docker rm -f rp-pg16
 ```
 
-Latest reference run (2026-12-30, same host/harness, ephemeral Docker `postgres:16-alpine`, 200 rows / 50 point selects, **release** rusty build at `0c1ff61`):
+Latest reference run (2027-01-02, same host/harness, ephemeral Docker `postgres:16-alpine`, 200 rows / 50 point selects, **release** rusty build at `ef50bb8`):
 
 | Workload | PostgreSQL (docker, 16-alpine) | rusty-postgres (release) | Gap |
 |---|---:|---:|---:|
-| Insert batch (200 rows) | 4.72 ms (42,334 rows/s) | 14.31 ms (13,978 rows/s) | rusty 3.03x slower |
-| Point selects by PK (50) | 1.20 ms avg (833 q/s) | 1.53 ms avg (655 q/s) | rusty 1.27x slower |
-| Seq scan aggregate (200 rows) | 0.97 ms avg (1,032 q/s) | 2.65 ms avg (377 q/s) | rusty 2.74x slower |
-| Join aggregate (200 rows) | 1.44 ms avg (695 q/s) | 2.60 ms avg (385 q/s) | rusty 1.80x slower |
-| Update (PK range) | 4.89 ms avg (205 q/s) | 7.34 ms avg (136 q/s) | rusty 1.50x slower |
-| Delete (200 rows) | 3.29 ms (60,795 rows/s) | 23.47 ms (8,522 rows/s) | rusty 7.13x slower |
+| Insert batch (200 rows) | 4.16 ms (48,107 rows/s) | 15.60 ms (12,818 rows/s) | rusty 3.75x slower |
+| Point selects by PK (50) | 1.03 ms avg (975 q/s) | 0.84 ms avg (1,184 q/s) | rusty 0.82x faster |
+| Seq scan aggregate (200 rows) | 0.78 ms avg (1,276.1 q/s) | 2.14 ms avg (467.4 q/s) | rusty 2.73x slower |
+| Join aggregate (200 rows) | 1.21 ms avg (825.3 q/s) | 3.39 ms avg (295.1 q/s) | rusty 2.80x slower |
+| Update (PK range) | 3.05 ms avg (327.6 q/s) | 7.78 ms avg (128.6 q/s) | rusty 2.55x slower |
+| Delete (200 rows) | 2.30 ms (86,888 rows/s) | 19.17 ms (10,434 rows/s) | rusty 8.33x slower |
 
-The host was under load during this run (both engines slower than prior quiet runs), so absolute latencies are inflated; ratios are the comparable signal. Prior quiet runs showed point ~1.0-1.2x, aggregate ~1.6-1.9x, join ~1.4-1.8x, update ~1.9-2.5x, insert ~4.8-5.6x, delete ~9.4-14x.
+The host was under load during this run (both engines slower than prior quiet runs), so absolute latencies are inflated; ratios are the comparable signal. Prior quiet runs showed point ~1.0-1.3x, aggregate ~1.6-2.7x, join ~1.4-1.8x, update ~1.5-2.5x, insert ~3-6x, delete ~7-14x.
 
 The read/aggregate improvement came from:
 

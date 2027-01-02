@@ -177,8 +177,8 @@ impl TypeIo {
     ///
     /// # Errors
     ///
-    /// Returns [`TypeIoError`] for invalid text (`22P02`), out-of-range values
-    /// (`22003`), or an unknown type OID (`42704`).
+    /// Returns [`TypeIoError`] for invalid text, out-of-range values, or an
+    /// unknown type OID. Some input formats have more specific SQLSTATEs.
     pub fn from_text(oid: u32, text: &str) -> Result<Datum, TypeIoError> {
         if let Some(element_oid) = array_element_oid(oid) {
             let parsed = array::parse(text).map_err(type_error)?;
@@ -251,7 +251,7 @@ impl TypeIo {
                 let character = text.chars().next().ok_or_else(|| invalid_for(oid, text))?;
                 Ok(Datum::Text(character.to_string()))
             }
-            OID_BYTEA => parse_bytea(text).map(Datum::Bytea),
+            OID_BYTEA => decode_bytea_text(text.as_bytes()).map(Datum::Bytea),
             OID_DATE => Date::from_str(text)
                 .map(Datum::Date)
                 .map_err(|error| convert_text_error(oid, text, error)),
@@ -1359,46 +1359,77 @@ fn parse_float8(text: &str) -> Result<Datum, TypeIoError> {
     Ok(Datum::Float8(value))
 }
 
-/// Parses PostgreSQL bytea text (hex or escape format).
-fn parse_bytea(text: &str) -> Result<Vec<u8>, TypeIoError> {
-    let text = text.trim();
-    if let Some(hex) = text.strip_prefix("\\x") {
-        if hex.len() % 2 != 0 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(invalid_for(OID_BYTEA, text));
-        }
-        let mut bytes = Vec::with_capacity(hex.len() / 2);
-        for chunk in hex.as_bytes().chunks_exact(2) {
-            let chunk = std::str::from_utf8(chunk).map_err(|_| invalid_for(OID_BYTEA, text))?;
-            bytes.push(u8::from_str_radix(chunk, 16).map_err(|_| invalid_for(OID_BYTEA, text))?);
-        }
-        return Ok(bytes);
+/// Decodes PostgreSQL bytea text in hexadecimal or traditional escape format.
+///
+/// The caller must validate and convert the client encoding before calling
+/// this function. Non-UTF-8 bytes are retained, as required for SQL_ASCII.
+///
+/// # Errors
+///
+/// Returns `22021` for a NUL in the input, `22023` for malformed hexadecimal,
+/// or `22P02` for a malformed traditional escape.
+pub fn decode_bytea_text(input: &[u8]) -> Result<Vec<u8>, TypeIoError> {
+    if input.contains(&0) {
+        return Err(TypeIoError::new("22021", "NUL byte in bytea text"));
     }
-    let mut bytes = Vec::new();
-    let mut characters = text.chars().peekable();
-    while let Some(character) = characters.next() {
-        match character {
-            '\\' => match characters.next() {
-                Some('\\') => bytes.push(b'\\'),
-                Some(digit @ '0'..='7') => {
-                    let mut value = digit.to_digit(8).unwrap_or(0);
-                    for _ in 0..2 {
-                        let next = characters
-                            .next()
-                            .and_then(|character| character.to_digit(8))
-                            .ok_or_else(|| invalid_for(OID_BYTEA, text))?;
-                        value = value * 8 + next;
-                    }
-                    bytes.push(value as u8);
-                }
-                _ => return Err(invalid_for(OID_BYTEA, text)),
-            },
-            character => {
-                let mut buffer = [0u8; 4];
-                bytes.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+
+    if let Some(hex) = input.strip_prefix(b"\\x") {
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        let mut index = 0;
+        while index < hex.len() {
+            if matches!(hex[index], b' ' | b'\t' | b'\n' | b'\r') {
+                index += 1;
+                continue;
             }
+            let high = bytea_hex_digit(hex[index])
+                .ok_or_else(|| TypeIoError::new("22023", "invalid hexadecimal digit"))?;
+            index += 1;
+            let low = *hex.get(index).ok_or_else(|| {
+                TypeIoError::new("22023", "invalid hexadecimal data: odd number of digits")
+            })?;
+            let low = bytea_hex_digit(low)
+                .ok_or_else(|| TypeIoError::new("22023", "invalid hexadecimal digit"))?;
+            out.push(high << 4 | low);
+            index += 1;
+        }
+        return Ok(out);
+    }
+
+    let mut out = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] != b'\\' {
+            out.push(input[index]);
+            index += 1;
+        } else if input.get(index + 1) == Some(&b'\\') {
+            out.push(b'\\');
+            index += 2;
+        } else if let Some(
+            &[
+                first @ b'0'..=b'3',
+                second @ b'0'..=b'7',
+                third @ b'0'..=b'7',
+            ],
+        ) = input.get(index + 1..index + 4)
+        {
+            out.push((first - b'0') * 64 + (second - b'0') * 8 + (third - b'0'));
+            index += 4;
+        } else {
+            return Err(TypeIoError::invalid_input(
+                "invalid input syntax for type bytea",
+            ));
         }
     }
-    Ok(bytes)
+    Ok(out)
+}
+
+fn bytea_hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Maps a [`JsonError`] to a [`TypeIoError`].

@@ -28,7 +28,8 @@ pub struct CopyOptions {
 }
 
 impl CopyOptions {
-    /// Renders the `WITH (...)` clause for these options.
+    /// Renders the `WITH (...)` clause for these options, independently of
+    /// the server's `standard_conforming_strings` setting.
     pub fn to_sql_clause(&self) -> String {
         let mut parts = vec![match self.format {
             CopyFormat::Text => "FORMAT text".to_owned(),
@@ -64,7 +65,15 @@ impl CopyOptions {
 }
 
 fn quote_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    if value.contains(['\\', '\0']) {
+        let value = value
+            .replace('\\', "\\\\")
+            .replace('\0', "\\000")
+            .replace('\'', "''");
+        format!("E'{value}'")
+    } else {
+        format!("'{}'", value.replace('\'', "''"))
+    }
 }
 
 fn push_char(out: &mut Vec<u8>, character: char) {
@@ -239,28 +248,66 @@ pub fn encode_copy_text(rows: &[Vec<Option<&str>>], options: &CopyOptions) -> Ve
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineEnding {
+    Lf,
+    Cr,
+    CrLf,
+}
+
+fn record_terminator(
+    data: &[u8],
+    index: usize,
+    previous: &mut Option<LineEnding>,
+) -> Result<usize, ClientError> {
+    let (ending, length) = match (data[index], *previous) {
+        (b'\n', None | Some(LineEnding::Lf)) => (LineEnding::Lf, 1),
+        (b'\r', Some(LineEnding::Cr)) => (LineEnding::Cr, 1),
+        (b'\r', None | Some(LineEnding::CrLf)) if data.get(index + 1) == Some(&b'\n') => {
+            (LineEnding::CrLf, 2)
+        }
+        (b'\r', None) => (LineEnding::Cr, 1),
+        _ => {
+            return Err(ClientError::Protocol(
+                "inconsistent COPY record line endings".to_owned(),
+            ));
+        }
+    };
+    *previous = Some(ending);
+    Ok(length)
+}
+
 /// Decodes a text COPY stream into rows.
 ///
-/// When [`CopyOptions::header`] is set the first row is discarded.
+/// LF, CR and CRLF record terminators are supported, but a stream must use
+/// one style consistently. When [`CopyOptions::header`] is set the first row
+/// is discarded.
 pub fn decode_copy_text(
     data: &[u8],
     options: &CopyOptions,
 ) -> Result<Vec<Vec<Option<String>>>, ClientError> {
-    if data.is_empty() {
-        return Ok(Vec::new());
-    }
-    let trailing_newline = data.ends_with(b"\n");
-    let mut lines: Vec<&[u8]> = data.split(|&byte| byte == b'\n').collect();
-    if trailing_newline {
-        lines.pop();
-    }
-    let mut rows = Vec::with_capacity(lines.len());
-    for (index, line) in lines.iter().enumerate() {
-        if index == 0 && options.header {
-            continue;
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    let mut row_number = 0;
+    let mut line_ending = None;
+    while index < data.len() {
+        match data[index] {
+            b'\\' => index = (index + 2).min(data.len()),
+            b'\r' | b'\n' => {
+                let length = record_terminator(data, index, &mut line_ending)?;
+                if row_number != 0 || !options.header {
+                    rows.push(decode_copy_text_row(&data[start..index], options)?);
+                }
+                row_number += 1;
+                index += length;
+                start = index;
+            }
+            _ => index += 1,
         }
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        rows.push(decode_copy_text_row(line, options)?);
+    }
+    if start < data.len() && (row_number != 0 || !options.header) {
+        rows.push(decode_copy_text_row(&data[start..], options)?);
     }
     Ok(rows)
 }
@@ -269,6 +316,7 @@ pub fn decode_copy_text(
 ///
 /// The delimiter, quote and escape characters come from [`CopyOptions`]
 /// (comma and double quote by default); the NULL marker is written unquoted.
+/// A single-column `\.` value is quoted to avoid ending COPY input.
 pub fn encode_copy_csv_row(values: &[Option<&str>], options: &CopyOptions) -> Vec<u8> {
     let delimiter = options.delimiter.unwrap_or(',');
     let quote = options.quote.unwrap_or('"');
@@ -286,6 +334,7 @@ pub fn encode_copy_csv_row(values: &[Option<&str>], options: &CopyOptions) -> Ve
         let value: &str = value;
         let needs_quotes = value.is_empty()
             || value == null
+            || (values.len() == 1 && value == "\\.")
             || value.chars().any(|character| {
                 character == delimiter
                     || character == quote
@@ -339,10 +388,13 @@ fn finish_csv_field(
 
 /// Decodes a CSV COPY stream into rows.
 ///
-/// Quoted fields may contain delimiters, doubled quotes, escape characters
-/// and embedded newlines. An unquoted field equal to the NULL marker decodes
-/// to `None`; a quoted empty field decodes to an empty string. When
-/// [`CopyOptions::header`] is set the first row is discarded.
+/// Fields may mix quoted and unquoted segments. Quoted segments may contain
+/// delimiters, escaped quotes or escape characters, and embedded newlines. An
+/// escape before any other character is preserved. An entirely unquoted field
+/// equal to the NULL marker decodes to `None`; a quoted empty field decodes to
+/// an empty string. LF, CR and CRLF record terminators are supported, but a
+/// stream must use one style consistently. When [`CopyOptions::header`] is set
+/// the first row is discarded.
 pub fn decode_copy_csv(
     data: &[u8],
     options: &CopyOptions,
@@ -355,17 +407,18 @@ pub fn decode_copy_csv(
     let mut quoted = false;
     let mut in_quotes = false;
     let mut field_started = false;
+    let mut line_ending = None;
     let mut index = 0;
     while index < data.len() {
         let byte = data[index];
         if in_quotes {
-            if byte == escape && escape != quote {
-                index += 1;
-                let next = *data.get(index).ok_or_else(|| {
-                    ClientError::Protocol("trailing escape in quoted CSV field".to_owned())
-                })?;
+            if byte == escape
+                && escape != quote
+                && let Some(&next) = data.get(index + 1)
+                && (next == escape || next == quote)
+            {
                 field.push(next);
-                index += 1;
+                index += 2;
             } else if byte == quote {
                 if escape == quote && data.get(index + 1) == Some(&quote) {
                     field.push(quote);
@@ -378,7 +431,7 @@ pub fn decode_copy_csv(
                 field.push(byte);
                 index += 1;
             }
-        } else if byte == quote && field.is_empty() && !field_started {
+        } else if byte == quote {
             in_quotes = true;
             quoted = true;
             field_started = true;
@@ -388,14 +441,13 @@ pub fn decode_copy_csv(
             quoted = false;
             field_started = false;
             index += 1;
-        } else if byte == b'\n' {
+        } else if matches!(byte, b'\r' | b'\n') {
+            let length = record_terminator(data, index, &mut line_ending)?;
             row.push(finish_csv_field(std::mem::take(&mut field), quoted, &null)?);
             quoted = false;
             field_started = false;
             rows.push(std::mem::take(&mut row));
-            index += 1;
-        } else if byte == b'\r' && data.get(index + 1) == Some(&b'\n') {
-            index += 1;
+            index += length;
         } else {
             field.push(byte);
             field_started = true;
@@ -609,7 +661,7 @@ mod tests {
         };
         assert_eq!(
             options.to_sql_clause(),
-            "WITH (FORMAT csv, FREEZE, HEADER, DELIMITER ';', NULL '\\N', QUOTE '''', ESCAPE '\\', ENCODING 'UTF8')"
+            "WITH (FORMAT csv, FREEZE, HEADER, DELIMITER ';', NULL E'\\\\N', QUOTE '''', ESCAPE E'\\\\', ENCODING 'UTF8')"
         );
         assert_eq!(CopyOptions::default().to_sql_clause(), "WITH (FORMAT text)");
         assert_eq!(
@@ -620,6 +672,13 @@ mod tests {
             .to_sql_clause(),
             "WITH (FORMAT binary)"
         );
+    }
+
+    #[test]
+    fn copy_option_literals_escape_backslashes_quotes_and_nuls() {
+        assert_eq!(quote_literal("a'bc"), "'a''bc'");
+        assert_eq!(quote_literal("\\'\\N"), "E'\\\\''\\\\N'");
+        assert_eq!(quote_literal("x\0y"), "E'x\\000y'");
     }
 
     #[test]
@@ -688,6 +747,27 @@ mod tests {
     }
 
     #[test]
+    fn text_stream_supports_postgres_record_terminators() {
+        let options = CopyOptions::default();
+        let expected = vec![
+            vec![Some("1".to_owned()), Some("first".to_owned())],
+            vec![Some("2".to_owned()), Some("second".to_owned())],
+        ];
+        for input in [
+            b"1\tfirst\n2\tsecond\n".as_slice(),
+            b"1\tfirst\r2\tsecond\r".as_slice(),
+            b"1\tfirst\r\n2\tsecond\r\n".as_slice(),
+        ] {
+            assert_eq!(decode_copy_text(input, &options).unwrap(), expected);
+        }
+        assert_eq!(
+            decode_copy_text(b"1\tfirst\\\nsecond\n", &options).unwrap(),
+            vec![vec![Some("1".to_owned()), Some("first\nsecond".to_owned())]]
+        );
+        assert!(decode_copy_text(b"1\tfirst\n2\tsecond\r", &options).is_err());
+    }
+
+    #[test]
     fn csv_rows_quote_specials() {
         let values = [Some("hello, world"), Some("say \"hi\""), None, Some("")];
         let encoded = encode_copy_csv_row(&values, &CopyOptions::default());
@@ -701,6 +781,22 @@ mod tests {
                 Some(String::new()),
             ]]
         );
+    }
+
+    #[test]
+    fn csv_quotes_single_column_end_marker() {
+        let options = CopyOptions::default();
+        assert_eq!(encode_copy_csv_row(&[Some("\\.")], &options), b"\"\\.\"\n");
+        assert_eq!(
+            encode_copy_csv_row(&[Some("\\."), Some("value")], &options),
+            b"\\.,value\n"
+        );
+        let custom = CopyOptions {
+            quote: Some('\''),
+            escape: Some('\\'),
+            ..options
+        };
+        assert_eq!(encode_copy_csv_row(&[Some("\\.")], &custom), b"'\\\\.'\n");
     }
 
     #[test]
@@ -732,6 +828,69 @@ mod tests {
             decode_copy_csv(&encoded, &options).unwrap(),
             vec![vec![Some("a;b'c\\d".to_owned())]]
         );
+    }
+
+    #[test]
+    fn csv_preserves_escape_before_non_special_characters() {
+        let options = CopyOptions {
+            escape: Some('!'),
+            ..CopyOptions::default()
+        };
+        let data = b"\"a!zb\",\"a!\"b\",\"a!!b\",\"a!,b\",\"line!\nnext\"\n";
+        assert_eq!(
+            decode_copy_csv(data, &options).unwrap(),
+            vec![vec![
+                Some("a!zb".to_owned()),
+                Some("a\"b".to_owned()),
+                Some("a!b".to_owned()),
+                Some("a!,b".to_owned()),
+                Some("line!\nnext".to_owned()),
+            ]]
+        );
+    }
+
+    #[test]
+    fn csv_supports_quotes_within_unquoted_field_segments() {
+        let options = CopyOptions {
+            null: Some("NULL".to_owned()),
+            ..CopyOptions::default()
+        };
+        let input = b"ab\"c,d\"ef,N\"UL\"L,NULL,a\"\"b,ab\"q\"\"r\"z,pre\"line\nbreak\"post\n";
+        assert_eq!(
+            decode_copy_csv(input, &options).unwrap(),
+            vec![vec![
+                Some("abc,def".to_owned()),
+                Some("NULL".to_owned()),
+                None,
+                Some("ab".to_owned()),
+                Some("abq\"rz".to_owned()),
+                Some("preline\nbreakpost".to_owned()),
+            ]]
+        );
+    }
+
+    #[test]
+    fn csv_supports_postgres_record_terminators() {
+        let options = CopyOptions::default();
+        let expected = vec![
+            vec![Some("1".to_owned()), Some("first".to_owned())],
+            vec![Some("2".to_owned()), Some("second".to_owned())],
+        ];
+        for input in [
+            b"1,first\n2,second\n".as_slice(),
+            b"1,first\r2,second\r".as_slice(),
+            b"1,first\r\n2,second\r\n".as_slice(),
+        ] {
+            assert_eq!(decode_copy_csv(input, &options).unwrap(), expected);
+        }
+        assert_eq!(
+            decode_copy_csv(b"1,\"first\r\nsecond\"\r2,end\r", &options).unwrap(),
+            vec![
+                vec![Some("1".to_owned()), Some("first\r\nsecond".to_owned())],
+                vec![Some("2".to_owned()), Some("end".to_owned())],
+            ]
+        );
+        assert!(decode_copy_csv(b"1,first\n2,second\r", &options).is_err());
     }
 
     #[test]

@@ -195,6 +195,18 @@ enum InsertOutcome {
     },
 }
 
+#[derive(Clone, Copy)]
+struct BatchInsertEntry<'a> {
+    key: &'a [u8],
+    tid: Tid,
+    input_index: usize,
+}
+
+struct PlannedInsertPage {
+    block: u32,
+    page: Page,
+}
+
 impl InsertOutcome {
     fn inserted(&self) -> bool {
         match self {
@@ -583,6 +595,183 @@ impl<C: KeyComparator> BTreeIndex<C> {
     /// corruption.
     pub fn insert(&mut self, key: &[u8], tid: Tid) -> Result<bool, IndexError> {
         self.insert_entry(key, tid, None)
+    }
+
+    /// Inserts a batch of `(key, tid)` entries and returns one inserted flag per
+    /// input entry.
+    ///
+    /// Entries that fit in the existing leaf and internal pages are grouped by
+    /// their target subtree, merged into each page once, and written once per
+    /// changed page. If the batch would split any page, the operation falls
+    /// back to the ordinary insertion path for the entire batch.
+    ///
+    /// For unique indexes, repeated keys follow repeated [`insert`](Self::insert)
+    /// semantics: the first new key is stored and later copies return `false`.
+    /// For non-unique indexes, an exact `(key, tid)` duplicate returns `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::KeyTooLarge`] for an oversized key and
+    /// [`IndexError::Corrupt`] / [`IndexError::Storage`] on page or I/O errors.
+    pub fn insert_batch(&mut self, entries: &[(Vec<u8>, Tid)]) -> Result<Vec<bool>, IndexError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (key, _) in entries {
+            Self::check_key(key)?;
+        }
+
+        let unique = self.meta.unique();
+        let mut batch: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(input_index, (key, tid))| BatchInsertEntry {
+                key,
+                tid: *tid,
+                input_index,
+            })
+            .collect();
+        batch.sort_by(|left, right| {
+            C::compare(left.key, right.key).then_with(|| {
+                if unique {
+                    std::cmp::Ordering::Equal
+                } else {
+                    left.tid.cmp(&right.tid)
+                }
+            })
+        });
+
+        let mut inserted = vec![false; entries.len()];
+        let mut pages = Vec::new();
+        let plan = self.plan_insert_batch_node(
+            self.meta.root,
+            &batch,
+            &mut inserted,
+            &mut pages,
+        )?;
+        let Some((_, changed)) = plan else {
+            return entries
+                .iter()
+                .map(|(key, tid)| self.insert(key, *tid))
+                .collect();
+        };
+        if !changed {
+            return Ok(inserted);
+        }
+
+        for mut planned in pages {
+            self.store.write(planned.block, &mut planned.page)?;
+        }
+        self.log_snapshot(BTreeWalOp::Insert)?;
+        Ok(inserted)
+    }
+
+    fn plan_insert_batch_node(
+        &mut self,
+        block: u32,
+        incoming: &[BatchInsertEntry<'_>],
+        inserted: &mut [bool],
+        pages: &mut Vec<PlannedInsertPage>,
+    ) -> Result<Option<(Separator, bool)>, IndexError> {
+        let mut page = self.store.read(block)?;
+        let header = layout::read_header(&page)?;
+        match header.kind {
+            PageKind::Leaf => {
+                let mut postings = layout::read_leaf_postings(&page)?;
+                let mut changed = false;
+                for item in incoming {
+                    let position = postings.partition_point(|posting| {
+                        C::compare(&posting.key, item.key) == std::cmp::Ordering::Less
+                    });
+                    let existing = postings.get(position).is_some_and(|posting| {
+                        C::compare(&posting.key, item.key) == std::cmp::Ordering::Equal
+                    });
+                    if existing {
+                        let posting = &mut postings[position];
+                        if self.meta.unique() || posting.tids.binary_search(&item.tid).is_ok() {
+                            continue;
+                        }
+                        let tid_position = posting.tids.partition_point(|tid| *tid < item.tid);
+                        posting.tids.insert(tid_position, item.tid);
+                        posting.payloads.insert(tid_position, None);
+                    } else {
+                        postings.insert(
+                            position,
+                            LeafPosting::new(item.key.to_vec(), vec![item.tid]),
+                        );
+                    }
+                    inserted[item.input_index] = true;
+                    changed = true;
+                }
+                let high = last_posting_separator(&postings);
+                if !changed {
+                    return Ok(Some((high, false)));
+                }
+                let items = encode_postings(&postings);
+                if !layout::fits(&items) {
+                    return Ok(None);
+                }
+                layout::rebuild(&mut page, &header, &items)?;
+                pages.push(PlannedInsertPage { block, page });
+                Ok(Some((high, true)))
+            }
+            PageKind::Internal => {
+                let mut entries = layout::read_internal_entries(&page)?;
+                if entries.is_empty() {
+                    return Err(IndexError::Corrupt(format!(
+                        "internal page {block} has no downlinks"
+                    )));
+                }
+                let mut groups: Vec<Vec<BatchInsertEntry<'_>>> =
+                    (0..entries.len()).map(|_| Vec::new()).collect();
+                for item in incoming {
+                    let position = if self.meta.unique() {
+                        find_child_key::<C>(&entries, item.key)
+                    } else {
+                        find_child_full::<C>(&entries, item.key, item.tid)
+                    };
+                    groups[position].push(*item);
+                }
+
+                let mut changed = false;
+                let mut high_changed = false;
+                for (position, group) in groups.iter().enumerate() {
+                    if group.is_empty() {
+                        continue;
+                    }
+                    let child = entries[position].child;
+                    let Some((child_high, child_changed)) =
+                        self.plan_insert_batch_node(child, group, inserted, pages)?
+                    else {
+                        return Ok(None);
+                    };
+                    if child_changed {
+                        changed = true;
+                        if entries[position].high != child_high {
+                            entries[position].high = child_high;
+                            high_changed = true;
+                        }
+                    }
+                }
+                let high = last_internal_separator(&entries);
+                if !changed || !high_changed {
+                    return Ok(Some((high, changed)));
+                }
+                let items: Vec<Vec<u8>> = entries
+                    .iter()
+                    .map(|entry| layout::encode_internal(entry.child, &entry.high))
+                    .collect();
+                if !layout::fits(&items) {
+                    return Ok(None);
+                }
+                layout::rebuild(&mut page, &header, &items)?;
+                pages.push(PlannedInsertPage { block, page });
+                Ok(Some((last_internal_separator(&entries), true)))
+            }
+            PageKind::Free => Err(IndexError::Corrupt(format!(
+                "tree reached free page {block}"
+            ))),
+        }
     }
 
     /// Inserts `(key, tid)` together with an `INCLUDE` payload.

@@ -235,6 +235,14 @@ fn encode_error_fields(fields: &ErrorFields) -> Vec<u8> {
     if let Some(value) = &fields.severity {
         payload.push(b'S');
         push_cstr(&mut payload, value);
+        // The nonlocalized severity is known only for the standard names.
+        if matches!(
+            value.as_str(),
+            "ERROR" | "FATAL" | "PANIC" | "WARNING" | "NOTICE" | "DEBUG" | "INFO" | "LOG"
+        ) {
+            payload.push(b'V');
+            push_cstr(&mut payload, value);
+        }
     }
     if let Some(value) = &fields.code {
         payload.push(b'C');
@@ -605,13 +613,13 @@ pub fn portal_suspended() -> Vec<u8> {
 
 /// Appends `ParameterDescription` (`'t'`) from parameter type OIDs.
 ///
-/// At most [`i16::MAX`] OIDs are encoded.
+/// At most [`u16::MAX`] OIDs are encoded.
 pub fn parameter_description_into(out: &mut Vec<u8>, type_oids: &[i32]) {
-    let count = type_oids.len().min(i16::MAX as usize);
+    let count = type_oids.len().min(u16::MAX as usize);
     let start = out.len();
     out.push(b't');
     out.extend_from_slice(&0i32.to_be_bytes()); // length placeholder
-    out.extend_from_slice(&(count as i16).to_be_bytes());
+    out.extend_from_slice(&(count as u16).to_be_bytes());
     for oid in &type_oids[..count] {
         out.extend_from_slice(&oid.to_be_bytes());
     }
@@ -621,9 +629,9 @@ pub fn parameter_description_into(out: &mut Vec<u8>, type_oids: &[i32]) {
 
 /// Builds `ParameterDescription` (`'t'`) from parameter type OIDs.
 ///
-/// At most [`i16::MAX`] OIDs are encoded.
+/// At most [`u16::MAX`] OIDs are encoded.
 pub fn parameter_description(type_oids: &[i32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7 + type_oids.len().min(i16::MAX as usize) * 4);
+    let mut out = Vec::with_capacity(7 + type_oids.len().min(u16::MAX as usize) * 4);
     parameter_description_into(&mut out, type_oids);
     out
 }
@@ -778,9 +786,9 @@ mod tests {
     fn error_response_field_encoding() {
         let fields = ErrorFields::new("ERROR", "42601", "boom").with_position(3);
         let expected: &[u8] = &[
-            b'E', 0x00, 0x00, 0x00, 0x1c, b'S', b'E', b'R', b'R', b'O', b'R', 0x00, b'C', b'4',
-            b'2', b'6', b'0', b'1', 0x00, b'M', b'b', b'o', b'o', b'm', 0x00, b'P', b'3', 0x00,
-            0x00,
+            b'E', 0x00, 0x00, 0x00, 0x23, b'S', b'E', b'R', b'R', b'O', b'R', 0x00, b'V',
+            b'E', b'R', b'R', b'O', b'R', 0x00, b'C', b'4', b'2', b'6', b'0', b'1', 0x00,
+            b'M', b'b', b'o', b'o', b'm', 0x00, b'P', b'3', 0x00, 0x00,
         ];
         assert_eq!(error_response(&fields), expected);
         assert_eq!(notice_response(&fields)[0], b'N');

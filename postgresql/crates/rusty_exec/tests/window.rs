@@ -839,6 +839,43 @@ fn range_offset_frame_ascending() {
 }
 
 #[test]
+fn range_offset_frame_with_nulls_first() {
+    let executor = executor();
+    let frame = WindowFrame::range(FrameBound::preceding(5), FrameBound::following(5));
+    let expected = [
+        Datum::Int4(10),
+        Datum::Int4(20),
+        Datum::Int4(10),
+        Datum::Null,
+        Datum::Int4(20),
+        Datum::Int4(60),
+    ];
+    for ascending in [true, false] {
+        let result = run_one(
+            &executor,
+            aggregate_function("min", Some(value()), false, OID_INT4),
+            spec(Vec::new(), vec![order(value(), ascending, true)]).with_frame(frame),
+        );
+        for (pair, expected) in result.iter().zip(expected.iter()) {
+            assert_eq!(&pair.1, expected, "id {}, ascending={ascending}", pair.0);
+        }
+    }
+}
+
+#[test]
+fn range_offset_empty_frame_with_exclusion() {
+    let executor = executor();
+    let frame = WindowFrame::range(FrameBound::preceding(5), FrameBound::preceding(5))
+        .with_exclusion(FrameExclusion::CurrentRow);
+    let result = run_one(
+        &executor,
+        aggregate_function("count", None, true, OID_INT8),
+        spec(Vec::new(), vec![order(value(), true, false)]).with_frame(frame),
+    );
+    assert_eq!(values(&result), vec![Datum::Int8(0); 6],);
+}
+
+#[test]
 fn range_offset_frame_descending() {
     let executor = executor();
     let frame = WindowFrame::range(FrameBound::preceding(5), FrameBound::following(5));

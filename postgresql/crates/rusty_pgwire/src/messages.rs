@@ -36,8 +36,8 @@ impl ParseMessage {
         let mut reader = PayloadReader::new(payload);
         let name = reader.cstring()?.to_owned();
         let query = reader.cstring()?.to_owned();
-        let count = reader.i16()?;
-        if count < 0 || count as usize > payload.len() / 4 {
+        let count = reader.u16()?;
+        if count as usize > payload.len() / 4 {
             return Err(PgWireError::Protocol(
                 "invalid parameter count in Parse message",
             ));
@@ -56,13 +56,13 @@ impl ParseMessage {
 
     /// Encodes a complete `Parse` message.
     ///
-    /// At most [`i16::MAX`] parameter OIDs are encoded.
+    /// At most [`u16::MAX`] parameter OIDs are encoded.
     pub fn encode(&self) -> Vec<u8> {
-        let count = self.parameter_types.len().min(i16::MAX as usize);
+        let count = self.parameter_types.len().min(u16::MAX as usize);
         let mut payload = Vec::new();
         push_cstr(&mut payload, &self.name);
         push_cstr(&mut payload, &self.query);
-        payload.extend_from_slice(&(count as i16).to_be_bytes());
+        payload.extend_from_slice(&(count as u16).to_be_bytes());
         for oid in &self.parameter_types[..count] {
             payload.extend_from_slice(&oid.to_be_bytes());
         }
@@ -78,7 +78,8 @@ pub struct BindMessage {
     /// Prepared statement name; empty for the unnamed statement.
     pub statement: String,
     /// Format code for each parameter; an empty list means all text and a
-    /// single entry applies to every parameter.
+    /// single entry applies to every parameter. Otherwise, its length must
+    /// match the number of parameters.
     pub parameter_formats: Vec<i16>,
     /// Parameter values; `None` is SQL `NULL`.
     pub parameters: Vec<Option<Vec<u8>>>,
@@ -100,16 +101,16 @@ impl BindMessage {
     ///
     /// # Errors
     ///
-    /// Returns [`PgWireError::Protocol`] for negative counts, invalid value
-    /// lengths, truncated values or trailing bytes, and
+    /// Returns [`PgWireError::Protocol`] for mismatched parameter format
+    /// counts, invalid value lengths, truncated values or trailing bytes, and
     /// [`PgWireError::InvalidUtf8`] for invalid portal or statement names.
     pub fn parse(payload: &[u8]) -> Result<Self, PgWireError> {
         let mut reader = PayloadReader::new(payload);
         let portal = reader.cstring()?.to_owned();
         let statement = reader.cstring()?.to_owned();
 
-        let format_count = reader.i16()?;
-        if format_count < 0 || format_count as usize > payload.len() / 2 {
+        let format_count = reader.u16()?;
+        if format_count as usize > payload.len() / 2 {
             return Err(PgWireError::Protocol(
                 "invalid parameter format count in Bind message",
             ));
@@ -119,10 +120,15 @@ impl BindMessage {
             parameter_formats.push(reader.i16()?);
         }
 
-        let parameter_count = reader.i16()?;
-        if parameter_count < 0 || parameter_count as usize > payload.len() / 4 {
+        let parameter_count = reader.u16()?;
+        if parameter_count as usize > payload.len() / 4 {
             return Err(PgWireError::Protocol(
                 "invalid parameter count in Bind message",
+            ));
+        }
+        if format_count > 1 && format_count != parameter_count {
+            return Err(PgWireError::Protocol(
+                "parameter format count does not match parameter count in Bind message",
             ));
         }
         let mut parameters = Vec::with_capacity(parameter_count as usize);
@@ -139,8 +145,8 @@ impl BindMessage {
             }
         }
 
-        let result_format_count = reader.i16()?;
-        if result_format_count < 0 || result_format_count as usize > payload.len() / 2 {
+        let result_format_count = reader.u16()?;
+        if result_format_count as usize > payload.len() / 2 {
             return Err(PgWireError::Protocol(
                 "invalid result format count in Bind message",
             ));
@@ -162,19 +168,20 @@ impl BindMessage {
 
     /// Encodes a complete `Bind` message.
     ///
-    /// At most [`i16::MAX`] formats and parameters are encoded.
+    /// At most [`u16::MAX`] formats and parameters are encoded. The caller
+    /// must ensure the parameter format count follows the rules above.
     pub fn encode(&self) -> Vec<u8> {
-        let format_count = self.parameter_formats.len().min(i16::MAX as usize);
-        let parameter_count = self.parameters.len().min(i16::MAX as usize);
-        let result_format_count = self.result_formats.len().min(i16::MAX as usize);
+        let format_count = self.parameter_formats.len().min(u16::MAX as usize);
+        let parameter_count = self.parameters.len().min(u16::MAX as usize);
+        let result_format_count = self.result_formats.len().min(u16::MAX as usize);
         let mut payload = Vec::new();
         push_cstr(&mut payload, &self.portal);
         push_cstr(&mut payload, &self.statement);
-        payload.extend_from_slice(&(format_count as i16).to_be_bytes());
+        payload.extend_from_slice(&(format_count as u16).to_be_bytes());
         for format in &self.parameter_formats[..format_count] {
             payload.extend_from_slice(&format.to_be_bytes());
         }
-        payload.extend_from_slice(&(parameter_count as i16).to_be_bytes());
+        payload.extend_from_slice(&(parameter_count as u16).to_be_bytes());
         for parameter in &self.parameters[..parameter_count] {
             match parameter {
                 None => payload.extend_from_slice(&(-1i32).to_be_bytes()),
@@ -185,7 +192,7 @@ impl BindMessage {
                 }
             }
         }
-        payload.extend_from_slice(&(result_format_count as i16).to_be_bytes());
+        payload.extend_from_slice(&(result_format_count as u16).to_be_bytes());
         for format in &self.result_formats[..result_format_count] {
             payload.extend_from_slice(&format.to_be_bytes());
         }
@@ -372,6 +379,50 @@ mod tests {
     }
 
     #[test]
+    fn extended_query_parameter_counts_use_full_unsigned_range() {
+        for count in [32_768usize, 65_535] {
+            let parse = ParseMessage {
+                name: String::new(),
+                query: format!("SELECT ${count}"),
+                parameter_types: vec![23; count],
+            };
+            let bytes = parse.encode();
+            let count_offset = 7 + parse.query.len();
+            assert_eq!(
+                &bytes[count_offset..count_offset + 2],
+                &(count as u16).to_be_bytes()
+            );
+            let parsed = ParseMessage::parse(&bytes[5..]).unwrap();
+            assert_eq!(parsed.parameter_types.len(), count);
+            assert!(parsed.parameter_types.iter().all(|oid| *oid == 23));
+
+            for format_count in [0, count] {
+                let bind = BindMessage {
+                    parameter_formats: vec![0; format_count],
+                    parameters: vec![None; count],
+                    result_formats: vec![0; format_count],
+                    ..BindMessage::default()
+                };
+                let bytes = bind.encode();
+                let count_offset = 9 + format_count * 2;
+                assert_eq!(
+                    &bytes[count_offset..count_offset + 2],
+                    &(count as u16).to_be_bytes()
+                );
+                let parsed = BindMessage::parse(&bytes[5..]).unwrap();
+                assert_eq!(parsed.parameter_formats.len(), format_count);
+                assert_eq!(parsed.parameters.len(), count);
+                assert_eq!(parsed.result_formats.len(), format_count);
+            }
+
+            let bytes = crate::parameter_description(&parse.parameter_types);
+            assert_eq!(&bytes[..1], b"t");
+            assert_eq!(&bytes[5..7], &(count as u16).to_be_bytes());
+            assert_eq!(bytes.len(), 7 + count * 4);
+        }
+    }
+
+    #[test]
     fn bind_message_golden_bytes() {
         let message = BindMessage {
             portal: "p".to_owned(),
@@ -388,13 +439,47 @@ mod tests {
     }
 
     #[test]
+    fn bind_parameter_format_count_must_match_parameters() {
+        use crate::{FrontendMessage, read_frontend_message};
+
+        for (format_count, parameter_count) in [(0, 0), (1, 0), (0, 3), (1, 3), (2, 2), (3, 3)] {
+            let message = BindMessage {
+                parameter_formats: vec![0; format_count],
+                parameters: vec![None; parameter_count],
+                ..BindMessage::default()
+            };
+            let bytes = message.encode();
+            assert_eq!(
+                read_frontend_message(&mut bytes.as_slice()).unwrap(),
+                FrontendMessage::Bind(message)
+            );
+        }
+
+        for (format_count, parameter_count) in [(2, 0), (2, 1), (2, 3), (3, 2)] {
+            let message = BindMessage {
+                parameter_formats: vec![0; format_count],
+                parameters: vec![None; parameter_count],
+                ..BindMessage::default()
+            };
+            let bytes = message.encode();
+            assert!(
+                matches!(
+                    read_frontend_message(&mut bytes.as_slice()),
+                    Err(PgWireError::Protocol(_))
+                ),
+                "accepted {format_count} formats for {parameter_count} parameters"
+            );
+        }
+    }
+
+    #[test]
     fn bind_message_rejects_malformed_payloads() {
         let cases: Vec<Vec<u8>> = vec![
             // Unterminated portal.
             b"p".to_vec(),
-            // Negative format count.
+            // Format count larger than the available payload.
             b"p\0s\0\xff\xff".to_vec(),
-            // Negative parameter count.
+            // Parameter count larger than the available payload.
             b"p\0s\0\0\0\xff\xff".to_vec(),
             // Invalid parameter length.
             b"p\0s\0\0\0\0\x01\xff\xff\xff\xfe".to_vec(),

@@ -348,7 +348,21 @@ impl Executor {
     /// Returns [`ExecError`] when a relation is not registered, an expression
     /// cannot be resolved, or the plan is otherwise malformed.
     pub fn compile(&self, plan: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {
-        self.compiler().compile_plan(plan)
+        let projected = self.projected_plan(plan);
+        self.compiler().compile_plan(projected.as_ref().unwrap_or(plan))
+    }
+
+    fn projected_plan(&self, plan: &Plan) -> Option<Plan> {
+        if self.config.work_mem.is_some() {
+            return None;
+        }
+        crate::projection::prune(plan, |scan| {
+            self.providers
+                .get(&scan.relation_oid.value())
+                .is_some_and(|provider| {
+                    provider.guarantees_typed_batches() && provider.schema() == scan.schema
+                })
+        })
     }
 
     /// Builds the compilation context for this executor's configuration.
@@ -407,7 +421,8 @@ impl Executor {
         let compiler = self.compiler_with_metrics(Some(Rc::clone(&collector)));
 
         let planning_start = std::time::Instant::now();
-        let mut node = compiler.compile_plan(plan)?;
+        let projected = self.projected_plan(plan);
+        let mut node = compiler.compile_plan(projected.as_ref().unwrap_or(plan))?;
         let planning_time = planning_start.elapsed();
 
         let execution_start = std::time::Instant::now();

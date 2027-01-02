@@ -42,6 +42,7 @@ dependencies = [
  "rusty_pgwire",
  "rusty_server",
  "rusty_tls",
+ "rusty_types",
 ]
 
 [[package]]

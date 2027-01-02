@@ -1117,6 +1117,11 @@ fn map_type_io_error(error: TypeIoError) -> FuncError {
     let message = error.message().to_owned();
     match error.sqlstate() {
         "22P02" => FuncError::InvalidTextRepresentation(message),
+        "22023" => FuncError::InvalidArgument(message),
+        "22021" => FuncError::Runtime {
+            sqlstate: "22021",
+            message,
+        },
         "22003" => FuncError::OutOfRange(message),
         "22007" => FuncError::InvalidDatetimeFormat(message),
         "22008" => FuncError::DateTimeFieldOutOfRange(message),

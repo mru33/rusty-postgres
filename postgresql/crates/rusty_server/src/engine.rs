@@ -3431,7 +3431,48 @@ impl IndexStorage {
                     .map_err(index_error)?;
             }
         }
+        self.cache_insert(key, tid, xmin);
+        Ok(())
+    }
+
+    fn insert_batch(
+        &mut self,
+        entries: Vec<(Vec<Datum>, u64, TransactionId)>,
+    ) -> Result<(), DbError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if matches!(&self.backing, IndexBacking::BTree(_)) {
+            let physical: Vec<(Vec<u8>, rusty_index::Tid)> = entries
+                .iter()
+                .map(|(key, tid, _)| (Self::key_bytes(key), rusty_index::Tid::new(*tid)))
+                .collect();
+            if let IndexBacking::BTree(btree) = &mut self.backing {
+                btree.insert_batch(&physical).map_err(index_error)?;
+            }
+            for ((key, tid, xmin), (key_bytes, _)) in entries.into_iter().zip(physical) {
+                self.cache_insert_with_key_bytes(key, tid, xmin, key_bytes);
+            }
+        } else {
+            for (key, tid, xmin) in entries {
+                self.insert(key, tid, xmin)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn cache_insert(&mut self, key: Vec<Datum>, tid: u64, xmin: TransactionId) {
         let key_bytes = Self::key_bytes(&key);
+        self.cache_insert_with_key_bytes(key, tid, xmin, key_bytes);
+    }
+
+    fn cache_insert_with_key_bytes(
+        &mut self,
+        key: Vec<Datum>,
+        tid: u64,
+        xmin: TransactionId,
+        key_bytes: Vec<u8>,
+    ) {
         self.eq_lookup
             .entry(key_bytes)
             .or_default()
@@ -3440,7 +3481,6 @@ impl IndexStorage {
         let position = self.rows.len();
         self.rows.push(Some(IndexRow { key, tid, xmin }));
         self.tid_pos.insert(tid, position);
-        Ok(())
     }
 
     fn delete(&mut self, key: &[Datum], tid: u64) -> Result<(), DbError> {
@@ -5181,17 +5221,27 @@ impl HeapStore {
                 });
             }
         } else {
-            for ((row, keys_for_row), tid) in stored_rows
-                .into_iter()
-                .zip(row_index_keys.into_iter())
-                .zip(tids.into_iter())
-            {
+            let mut index_batches: BTreeMap<
+                u32,
+                Vec<(Vec<Datum>, u64, TransactionId)>,
+            > = BTreeMap::new();
+            for (keys_for_row, tid) in row_index_keys.into_iter().zip(tids.iter().copied()) {
                 let raw_tid = encode_heap_tid(tid);
                 for (index_oid, key) in keys_for_row {
-                    if let Some(index) = self.indexes.get_mut(&index_oid) {
-                        index.insert(key, raw_tid, xid)?;
-                    }
+                    index_batches
+                        .entry(index_oid)
+                        .or_default()
+                        .push((key, raw_tid, xid));
                 }
+            }
+            for (index_oid, entries) in index_batches {
+                if let Some(index) = self.indexes.get_mut(&index_oid) {
+                    index.insert_batch(entries)?;
+                }
+            }
+
+            for (row, tid) in stored_rows.into_iter().zip(tids.into_iter()) {
+                let raw_tid = encode_heap_tid(tid);
                 if track_undo {
                     self.undo.borrow_mut().record(
                         xid.as_u32(),
@@ -5794,6 +5844,10 @@ struct HeapProvider {
 impl TableProvider for HeapProvider {
     fn schema(&self) -> Vec<PlanColumn> {
         self.schema.clone()
+    }
+
+    fn guarantees_typed_batches(&self) -> bool {
+        true
     }
 
     fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError> {
@@ -40138,6 +40192,24 @@ mod plan_cache_tests {
         rusty_sql::parse_sql(sql).expect("parses").remove(0)
     }
 
+    fn run_sql(
+        inner: &mut EngineInner,
+        context: TxnContext,
+        sql: &str,
+    ) -> (TxnContext, Result<QueryResult, DbError>) {
+        let catalog = Arc::new(inner.catalog.clone());
+        let ddl = Arc::new(inner.ddl.clone());
+        inner.run_context(
+            context,
+            parse(sql),
+            Vec::new(),
+            64,
+            "heap",
+            catalog,
+            ddl,
+        )
+    }
+
     #[test]
     fn repeated_select_plans_are_cached_and_different_ones_miss() {
         let (inner, directory) = open_engine("hits");
@@ -40231,6 +40303,77 @@ mod plan_cache_tests {
             let _ = inner.plan(&statement, 1).expect("plan");
         }
         assert_eq!(inner.plan_cache_len(), PLAN_CACHE_MAX_ENTRIES);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn bulk_insert_batches_each_btree_and_keeps_unique_checks() {
+        let (mut inner, directory) = open_engine("bulk_index");
+        let mut context = TxnContext::default();
+        context.user = "postgres".to_owned();
+        context.database = "postgres".to_owned();
+        context.backend_pid = 1;
+
+        let (next, result) = run_sql(
+            &mut inner,
+            context,
+            "CREATE TABLE batch_idx (id integer PRIMARY KEY, group_id integer)",
+        );
+        assert!(result.is_ok(), "table creation failed: {result:?}");
+        let (next, result) = run_sql(
+            &mut inner,
+            next,
+            "CREATE INDEX batch_idx_group_idx ON batch_idx (group_id)",
+        );
+        assert!(result.is_ok(), "index creation failed: {result:?}");
+
+        let values = (0..200)
+            .map(|id| format!("({id}, {})", id % 7))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("INSERT INTO batch_idx VALUES {values}");
+        let (next, result) = run_sql(&mut inner, next, &sql);
+        assert!(result.is_ok(), "bulk insert failed: {result:?}");
+
+        let indexes: Vec<_> = inner
+            .indexes
+            .values_mut()
+            .filter(|index| index.entry.name.starts_with("batch_idx"))
+            .collect();
+        assert_eq!(indexes.len(), 2);
+        for index in indexes {
+            assert_eq!(index.rows.iter().flatten().count(), 200);
+            let IndexBacking::BTree(btree) = &mut index.backing else {
+                panic!("expected B-tree backing");
+            };
+            for row in index.rows.iter().flatten() {
+                let key = IndexStorage::key_bytes(&row.key);
+                assert!(
+                    btree
+                        .search(&key)
+                        .unwrap()
+                        .contains(&rusty_index::Tid::new(row.tid)),
+                    "missing physical index entry for tid {}",
+                    row.tid
+                );
+            }
+        }
+
+        let (next, result) = run_sql(
+            &mut inner,
+            next,
+            "INSERT INTO batch_idx VALUES (2000, 1), (2000, 2)",
+        );
+        assert_eq!(result.unwrap_err().code, "23505");
+        let (next, result) = run_sql(&mut inner, next, "INSERT INTO batch_idx VALUES (1, 8)");
+        assert_eq!(result.unwrap_err().code, "23505");
+        let (_, result) = run_sql(&mut inner, next, "SELECT count(*) FROM batch_idx");
+        assert_eq!(
+            result.unwrap().rows,
+            vec![vec![Datum::Int8(200)]],
+            "failed unique batches must not insert heap rows"
+        );
+
         let _ = fs::remove_dir_all(directory);
     }
 }

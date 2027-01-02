@@ -13,6 +13,8 @@
 //! * [`HeapRecordKind::MarkDeleted`] - set `xmax` and the deleted flag.
 //! * [`HeapRecordKind::UpdateHot`] - insert a preserved old version and a new
 //!   version, then redirect the old line pointer to the new one.
+//! * [`HeapRecordKind::MultiInsert`] - insert several tuples on one page.
+//! * [`HeapRecordKind::MultiDelete`] - mark several tuples deleted on one page.
 //!
 //! [`HeapRedo`] implements [`rusty_wal::ResourceManager`] and applies these
 //! records to a shared [`HeapTable`].
@@ -48,6 +50,8 @@ pub enum HeapRecordKind {
     UpdateHot = 4,
     /// Insert multiple tuples on the same page in one record.
     MultiInsert = 5,
+    /// Mark multiple tuples deleted on the same page in one record.
+    MultiDelete = 6,
 }
 
 impl HeapRecordKind {
@@ -58,6 +62,7 @@ impl HeapRecordKind {
             3 => Ok(Self::MarkDeleted),
             4 => Ok(Self::UpdateHot),
             5 => Ok(Self::MultiInsert),
+            6 => Ok(Self::MultiDelete),
             other => Err(HeapError::Corrupt(format!(
                 "unknown heap WAL record kind {other}"
             ))),
@@ -72,7 +77,7 @@ pub struct HeapRecord {
     pub kind: HeapRecordKind,
     /// Page the change applies to.
     pub block: u32,
-    /// Line pointer the change applies to.
+    /// Line pointer the change applies to, or entry count for batch records.
     pub offset: u16,
     /// Page of the new version (`UpdateHot` only).
     pub new_block: u32,
@@ -86,7 +91,7 @@ pub struct HeapRecord {
     pub xmax: u32,
     /// Command id of the change.
     pub cid: u32,
-    /// Encoded tuple for inserts and the new version of a HOT update.
+    /// Encoded tuple or packed payload for multi-item records.
     pub tuple: Vec<u8>,
 }
 
@@ -140,6 +145,83 @@ impl HeapRecord {
             cid,
             tuple: Vec::new(),
         }
+    }
+
+    /// Builds a mark-deleted record for multiple tuples on the same page.
+    ///
+    /// The packed payload stores a `u16` count followed by the line-pointer
+    /// offsets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError::TooLarge`] when the offset count does not fit a
+    /// `u16`, or [`HeapError::Corrupt`] when `offsets` is empty.
+    pub fn multi_delete(
+        block: u32,
+        xid: u32,
+        xmax: u32,
+        cid: u32,
+        offsets: &[u16],
+    ) -> Result<Self, HeapError> {
+        let count = u16::try_from(offsets.len()).map_err(|_| HeapError::TooLarge)?;
+        if count == 0 {
+            return Err(HeapError::Corrupt(
+                "multi-delete record needs at least one offset".into(),
+            ));
+        }
+        let mut payload = Vec::with_capacity(2 + offsets.len() * 2);
+        payload.extend_from_slice(&count.to_le_bytes());
+        for offset in offsets {
+            payload.extend_from_slice(&offset.to_le_bytes());
+        }
+        Ok(Self {
+            kind: HeapRecordKind::MultiDelete,
+            block,
+            offset: count,
+            new_block: 0,
+            new_offset: 0,
+            history_offset: None,
+            xid,
+            xmax,
+            cid,
+            tuple: payload,
+        })
+    }
+
+    /// Returns the line-pointer offsets from a multi-delete record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError::Corrupt`] when the kind or packed payload is
+    /// invalid.
+    pub fn multi_delete_offsets(&self) -> Result<impl Iterator<Item = u16> + '_, HeapError> {
+        if self.kind != HeapRecordKind::MultiDelete {
+            return Err(HeapError::Corrupt(
+                "multi-delete offsets requested for a different record kind".into(),
+            ));
+        }
+        if self.tuple.len() < 2 {
+            return Err(HeapError::Corrupt(
+                "multi-delete payload is truncated".into(),
+            ));
+        }
+        let count = usize::from(read_u16(&self.tuple, 0));
+        if count == 0 || count != usize::from(self.offset) {
+            return Err(HeapError::Corrupt(
+                "multi-delete offset count is invalid".into(),
+            ));
+        }
+        let expected = 2usize
+            .checked_add(count.checked_mul(2).ok_or(HeapError::TooLarge)?)
+            .ok_or(HeapError::TooLarge)?;
+        if self.tuple.len() != expected {
+            return Err(HeapError::Corrupt(
+                "multi-delete payload length is invalid".into(),
+            ));
+        }
+        Ok(self.tuple[2..]
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]])))
     }
 
     /// Builds a HOT update record.
@@ -207,6 +289,53 @@ impl HeapRecord {
         })
     }
 
+    pub(crate) fn encode_multi_insert<'a, I>(
+        block: u32,
+        xid: u32,
+        items: I,
+    ) -> Result<Vec<u8>, HeapError>
+    where
+        I: ExactSizeIterator<Item = (u16, &'a [u8])> + Clone,
+    {
+        let count = u16::try_from(items.len()).map_err(|_| HeapError::TooLarge)?;
+        let mut payload_len = 2usize;
+        for (_, tuple) in items.clone() {
+            if tuple.len() > MAX_TUPLE_SIZE {
+                return Err(HeapError::TooLarge);
+            }
+            payload_len = payload_len
+                .checked_add(6)
+                .and_then(|len| len.checked_add(tuple.len()))
+                .ok_or(HeapError::TooLarge)?;
+        }
+        u32::try_from(payload_len).map_err(|_| HeapError::TooLarge)?;
+        let capacity = HEADER_SIZE
+            .checked_add(payload_len)
+            .ok_or(HeapError::TooLarge)?;
+        let record = Self {
+            kind: HeapRecordKind::MultiInsert,
+            block,
+            offset: count,
+            new_block: 0,
+            new_offset: 0,
+            history_offset: None,
+            xid,
+            xmax: 0,
+            cid: 0,
+            tuple: Vec::new(),
+        };
+        let mut bytes = Vec::with_capacity(capacity);
+        record.encode_header_into(&mut bytes, payload_len)?;
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for (offset, tuple) in items {
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            let len = u32::try_from(tuple.len()).map_err(|_| HeapError::TooLarge)?;
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(tuple);
+        }
+        Ok(bytes)
+    }
+
     /// Returns the `(offset, tuple_bytes)` entries of a multi-insert record.
     ///
     /// # Errors
@@ -265,14 +394,34 @@ impl HeapRecord {
     /// Returns [`HeapError::TooLarge`] when the tuple does not fit a `u32`
     /// length.
     pub fn encode(&self) -> Result<Vec<u8>, HeapError> {
+        self.encode_with_tuple(&self.tuple)
+    }
+
+    pub(crate) fn encode_insert(
+        block: u32,
+        offset: u16,
+        xid: u32,
+        tuple: &[u8],
+    ) -> Result<Vec<u8>, HeapError> {
+        let record = Self::insert(block, offset, xid, Vec::new());
+        record.encode_with_tuple(tuple)
+    }
+
+    fn encode_with_tuple(&self, tuple: &[u8]) -> Result<Vec<u8>, HeapError> {
         let limit = match self.kind {
             HeapRecordKind::MultiInsert => u32::MAX as usize,
             _ => MAX_TUPLE_SIZE,
         };
-        if self.tuple.len() > limit {
+        if tuple.len() > limit {
             return Err(HeapError::TooLarge);
         }
-        let mut bytes = Vec::with_capacity(HEADER_SIZE + self.tuple.len());
+        let mut bytes = Vec::with_capacity(HEADER_SIZE + tuple.len());
+        self.encode_header_into(&mut bytes, tuple.len())?;
+        bytes.extend_from_slice(tuple);
+        Ok(bytes)
+    }
+
+    fn encode_header_into(&self, bytes: &mut Vec<u8>, tuple_len: usize) -> Result<(), HeapError> {
         bytes.extend_from_slice(&MAGIC.to_le_bytes());
         bytes.push(VERSION);
         bytes.push(self.kind as u8);
@@ -285,12 +434,11 @@ impl HeapRecord {
         bytes.extend_from_slice(&self.xmax.to_le_bytes());
         bytes.extend_from_slice(&self.cid.to_le_bytes());
         bytes.extend_from_slice(
-            &u32::try_from(self.tuple.len())
+            &u32::try_from(tuple_len)
                 .map_err(|_| HeapError::TooLarge)?
                 .to_le_bytes(),
         );
-        bytes.extend_from_slice(&self.tuple);
-        Ok(bytes)
+        Ok(())
     }
 
     /// Decodes a WAL payload.
@@ -349,7 +497,10 @@ impl HeapRecord {
             Some(history_raw)
         };
         match kind {
-            HeapRecordKind::Insert | HeapRecordKind::UpdateHot | HeapRecordKind::MultiInsert
+            HeapRecordKind::Insert
+            | HeapRecordKind::UpdateHot
+            | HeapRecordKind::MultiInsert
+            | HeapRecordKind::MultiDelete
                 if tuple.is_empty() =>
             {
                 return Err(HeapError::Corrupt(
@@ -363,7 +514,7 @@ impl HeapRecord {
             }
             _ => {}
         }
-        Ok(Self {
+        let record = Self {
             kind,
             block,
             offset,
@@ -374,7 +525,14 @@ impl HeapRecord {
             xmax,
             cid,
             tuple,
-        })
+        };
+        if record.kind == HeapRecordKind::MultiDelete {
+            record
+                .multi_delete_offsets()?
+                .next()
+                .ok_or_else(|| HeapError::Corrupt("multi-delete record has no offsets".into()))?;
+        }
+        Ok(record)
     }
 }
 
@@ -600,6 +758,18 @@ pub(crate) fn apply_record_to_page(
             }
             Ok(())
         }
+        HeapRecordKind::MultiDelete => {
+            let xmax = rusty_mvcc::TransactionId::from_u32(record.xmax);
+            let cid = rusty_mvcc::CommandId::from_u32(record.cid);
+            for offset in record.multi_delete_offsets()? {
+                with_item_mut(page, usize::from(offset), |bytes| {
+                    let mut header = decode_header(bytes)?;
+                    header.mark_deleted(xmax, cid);
+                    overwrite_header(bytes, &header)
+                })?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -625,12 +795,45 @@ mod tests {
             HeapRecord::insert(1, 2, 10, tuple.clone()),
             HeapRecord::mark_updated(1, 2, 20, 20, 3),
             HeapRecord::mark_deleted(1, 2, 20, 20, 3),
-            HeapRecord::update_hot(1, 2, 4, 3, 20, 3, tuple),
+            HeapRecord::update_hot(1, 2, 4, 3, 20, 3, tuple.clone()),
+            HeapRecord::multi_delete(1, 20, 20, 3, &[1, 3]).unwrap(),
         ] {
             let encoded = record.encode().unwrap();
             assert_eq!(HeapRecord::decode(&encoded).unwrap(), record);
             assert_eq!(record.info(), record.kind as u8);
         }
+    }
+
+    #[test]
+    fn borrowed_insert_encoding_matches_regular_record_encoding() {
+        let tuple = encode_tuple(&header(), &[Datum::Int4(7)]).unwrap();
+        let expected = HeapRecord::insert(12, 34, 56, tuple.clone())
+            .encode()
+            .unwrap();
+        let encoded = HeapRecord::encode_insert(12, 34, 56, &tuple).unwrap();
+        assert_eq!(encoded, expected);
+        assert_eq!(
+            HeapRecord::decode(&encoded).unwrap(),
+            HeapRecord::insert(12, 34, 56, tuple)
+        );
+    }
+
+    #[test]
+    fn borrowed_multi_insert_encoding_matches_regular_record_encoding() {
+        let t1 = encode_tuple(&header(), &[Datum::Int4(1)]).unwrap();
+        let t2 = encode_tuple(&header(), &[Datum::Int4(2)]).unwrap();
+        let items = [(0, t1.as_slice()), (3, t2.as_slice())];
+        let expected = HeapRecord::multi_insert(12, 56, &items)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let encoded = HeapRecord::encode_multi_insert(12, 56, items.into_iter()).unwrap();
+        assert_eq!(encoded, expected);
+        let decoded = HeapRecord::decode(&encoded).unwrap();
+        assert_eq!(
+            decoded.multi_insert_items().unwrap(),
+            vec![(0, t1.as_slice()), (3, t2.as_slice())]
+        );
     }
 
     #[test]
@@ -697,6 +900,54 @@ mod tests {
     }
 
     #[test]
+    fn multi_delete_roundtrip_and_redo_are_idempotent() {
+        let mut page = crate::page::init_page();
+        for value in 1..=3 {
+            page.insert_item(&encode_tuple(&header(), &[Datum::Int4(value)]).unwrap())
+                .unwrap();
+        }
+        let record = HeapRecord::multi_delete(0, 20, 20, 3, &[0, 2]).unwrap();
+        let encoded = record.encode().unwrap();
+        let decoded = HeapRecord::decode(&encoded).unwrap();
+        assert_eq!(decoded, record);
+        assert_eq!(
+            decoded.multi_delete_offsets().unwrap().collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+
+        apply_record_to_page(&mut page, &decoded).unwrap();
+        apply_record_to_page(&mut page, &decoded).unwrap();
+        assert!(crate::tuple::decode_header(page.get_item(0).unwrap())
+            .unwrap()
+            .has_xmax());
+        assert!(
+            !crate::tuple::decode_header(page.get_item(1).unwrap())
+                .unwrap()
+                .has_xmax()
+        );
+        assert!(crate::tuple::decode_header(page.get_item(2).unwrap())
+            .unwrap()
+            .has_xmax());
+    }
+
+    #[test]
+    fn malformed_multi_delete_payload_is_rejected() {
+        let record = HeapRecord::multi_delete(0, 20, 20, 3, &[0, 2]).unwrap();
+        let mut bad_length = record.clone();
+        bad_length.tuple.push(0);
+        assert!(matches!(
+            HeapRecord::decode(&bad_length.encode().unwrap()),
+            Err(HeapError::Corrupt(_))
+        ));
+        let mut bad_count = record;
+        bad_count.offset = 1;
+        assert!(matches!(
+            HeapRecord::decode(&bad_count.encode().unwrap()),
+            Err(HeapError::Corrupt(_))
+        ));
+    }
+
+    #[test]
     fn redo_insert_conflict_is_corrupt() {
         let mut page = crate::page::init_page();
         let tuple = encode_tuple(&header(), &[Datum::Int4(7)]).unwrap();
@@ -740,5 +991,7 @@ mod tests {
         assert_eq!(HeapRecordKind::MarkUpdated as u8, 2);
         assert_eq!(HeapRecordKind::MarkDeleted as u8, 3);
         assert_eq!(HeapRecordKind::UpdateHot as u8, 4);
+        assert_eq!(HeapRecordKind::MultiInsert as u8, 5);
+        assert_eq!(HeapRecordKind::MultiDelete as u8, 6);
     }
 }

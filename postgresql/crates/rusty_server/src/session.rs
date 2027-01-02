@@ -34,12 +34,14 @@ use rusty_tls::{ServerConfig, TlsAcceptor};
 
 use rusty_pgwire::{
     CopyFormat, FieldDescription, FrontendMessage, PROTOCOL_VERSION_3_0, PgWireError,
-    StartupRequest, StatementTarget, TransactionStatus, authentication_ok, backend_key_data,
+    ReplicationMode, StartupError, StartupRequest, StatementTarget, TransactionStatus,
+    authentication_ok, backend_key_data,
     bind_complete_into, close_complete_into, command_complete, command_complete_into,
     copy_both_response, copy_in_response, copy_out_response, data_row, data_row_into,
     empty_query_response, empty_query_response_into, error_response, negotiate_protocol_version,
     no_data_into, notification_response, parameter_description_into, parameter_status,
-    parse_complete_into, portal_suspended_into, read_frontend_message, read_startup,
+    parse_complete_into, parse_replication_parameters, portal_suspended_into,
+    read_frontend_message, read_startup,
     ready_for_query, ready_for_query_into, row_description, row_description_into,
     row_description_with_formats_into,
 };
@@ -281,8 +283,14 @@ struct TlsPeerInfo {
     common_name: Option<String>,
 }
 
-/// The transport, startup parameters, whether TLS was negotiated, and peer cert info.
-type StartupOutcome = Option<(Box<dyn Connection>, Vec<(String, String)>, bool, TlsPeerInfo)>;
+/// The transport, startup parameters, replication mode, and connection metadata.
+type StartupOutcome = Option<(
+    Box<dyn Connection>,
+    Vec<(String, String)>,
+    Option<ReplicationMode>,
+    bool,
+    TlsPeerInfo,
+)>;
 
 /// Runs one connection to completion.
 ///
@@ -296,7 +304,9 @@ pub fn run<Stream: Connection + 'static>(
     shared: Arc<ServerState>,
 ) -> std::io::Result<()> {
     let transport: Box<dyn Connection> = Box::new(stream);
-    let Some((mut transport, parameters, tls, peer)) = startup_phase(transport, &shared)? else {
+    let Some((mut transport, parameters, replication, tls, peer)) =
+        startup_phase(transport, &shared)?
+    else {
         return Ok(());
     };
 
@@ -306,7 +316,7 @@ pub fn run<Stream: Connection + 'static>(
     let mut application_name = None;
     let mut client_encoding = None;
     let mut startup_options = None;
-    let mut replication_mode = false;
+    let replication_mode = replication.unwrap_or(ReplicationMode::False);
 
     for (name, value) in parameters {
         match name.as_str() {
@@ -314,11 +324,6 @@ pub fn run<Stream: Connection + 'static>(
             "database" => database = Some(value),
             "application_name" => application_name = Some(value),
             "client_encoding" => client_encoding = Some(value),
-            "replication" if value != "false" => {
-                // Accept replication connections. Replication commands are
-                // handled in the session query loop.
-                replication_mode = true;
-            }
             "options" => startup_options = Some(value),
             _ => {}
         }
@@ -714,6 +719,15 @@ fn startup_phase(
                 protocol_version,
                 parameters,
             }) => {
+                let replication = match parse_replication_parameters(&parameters) {
+                    Ok(replication) => replication,
+                    Err(value) => {
+                        let error = StartupError::invalid_replication(value).to_pg_error();
+                        transport.write_all(&error.encode())?;
+                        transport.flush()?;
+                        return Ok(None);
+                    }
+                };
                 if (protocol_version >> 16) == 3 && (protocol_version & 0xffff) > 0 {
                     let unrecognized: Vec<&str> = parameters
                         .iter()
@@ -726,7 +740,7 @@ fn startup_phase(
                     ))?;
                     transport.flush()?;
                 }
-                return Ok(Some((transport, parameters, tls, peer)));
+                return Ok(Some((transport, parameters, replication, tls, peer)));
             }
             Ok(StartupRequest::Ssl) => {
                 if tls {
@@ -1304,7 +1318,7 @@ struct Session {
     portals: BTreeMap<String, Portal>,
     extended_error: bool,
     cursors: BTreeMap<String, CursorState>,
-    replication: bool,
+    replication: ReplicationMode,
     replication_streaming: bool,
     /// Server-wide LISTEN/NOTIFY router.
     notifications: Arc<NotificationHub>,
@@ -1555,7 +1569,7 @@ impl Session {
             "BASE_BACKUP"
         } else {
             // Not a replication command; let normal SQL handling try (or fail).
-            if !self.replication {
+            if self.replication == ReplicationMode::False {
                 return None;
             }
             // In replication mode, unknown commands fall through to SQL only if they look like SQL.
@@ -1738,7 +1752,7 @@ impl Session {
             out.extend(ready_for_query(self.state.tx_status));
             return;
         }
-        if self.replication {
+        if self.replication != ReplicationMode::False {
             if let Some(send_ready) = self.try_replication_command(sql, out) {
                 if send_ready {
                     out.extend(ready_for_query(self.state.tx_status));

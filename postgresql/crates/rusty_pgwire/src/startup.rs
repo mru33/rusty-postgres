@@ -71,24 +71,63 @@ pub enum ReplicationMode {
 
 /// Parses the value of the `replication` startup parameter.
 ///
-/// The three accepted values are `false`, `true` and `database`, compared
-/// case-insensitively.
+/// Boolean values accept PostgreSQL's case-insensitive spellings and
+/// unambiguous prefixes, as well as `0` and `1`. The logical-replication
+/// value `database` is case-sensitive.
 ///
 /// # Errors
 ///
 /// Returns [`PgWireError::Protocol`] for any other value.
 pub fn parse_replication_mode(value: &str) -> Result<ReplicationMode, PgWireError> {
-    if value.eq_ignore_ascii_case("false") {
-        Ok(ReplicationMode::False)
-    } else if value.eq_ignore_ascii_case("true") {
-        Ok(ReplicationMode::True)
-    } else if value.eq_ignore_ascii_case("database") {
+    let prefix = |word: &str| {
+        !value.is_empty()
+            && value.len() <= word.len()
+            && word[..value.len()].eq_ignore_ascii_case(value)
+    };
+    if value == "database" {
         Ok(ReplicationMode::Database)
+    } else if value == "1" || prefix("true") || prefix("yes") || (value.len() >= 2 && prefix("on"))
+    {
+        Ok(ReplicationMode::True)
+    } else if value == "0" || prefix("false") || prefix("no") || (value.len() >= 2 && prefix("off"))
+    {
+        Ok(ReplicationMode::False)
     } else {
         Err(PgWireError::Protocol(
             "invalid replication startup parameter",
         ))
     }
+}
+
+/// Interprets replication parameters in arrival order.
+///
+/// The last boolean determines whether replication is enabled. Once
+/// `database` has appeared, a later true value retains logical mode.
+///
+/// # Errors
+///
+/// Returns the first invalid replication value.
+pub fn parse_replication_parameters(
+    parameters: &[(String, String)],
+) -> Result<Option<ReplicationMode>, &str> {
+    let mut mode = None;
+    let mut database = false;
+    for (name, value) in parameters {
+        if name != "replication" {
+            continue;
+        }
+        mode = Some(
+            match parse_replication_mode(value).map_err(|_| value.as_str())? {
+                ReplicationMode::Database => {
+                    database = true;
+                    ReplicationMode::Database
+                }
+                ReplicationMode::True if database => ReplicationMode::Database,
+                other => other,
+            },
+        );
+    }
+    Ok(mode)
 }
 
 impl StartupRequest {
@@ -106,16 +145,18 @@ impl StartupRequest {
         }
     }
 
-    /// Returns the parsed `replication` startup parameter, if present.
+    /// Returns the effective `replication` startup parameter, if present.
     ///
     /// # Errors
     ///
     /// Returns [`PgWireError::Protocol`] when the parameter has an invalid
     /// value; see [`parse_replication_mode`].
     pub fn replication_mode(&self) -> Result<Option<ReplicationMode>, PgWireError> {
-        self.parameter("replication")
-            .map(parse_replication_mode)
-            .transpose()
+        match self {
+            Self::Startup { parameters, .. } => parse_replication_parameters(parameters)
+                .map_err(|_| PgWireError::Protocol("invalid replication startup parameter")),
+            Self::Ssl | Self::GssEnc | Self::Cancel { .. } => Ok(None),
+        }
     }
 }
 
@@ -469,13 +510,27 @@ mod tests {
     fn replication_startup_parameters() {
         for (value, expected) in [
             ("false", ReplicationMode::False),
+            ("f", ReplicationMode::False),
+            ("off", ReplicationMode::False),
+            ("of", ReplicationMode::False),
+            ("NO", ReplicationMode::False),
+            ("0", ReplicationMode::False),
             ("true", ReplicationMode::True),
+            ("t", ReplicationMode::True),
+            ("TR", ReplicationMode::True),
+            ("YES", ReplicationMode::True),
+            ("on", ReplicationMode::True),
+            ("1", ReplicationMode::True),
             ("database", ReplicationMode::Database),
-            ("DATABASE", ReplicationMode::Database),
         ] {
             let bytes = encode_startup(&[("replication", value)]);
             let request = read_startup(&mut bytes.as_slice()).unwrap();
             assert_eq!(request.replication_mode().unwrap(), Some(expected));
+
+            let bytes = encode_startup(&[("user", "alice"), ("replication", value)]);
+            let mut machine = crate::StartupMachine::new();
+            machine.read_and_handle(&mut bytes.as_slice()).unwrap();
+            assert_eq!(machine.params().unwrap().replication, Some(expected));
         }
 
         let bytes = encode_startup(&[("user", "alice")]);
@@ -484,12 +539,44 @@ mod tests {
         assert_eq!(request.parameter("user"), Some("alice"));
         assert_eq!(request.parameter("missing"), None);
 
-        let bytes = encode_startup(&[("replication", "maybe")]);
-        let request = read_startup(&mut bytes.as_slice()).unwrap();
-        assert!(matches!(
-            request.replication_mode(),
-            Err(PgWireError::Protocol(_))
-        ));
+        for value in ["maybe", "o", "DATABASE", "true ", ""] {
+            let bytes = encode_startup(&[("replication", value)]);
+            let request = read_startup(&mut bytes.as_slice()).unwrap();
+            assert!(matches!(
+                request.replication_mode(),
+                Err(PgWireError::Protocol(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn duplicate_replication_parameters_are_validated_in_order() {
+        for (values, expected) in [
+            (vec!["true", "false"], ReplicationMode::False),
+            (vec!["false", "t"], ReplicationMode::True),
+            (vec!["database", "false", "true"], ReplicationMode::Database),
+            (vec!["database", "false"], ReplicationMode::False),
+        ] {
+            let parameters: Vec<(String, String)> = values
+                .iter()
+                .map(|value| ("replication".into(), (*value).into()))
+                .collect();
+            assert_eq!(
+                parse_replication_parameters(&parameters),
+                Ok(Some(expected))
+            );
+            let request = StartupRequest::Startup {
+                protocol_version: PROTOCOL_VERSION_3_0,
+                parameters,
+            };
+            assert_eq!(request.replication_mode().unwrap(), Some(expected));
+        }
+        let parameters = vec![
+            ("replication".into(), "bad-first".into()),
+            ("replication".into(), "true".into()),
+            ("replication".into(), "bad-last".into()),
+        ];
+        assert_eq!(parse_replication_parameters(&parameters), Err("bad-first"));
     }
 
     #[test]

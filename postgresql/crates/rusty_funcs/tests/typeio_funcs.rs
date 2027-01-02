@@ -430,7 +430,19 @@ fn binary_and_uuid_type_io() {
         text("\\x0102")
     );
     let error = call_err(&registry, "byteain", &[text("\\x0")]);
-    assert_eq!(error.sqlstate(), "22P02");
+    assert_eq!(error.sqlstate(), "22023");
+    assert_eq!(
+        call(&registry, "byteain", &[text(r" \000\377\\ ")]),
+        Datum::Bytea(vec![b' ', 0, 255, b'\\', b' '])
+    );
+    assert_eq!(
+        call_err(&registry, "byteain", &[text(r"\400")]).sqlstate(),
+        "22P02"
+    );
+    assert_eq!(
+        call_err(&registry, "byteain", &[text("\0")]).sqlstate(),
+        "22021"
+    );
 
     let uuid = Uuid::parse("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").unwrap();
     assert_eq!(

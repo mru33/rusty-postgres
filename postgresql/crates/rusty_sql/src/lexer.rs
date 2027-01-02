@@ -6,8 +6,9 @@
 //!
 //! * unquoted identifiers are ASCII case-folded to lower case, quoted
 //!   identifiers (`"..."`, with `""` for an embedded quote) keep their case;
-//! * string literals (`'...'`, doubled quotes), `E'...'` escape strings and
-//!   dollar-quoted strings (`$tag$...$tag$`);
+//! * string literals (`'...'`, doubled quotes), newline-separated literal
+//!   continuations, `E'...'` escape strings and dollar-quoted strings.
+//!   Escaped bytes must form valid UTF-8 and cannot contain NUL;
 //! * numbers (integer, decimal, exponent and `0x`/`0o`/`0b` prefixed forms);
 //! * positional parameters (`$1`), multi-character operators, punctuation;
 //! * `--` line comments and nested `/* ... */` block comments.
@@ -599,7 +600,7 @@ impl<'a> Lexer<'a> {
     fn skip_line_comment(&mut self) {
         while let Some(c) = self.peek() {
             self.bump();
-            if c == '\n' {
+            if matches!(c, '\n' | '\r') {
                 break;
             }
         }
@@ -693,7 +694,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_string(&mut self, escape: bool, start: usize) -> Result<Token, LexError> {
-        let mut value = String::new();
+        let mut value = Vec::new();
         self.bump();
         loop {
             match self.peek() {
@@ -704,7 +705,9 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     if self.peek() == Some('\'') {
                         self.bump();
-                        value.push('\'');
+                        value.push(b'\'');
+                    } else if self.consume_string_continuation() {
+                        continue;
                     } else {
                         break;
                     }
@@ -715,10 +718,16 @@ impl<'a> Lexer<'a> {
                 }
                 Some(c) => {
                     self.bump();
-                    value.push(c);
+                    let mut buf = [0; 4];
+                    value.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                 }
             }
         }
+        if value.contains(&0) {
+            return Err(LexError::new("invalid byte sequence for UTF-8", start));
+        }
+        let value = String::from_utf8(value)
+            .map_err(|_| LexError::new("invalid byte sequence for UTF-8", start))?;
         Ok(Token {
             kind: TokenKind::String(value),
             span: Span::new(start, self.pos),
@@ -738,6 +747,8 @@ impl<'a> Lexer<'a> {
                     if self.peek() == Some('\'') {
                         self.bump();
                         raw.push('\'');
+                    } else if self.consume_string_continuation() {
+                        continue;
                     } else {
                         break;
                     }
@@ -752,6 +763,37 @@ impl<'a> Lexer<'a> {
             kind: TokenKind::UnicodeString(raw),
             span: Span::new(start, self.pos),
         })
+    }
+
+    fn consume_string_continuation(&mut self) -> bool {
+        let start = self.pos;
+        let mut saw_newline = false;
+        loop {
+            match self.peek() {
+                Some(' ' | '\t' | '\u{000c}') => {
+                    self.bump();
+                }
+                Some('\n' | '\r') => {
+                    saw_newline = true;
+                    self.bump();
+                }
+                Some('-') if self.peek_nth(1) == Some('-') => {
+                    self.bump();
+                    self.bump();
+                    while self.peek().is_some_and(|c| !matches!(c, '\n' | '\r')) {
+                        self.bump();
+                    }
+                }
+                Some('\'') if saw_newline => {
+                    self.bump();
+                    return true;
+                }
+                _ => {
+                    self.pos = start;
+                    return false;
+                }
+            }
+        }
     }
 
     fn lex_bit_or_hex_string(
@@ -783,16 +825,16 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn lex_escape(&mut self, value: &mut String, start: usize) -> Result<(), LexError> {
+    fn lex_escape(&mut self, value: &mut Vec<u8>, start: usize) -> Result<(), LexError> {
         let Some(c) = self.bump() else {
             return Err(LexError::new("unterminated string literal", start));
         };
         match c {
-            'b' => value.push('\u{8}'),
-            'f' => value.push('\u{c}'),
-            'n' => value.push('\n'),
-            'r' => value.push('\r'),
-            't' => value.push('\t'),
+            'b' => value.push(b'\x08'),
+            'f' => value.push(b'\x0c'),
+            'n' => value.push(b'\n'),
+            'r' => value.push(b'\r'),
+            't' => value.push(b'\t'),
             '0'..='7' => {
                 let mut code = c as u32 - '0' as u32;
                 for _ in 0..2 {
@@ -804,24 +846,43 @@ impl<'a> Lexer<'a> {
                         _ => break,
                     }
                 }
-                if code > 0xff {
-                    return Err(LexError::new("invalid octal escape value", start));
-                }
-                value.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                value.push(code as u8);
             }
             'x' => {
-                let code = self.read_hex_digits(2, true, start)?;
-                value.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                if self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                    value.push(self.read_hex_digits(2, false, start)? as u8);
+                } else {
+                    value.push(b'x');
+                }
             }
-            'u' => {
-                let code = self.read_hex_digits(4, false, start)?;
-                value.push(unicode_char(code, start)?);
+            'u' | 'U' => {
+                let mut code = self.read_hex_digits(if c == 'u' { 4 } else { 8 }, true, start)?;
+                if (0xd800..=0xdbff).contains(&code) {
+                    if self.peek() != Some('\\')
+                        || !matches!(self.peek_nth(1), Some('u' | 'U'))
+                    {
+                        return Err(LexError::new("invalid Unicode surrogate pair", start));
+                    }
+                    self.bump();
+                    let digits = if self.bump() == Some('u') { 4 } else { 8 };
+                    let low = self.read_hex_digits(digits, true, start)?;
+                    if !(0xdc00..=0xdfff).contains(&low) {
+                        return Err(LexError::new("invalid Unicode surrogate pair", start));
+                    }
+                    code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                }
+                if code == 0 {
+                    return Err(LexError::new("invalid Unicode escape value", start));
+                }
+                let mut buf = [0; 4];
+                value.extend_from_slice(
+                    unicode_char(code, start)?.encode_utf8(&mut buf).as_bytes(),
+                );
             }
-            'U' => {
-                let code = self.read_hex_digits(8, false, start)?;
-                value.push(unicode_char(code, start)?);
+            other => {
+                let mut buf = [0; 4];
+                value.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
             }
-            other => value.push(other),
         }
         Ok(())
     }
@@ -829,7 +890,7 @@ impl<'a> Lexer<'a> {
     fn read_hex_digits(
         &mut self,
         max: usize,
-        at_least_one: bool,
+        exact: bool,
         start: usize,
     ) -> Result<u32, LexError> {
         let mut value = 0u32;
@@ -844,8 +905,8 @@ impl<'a> Lexer<'a> {
                 None => break,
             }
         }
-        if at_least_one && count == 0 {
-            return Err(LexError::new("invalid hexadecimal escape", start));
+        if exact && count != max {
+            return Err(LexError::new("invalid Unicode escape", start));
         }
         Ok(value)
     }
@@ -932,9 +993,10 @@ impl<'a> Lexer<'a> {
         } else {
             self.bump_digits(10);
         }
+        // Leave the first dot of a PL/pgSQL range delimiter untouched.
         if !seen_dot
             && self.peek() == Some('.')
-            && self.peek_nth(1).is_some_and(|c| c.is_ascii_digit())
+            && self.peek_nth(1) != Some('.')
         {
             self.bump();
             self.bump_digits(10);
@@ -1014,6 +1076,13 @@ impl<'a> Lexer<'a> {
         }
         if self.pos == start {
             return Err(LexError::new("unexpected character", start));
+        }
+        let text = &self.input[start..self.pos];
+        // Trailing signs belong to a multi-character operator only when it
+        // contains one of PostgreSQL's operator-special characters.
+        if !text.bytes().any(|c| b"~!@#%^&|`?".contains(&c)) {
+            let len = text.trim_end_matches(['+', '-']).len().max(1);
+            self.pos = start + len;
         }
         Ok(Token {
             kind: TokenKind::Operator(self.input[start..self.pos].to_string()),

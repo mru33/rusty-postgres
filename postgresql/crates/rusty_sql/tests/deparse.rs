@@ -26,7 +26,7 @@ const STATEMENT_FIXTURES: &[&str] = &[
     "SELECT 1",
     "SELECT DISTINCT ON (a) a AS x, t.* FROM t LEFT JOIN u ON t.id = u.id \
      WHERE a > 1 GROUP BY GROUPING SETS ((a), ()) HAVING count(*) > 1 \
-     ORDER BY a USING < NULLS LAST LIMIT 10 OFFSET 2 FETCH FIRST 5 ROWS ONLY \
+     ORDER BY a USING < NULLS LAST LIMIT 10 OFFSET 2 \
      FOR UPDATE OF t NOWAIT",
     "SELECT 1 UNION ALL SELECT 2 INTERSECT SELECT 3",
     "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT n FROM t",
@@ -464,6 +464,60 @@ fn interval_and_typed_literals_deparse() {
     assert!(
         text.contains("TIMESTAMP WITH TIME ZONE '2020-01-01'"),
         "{text}"
+    );
+}
+
+#[test]
+fn typed_literal_modifiers_and_time_zone_types_roundtrip() {
+    for (sql, expected) in [
+        ("SELECT NUMERIC(5,2) '1.234'", "SELECT NUMERIC(5, 2) '1.234'"),
+        (
+            "SELECT TIMESTAMP(3) WITH TIME ZONE '2020-01-01 12:00:00.1236+00'",
+            "SELECT TIMESTAMP(3) WITH TIME ZONE '2020-01-01 12:00:00.1236+00'",
+        ),
+        (
+            "SELECT TIME(2) WITHOUT TIME ZONE '12:00:00.1234'",
+            "SELECT TIME(2) WITHOUT TIME ZONE '12:00:00.1234'",
+        ),
+        (
+            "SELECT TIME(2) WITH TIME ZONE '12:00:00.1234+00'",
+            "SELECT TIME(2) WITH TIME ZONE '12:00:00.1234+00'",
+        ),
+        (
+            "SELECT TIMESTAMP(3) '2020-01-01 12:00:00.1236'",
+            "SELECT TIMESTAMP(3) '2020-01-01 12:00:00.1236'",
+        ),
+        (
+            "SELECT '2020-01-01'::timestamp(3) with time zone",
+            "SELECT '2020-01-01'::timestamp(3) with time zone",
+        ),
+        (
+            "SELECT '12:00:00+00'::time(2) with time zone",
+            "SELECT '12:00:00+00'::time(2) with time zone",
+        ),
+    ] {
+        let statement = parse_one(sql);
+        assert_eq!(deparse_statement(&statement), expected, "{sql}");
+        assert!(roundtrip_ok(&statement), "{sql}");
+    }
+
+    let statement = parse_one(
+        "CREATE TABLE events (created_at timestamp(3) without time zone, \
+         hours time(2) with time zone[])",
+    );
+    let text = deparse_statement(&statement);
+    assert!(text.contains("timestamp(3) without time zone"), "{text}");
+    assert!(text.contains("time(2) with time zone[]"), "{text}");
+    assert!(roundtrip_ok(&statement));
+
+    let options = DeparseOptions {
+        keyword_case: KeywordCase::Lower,
+        ..DeparseOptions::default()
+    };
+    let statement = parse_one("SELECT TIMESTAMP(3) WITH TIME ZONE '2020-01-01'");
+    assert_eq!(
+        deparse_statement_with(&statement, &options),
+        "select timestamp(3) with time zone '2020-01-01'"
     );
 }
 

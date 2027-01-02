@@ -512,7 +512,7 @@ mod tests {
             frame(b'X', b"x"),
             // Describe with an invalid target.
             frame(b'D', b"Xname\0"),
-            // Parse with a negative parameter count.
+            // Parse with a parameter count larger than the available payload.
             frame(b'P', b"\0\0\xff\xff"),
             // Parse claiming more OIDs than present.
             frame(b'P', b"\0\0\0\x02\0\0\0\x17"),

@@ -393,11 +393,26 @@ impl Deparser {
     }
 
     fn type_name(&mut self, type_name: &TypeName) {
+        self.type_name_inner(type_name, false);
+    }
+
+    fn type_name_inner(&mut self, type_name: &TypeName, typed_literal: bool) {
+        let timezone_suffix = matches!(
+            type_name.words.as_slice(),
+            [name, qualifier, time, zone]
+                if (name.eq_ignore_ascii_case("time") || name.eq_ignore_ascii_case("timestamp"))
+                    && (qualifier.eq_ignore_ascii_case("with")
+                        || qualifier.eq_ignore_ascii_case("without"))
+                    && time.eq_ignore_ascii_case("time")
+                    && zone.eq_ignore_ascii_case("zone")
+        );
         for (index, word) in type_name.words.iter().enumerate() {
             if index > 0 {
                 self.space();
             }
-            if word.contains('.') {
+            if typed_literal {
+                self.kw(word);
+            } else if word.contains('.') {
                 for (part_index, part) in word.split('.').enumerate() {
                     if part_index > 0 {
                         self.push_char('.');
@@ -413,16 +428,12 @@ impl Deparser {
             } else {
                 self.push(word);
             }
-        }
-        if !type_name.modifiers.is_empty() {
-            self.push_char('(');
-            for (index, modifier) in type_name.modifiers.iter().enumerate() {
-                if index > 0 {
-                    self.push(", ");
-                }
-                self.expr(modifier);
+            if timezone_suffix && index == 0 {
+                self.type_modifiers(&type_name.modifiers);
             }
-            self.push_char(')');
+        }
+        if !timezone_suffix {
+            self.type_modifiers(&type_name.modifiers);
         }
         for dim in &type_name.array_dims {
             self.push_char('[');
@@ -430,6 +441,19 @@ impl Deparser {
                 self.expr(bound);
             }
             self.push_char(']');
+        }
+    }
+
+    fn type_modifiers(&mut self, modifiers: &[Expr]) {
+        if !modifiers.is_empty() {
+            self.push_char('(');
+            for (index, modifier) in modifiers.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.expr(modifier);
+            }
+            self.push_char(')');
         }
     }
 
@@ -819,16 +843,7 @@ impl Deparser {
                 }
             }
             ExprKind::TypedLiteral(literal) => {
-                for (index, word) in literal.type_name.words.iter().enumerate() {
-                    if index > 0 {
-                        self.space();
-                    }
-                    let text = match self.options.keyword_case {
-                        KeywordCase::Upper => word.to_ascii_uppercase(),
-                        KeywordCase::Lower => word.to_ascii_lowercase(),
-                    };
-                    self.push(&text);
-                }
+                self.type_name_inner(&literal.type_name, true);
                 self.space();
                 self.string_literal(&literal.value);
             }

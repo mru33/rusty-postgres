@@ -115,6 +115,117 @@ fn lexer_escape_strings_decode_escapes() {
 }
 
 #[test]
+fn lexer_escape_string_bytes_and_unicode() {
+    for (sql, expected) in [
+        (r"E'\xC3\xA9'", "é"),
+        (r"E'\303\251'", "é"),
+        (r"E'\xF0\x9F\x98\x80'", "😀"),
+        (r"E'\x41\7'", "A\u{7}"),
+        (r"E'pré\xC3\xA9'", "préé"),
+        ("E'\\xC3'\n'\\xA9'", "é"),
+        (r"E'\501\xg'", "Axg"),
+        (r"E'\u00e9\U0001F600'", "é😀"),
+        (r"E'\uD83D\uDE00'", "😀"),
+        (r"E'\uD83D\U0000DE00'", "😀"),
+    ] {
+        assert_eq!(
+            kinds(sql),
+            vec![TokenKind::String(expected.into()), TokenKind::Eof],
+            "{sql}"
+        );
+        let query = format!("SELECT {sql}");
+        assert!(
+            matches!(first_expr(&query).kind, ExprKind::Literal(Literal::String(value)) if value == expected),
+            "{sql}"
+        );
+        assert!(rusty_sql::roundtrip_ok(&parse_one(&query)), "{sql}");
+    }
+
+    for sql in [
+        r"E'\xFF'",
+        r"E'\xC3é'",
+        r"E'\000'",
+        r"E'\u0000'",
+        r"E'\u123'",
+        r"E'\U1'",
+        r"E'\U00110000'",
+        r"E'\uD83D'",
+        r"E'\uDE00'",
+        r"E'\uD83Dx\uDE00'",
+        r"E'\uD83D\u0041'",
+        "E'\\uD83D'\n'\\uDE00'",
+    ] {
+        assert!(lex(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn lexer_concatenates_newline_separated_string_literals() {
+    let sql = "'foo' -- first comment\r\n -- second comment\n'bar'";
+    let tokens = lex(sql).expect("continued string");
+    assert_eq!(tokens[0].kind, TokenKind::String("foobar".to_owned()));
+    assert_eq!(tokens[0].span.text(sql), sql);
+    assert_eq!(tokens[1].kind, TokenKind::Eof);
+
+    let sql = "SELECT 'a' -- comment\r'b'";
+    assert!(matches!(
+        first_expr(sql).kind,
+        ExprKind::Literal(Literal::String(value)) if value == "ab"
+    ));
+    assert!(rusty_sql::roundtrip_ok(&parse_one(sql)));
+
+    let tokens = lex("'a' -- comment\r + 1").expect("line comment");
+    assert_eq!(tokens[0].kind, TokenKind::String("a".to_owned()));
+    assert_eq!(tokens[1].kind, TokenKind::Operator("+".to_owned()));
+
+    let error = lex("SELECT 'a'\n'b").expect_err("unterminated continued string");
+    assert_eq!(error.position, 7);
+}
+
+#[test]
+fn lexer_continues_prefixed_literals_without_repeating_prefix() {
+    let cases = [
+        ("SELECT E'one\\n'\n 'two\\t'", "one\ntwo\t"),
+        (r"SELECT U&'\00'
+'61'", "a"),
+        ("SELECT U&'!0'\n'061' UESCAPE '!'", "a"),
+    ];
+    for (sql, expected) in cases {
+        assert!(matches!(
+            first_expr(sql).kind,
+            ExprKind::Literal(Literal::String(value)) if value == expected
+        ));
+        assert!(rusty_sql::roundtrip_ok(&parse_one(sql)), "{sql}");
+    }
+
+    let bit_sql = "SELECT B'10'\n'11'";
+    assert!(matches!(
+        first_expr(bit_sql).kind,
+        ExprKind::Literal(Literal::BitString(value)) if value == "1011"
+    ));
+    assert!(rusty_sql::roundtrip_ok(&parse_one(bit_sql)));
+    let hex_sql = "SELECT X'A'\n'F'";
+    assert!(matches!(
+        first_expr(hex_sql).kind,
+        ExprKind::Literal(Literal::HexString(value)) if value == "AF"
+    ));
+    assert!(rusty_sql::roundtrip_ok(&parse_one(hex_sql)));
+}
+
+#[test]
+fn string_continuation_requires_newline_without_block_comments() {
+    for sql in [
+        "SELECT 'foo' 'bar'",
+        "SELECT E'foo'\nE'bar'",
+        "SELECT $$foo$$\n'bar'",
+        "SELECT 'foo' /* comment\n */ 'bar'",
+        "SELECT 'foo'\n/* comment */ 'bar'",
+    ] {
+        assert!(parse_sql(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn lexer_dollar_quoted_strings() {
     assert_eq!(
         kinds("$tag$hello 'world' $x$tag$"),
@@ -158,6 +269,59 @@ fn lexer_numbers() {
 }
 
 #[test]
+fn decimal_literals_can_end_with_a_dot() {
+    let sql = "1. 1.e2 1.e-2 1.e+2 1_000. .5";
+    let tokens = lex(sql).expect("decimal literals");
+    let expected = ["1.", "1.e2", "1.e-2", "1.e+2", "1_000.", ".5"];
+    for (token, text) in tokens.iter().zip(expected) {
+        assert_eq!(token.kind, TokenKind::Number(text.to_owned()));
+        assert_eq!(token.span.text(sql), text);
+    }
+
+    for text in ["1.", "1.e2", "1.e-2", "1.e+2", "1_000."] {
+        let sql = format!("SELECT {text}");
+        assert!(matches!(
+            first_expr(&sql).kind,
+            ExprKind::Literal(Literal::Number(value)) if value == text
+        ));
+        assert!(rusty_sql::roundtrip_ok(&parse_one(&sql)), "{sql}");
+        assert!(
+            rusty_sql::parse_sql_recover(&sql).diagnostics.is_empty(),
+            "{sql}"
+        );
+    }
+    let expr = first_expr("SELECT 1.*2");
+    let (op, left, _) = binary(&expr);
+    assert_eq!(op, BinaryOp::Mul);
+    assert!(matches!(
+        &left.kind,
+        ExprKind::Literal(Literal::Number(value)) if value == "1."
+    ));
+    assert!(matches!(
+        first_expr("SELECT 1.::numeric").kind,
+        ExprKind::Cast { .. }
+    ));
+    assert!(rusty_sql::roundtrip_ok(&parse_one("SELECT 1.*2")));
+    assert!(rusty_sql::roundtrip_ok(&parse_one("SELECT 1.::numeric")));
+}
+
+#[test]
+fn trailing_decimal_point_does_not_consume_range_dots() {
+    assert_eq!(
+        kinds("1..2"),
+        vec![
+            TokenKind::Number("1".into()),
+            TokenKind::Punct(Punct::Dot),
+            TokenKind::Number(".2".into()),
+            TokenKind::Eof,
+        ]
+    );
+    for sql in ["SELECT 1..2", "SELECT 1.e", "SELECT 1._2", "SELECT 1.foo"] {
+        assert!(parse_sql(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn lexer_operators() {
     assert_eq!(
         kinds("a <= b <> c || d"),
@@ -172,6 +336,71 @@ fn lexer_operators() {
             TokenKind::Eof,
         ]
     );
+}
+
+#[test]
+fn lexer_splits_arithmetic_signs_but_preserves_custom_operators() {
+    for (input, operators) in [
+        ("*-", vec!["*", "-"]),
+        ("+-", vec!["+", "-"]),
+        ("=>-", vec!["=>", "-"]),
+        ("**-", vec!["**", "-"]),
+        ("*-+", vec!["*", "-", "+"]),
+        ("++", vec!["+", "+"]),
+        ("<>-", vec!["<>", "-"]),
+        ("->-", vec!["->", "-"]),
+        ("@>-", vec!["@>-"]),
+        ("^-", vec!["^-"]),
+        ("%-", vec!["%-"]),
+        ("!=-", vec!["!=-"]),
+    ] {
+        let actual: Vec<_> = kinds(input)
+            .into_iter()
+            .filter_map(|kind| match kind {
+                TokenKind::Operator(op) => Some(op),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actual, operators, "{input}");
+    }
+    let tokens = lex("x*-2").expect("lex");
+    assert_eq!(tokens[1].span.text("x*-2"), "*");
+    assert_eq!(tokens[2].span.text("x*-2"), "-");
+}
+
+#[test]
+fn arithmetic_and_comparisons_accept_adjacent_unary_signs() {
+    for (sql, expected) in [
+        ("SELECT 4*-2", BinaryOp::Mul),
+        ("SELECT 5+-2", BinaryOp::Add),
+        ("SELECT 6/-2", BinaryOp::Div),
+        ("SELECT 1>=-2", BinaryOp::GtEq),
+        ("SELECT 1<>-2", BinaryOp::NotEq),
+        ("SELECT 1**-2", BinaryOp::Other("**".to_owned())),
+    ] {
+        let expr = first_expr(sql);
+        let (op, _, right) = binary(&expr);
+        assert_eq!(op, expected, "{sql}");
+        assert!(matches!(
+            right.kind,
+            ExprKind::Unary {
+                op: UnaryOp::Minus,
+                ..
+            }
+        ));
+        assert!(rusty_sql::roundtrip_ok(&parse_one(sql)), "{sql}");
+    }
+    let expr = first_expr("SELECT 1@>-2");
+    let (op, _, right) = binary(&expr);
+    assert_eq!(op, BinaryOp::Other("@>-".to_owned()));
+    assert!(matches!(
+        &right.kind,
+        ExprKind::Literal(Literal::Number(value)) if value == "2"
+    ));
+
+    let sql = "SELECT make_interval(days=>-2)";
+    assert!(rusty_sql::roundtrip_ok(&parse_one(sql)));
+    assert!(rusty_sql::parse_sql_recover(sql).diagnostics.is_empty());
 }
 
 #[test]
@@ -267,6 +496,23 @@ fn statement_spans_cover_source_text() {
     assert_eq!(expr.span, Span::new(7, 8));
 }
 
+#[test]
+fn values_body_and_set_operation_spans_include_keyword() {
+    let sql = "/* prefix */ VALUES (1), (2) ORDER BY 1";
+    let select = select_stmt(sql);
+    assert_eq!(select.span.text(sql), "VALUES (1), (2) ORDER BY 1");
+    assert_eq!(select.body.span().text(sql), "VALUES (1), (2)");
+
+    let sql = "VALUES (1) UNION ALL VALUES (2)";
+    let select = select_stmt(sql);
+    let SelectBody::SetOp(set) = select.body else {
+        panic!("expected set operation");
+    };
+    assert_eq!(set.span.text(sql), sql);
+    assert_eq!(set.left.span().text(sql), "VALUES (1)");
+    assert_eq!(set.right.span().text(sql), "VALUES (2)");
+}
+
 // ---------------------------------------------------------------------------
 // Precedence
 // ---------------------------------------------------------------------------
@@ -330,12 +576,216 @@ fn precedence_exponent_is_left_associative() {
 }
 
 #[test]
+fn time_zone_is_left_associative() {
+    let sql = "SELECT timestamp '2020-01-01 12:00' AT TIME ZONE 'America/New_York' AT TIME ZONE 'UTC'";
+    let statement = parse_one(sql);
+    let expr = first_expr(sql);
+    let ExprKind::Function(outer) = &expr.kind else {
+        panic!("expected outer timezone call");
+    };
+    assert_eq!(
+        outer.name.parts.iter().map(Ident::as_str).collect::<Vec<_>>(),
+        ["pg_catalog", "timezone"]
+    );
+    assert!(matches!(
+        &outer.args[0],
+        FunctionArg::Expr(Expr { kind: ExprKind::Literal(Literal::String(zone)), .. })
+            if zone == "UTC"
+    ));
+    let FunctionArg::Expr(Expr {
+        kind: ExprKind::Function(inner),
+        span,
+    }) = &outer.args[1] else {
+        panic!("expected inner timezone call");
+    };
+    assert_eq!(
+        inner.name.parts.iter().map(Ident::as_str).collect::<Vec<_>>(),
+        ["pg_catalog", "timezone"]
+    );
+    assert!(matches!(
+        &inner.args[0],
+        FunctionArg::Expr(Expr { kind: ExprKind::Literal(Literal::String(zone)), .. })
+            if zone == "America/New_York"
+    ));
+    assert_eq!(
+        span.text(sql),
+        "timestamp '2020-01-01 12:00' AT TIME ZONE 'America/New_York'"
+    );
+    assert!(rusty_sql::roundtrip_ok(&statement));
+    assert!(rusty_sql::deparse_statement(&statement).contains("pg_catalog.timezone("));
+
+    for sql in [
+        "SELECT timestamp '2020-01-01 12:00' AT TIME ZONE 'UTC' AT TIME ZONE 'UTC' AT TIME ZONE 'UTC'",
+        r#"SELECT timestamp '2020-01-01 12:00' AT TIME ZONE ('America/New_York'::text COLLATE "C") AT TIME ZONE 'UTC'"#,
+    ] {
+        assert!(rusty_sql::roundtrip_ok(&parse_one(sql)), "{sql}");
+        assert!(
+            rusty_sql::parse_sql_recover(sql).diagnostics.is_empty(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn overlaps_syntax_binds_to_catalog_function() {
+    let sql = "SELECT (a, b) OVERLAPS (c, d)";
+    let expr = first_expr(sql);
+    let ExprKind::Function(call) = &expr.kind else {
+        panic!("expected overlaps call");
+    };
+    assert_eq!(
+        call.name.parts.iter().map(Ident::as_str).collect::<Vec<_>>(),
+        ["pg_catalog", "overlaps"]
+    );
+    for (argument, expected) in call.args.iter().zip(["a", "b", "c", "d"]) {
+        assert!(matches!(
+            argument,
+            FunctionArg::Expr(Expr {
+                kind: ExprKind::ColumnRef(ColumnRef { parts }),
+                ..
+            }) if parts.len() == 1 && parts[0].as_str() == expected
+        ));
+    }
+    assert_eq!(call.args.len(), 4);
+    assert_eq!(expr.span.text(sql), "(a, b) OVERLAPS (c, d)");
+    let statement = parse_one(sql);
+    assert!(rusty_sql::roundtrip_ok(&statement));
+    assert!(rusty_sql::deparse_statement(&statement).contains("pg_catalog.overlaps("));
+
+    for sql in [
+        "SELECT ROW(a, b) OVERLAPS ROW(c, d)",
+        "SELECT (timestamp '2024-01-01', interval '3 days') OVERLAPS \
+         (timestamp '2024-01-03', interval '2 days')",
+    ] {
+        let ExprKind::Function(call) = first_expr(sql).kind else {
+            panic!("expected overlaps call: {sql}");
+        };
+        assert_eq!(
+            call.name.parts.iter().map(Ident::as_str).collect::<Vec<_>>(),
+            ["pg_catalog", "overlaps"],
+            "{sql}"
+        );
+        assert!(rusty_sql::roundtrip_ok(&parse_one(sql)), "{sql}");
+        assert!(
+            rusty_sql::parse_sql_recover(sql).diagnostics.is_empty(),
+            "{sql}"
+        );
+    }
+
+    let ExprKind::Function(call) = first_expr("SELECT public.overlaps(a, b, c, d)").kind else {
+        panic!("expected explicit function call");
+    };
+    assert_eq!(
+        call.name.parts.iter().map(Ident::as_str).collect::<Vec<_>>(),
+        ["public", "overlaps"]
+    );
+}
+
+#[test]
+fn collation_and_time_zone_follow_postgresql_precedence() {
+    let sql = r#"SELECT -'abc'::text COLLATE "C"::text"#;
+    let expr = first_expr(sql);
+    let ExprKind::Cast { expr, .. } = &expr.kind else {
+        panic!("expected cast after collation");
+    };
+    let ExprKind::Collate { expr, .. } = &expr.kind else {
+        panic!("expected collation around unary expression");
+    };
+    assert!(matches!(
+        expr.kind,
+        ExprKind::Unary {
+            op: UnaryOp::Minus,
+            ..
+        }
+    ));
+    assert!(rusty_sql::roundtrip_ok(&parse_one(sql)));
+
+    let expr = first_expr(r#"SELECT timestamp '2020-01-01' AT TIME ZONE 'UTC' COLLATE "C""#);
+    let ExprKind::Function(call) = &expr.kind else {
+        panic!("expected timezone call");
+    };
+    assert!(matches!(
+        &call.args[0],
+        FunctionArg::Expr(Expr {
+            kind: ExprKind::Collate { .. },
+            ..
+        })
+    ));
+
+    let sql = "SELECT timestamp '2020-01-01 12:00' AT TIME ZONE - interval '1 hour'";
+    let expr = first_expr(sql);
+    let ExprKind::Function(call) = &expr.kind else {
+        panic!("expected timezone call");
+    };
+    assert!(matches!(
+        &call.args[0],
+        FunctionArg::Expr(Expr {
+            kind: ExprKind::Unary {
+                op: UnaryOp::Minus,
+                ..
+            },
+            ..
+        })
+    ));
+    assert!(rusty_sql::roundtrip_ok(&parse_one(sql)));
+    assert!(rusty_sql::parse_sql_recover(sql).diagnostics.is_empty());
+}
+
+#[test]
 fn precedence_between_binds_above_and() {
     let expr = first_expr("SELECT a BETWEEN 1 AND 2 AND b");
     let (op, left, right) = binary(&expr);
     assert_eq!(op, BinaryOp::And);
     assert!(matches!(&left.kind, ExprKind::Between { .. }));
     assert!(matches!(&right.kind, ExprKind::ColumnRef(_)));
+}
+
+#[test]
+fn comparison_operators_are_non_associative() {
+    for sql in [
+        "SELECT 1 < 2 < 3",
+        "SELECT true = false = ANY (ARRAY[true])",
+        "SELECT true = ANY (ARRAY[true]) = false = true",
+    ] {
+        let error = parse_sql(sql).expect_err("chained comparison must fail");
+        assert_eq!(
+            error.position,
+            sql.rfind(['<', '=']).expect("comparison operator"),
+            "{sql}"
+        );
+    }
+
+    let expr = first_expr("SELECT (1 < 2) = true");
+    let (op, left, _) = binary(&expr);
+    assert_eq!(op, BinaryOp::Eq);
+    assert!(matches!(&left.kind, ExprKind::Nested(_)));
+
+    let expr = first_expr("SELECT 1 < 2 AND 3 < 4");
+    let (op, left, right) = binary(&expr);
+    assert_eq!(op, BinaryOp::And);
+    assert_eq!(binary(left).0, BinaryOp::Lt);
+    assert_eq!(binary(right).0, BinaryOp::Lt);
+}
+
+#[test]
+fn empty_predicate_operands_are_rejected() {
+    for sql in ["SELECT 1 IN ()", "SELECT 1 = ANY ()"] {
+        assert!(parse_sql(sql).is_err(), "unexpectedly accepted {sql}");
+    }
+}
+
+#[test]
+fn quantified_comparisons_can_precede_comparisons() {
+    let expr = first_expr("SELECT 1 = ANY (ARRAY[1]) = true");
+    let (op, left, _) = binary(&expr);
+    assert_eq!(op, BinaryOp::Eq);
+    assert!(matches!(&left.kind, ExprKind::AnyAll(_)));
+
+    let expr = first_expr("SELECT true = ANY (ARRAY[true]) = ANY (ARRAY[false])");
+    let ExprKind::AnyAll(outer) = &expr.kind else {
+        panic!("expected quantified comparison");
+    };
+    assert!(matches!(&outer.left.kind, ExprKind::AnyAll(_)));
 }
 
 #[test]
@@ -406,6 +856,71 @@ fn select_distinct_on_and_wildcards() {
         SelectItemKind::Wildcard {
             qualifier: Some(name)
         } if name.parts.len() == 1
+    ));
+}
+
+#[test]
+fn qualified_names_accept_keyword_components() {
+    for (sql, expected) in [
+        ("SELECT t.select FROM t", vec!["t", "select"]),
+        ("SELECT s.select.from FROM s", vec!["s", "select", "from"]),
+        ("SELECT type.select FROM type", vec!["type", "select"]),
+    ] {
+        let expr = first_expr(sql);
+        assert!(
+            matches!(&expr.kind, ExprKind::ColumnRef(column) if column.parts.iter().map(Ident::as_str).collect::<Vec<_>>() == expected),
+            "expected qualified column reference for {sql}: {expr:?}"
+        );
+    }
+
+    let expr = first_expr("SELECT s.select(1)");
+    assert!(matches!(
+        &expr.kind,
+        ExprKind::Function(call) if call.name.parts.iter().map(Ident::as_str).collect::<Vec<_>>() == ["s", "select"]
+    ));
+
+    let expr = first_expr("SELECT (t).select FROM t");
+    assert!(matches!(&expr.kind, ExprKind::FieldAccess { .. }));
+
+    let expr = first_expr(r#"SELECT t."Select" FROM t"#);
+    assert!(matches!(
+        &expr.kind,
+        ExprKind::ColumnRef(column)
+            if column.parts[1].as_str() == "Select" && column.parts[1].quoted
+    ));
+}
+
+#[test]
+fn qualified_wildcards_accept_keyword_components() {
+    let select = simple_select("SELECT s.select.*, type.* FROM s.select, type");
+    for (item, expected) in select
+        .targets
+        .iter()
+        .zip([vec!["s", "select"], vec!["type"]])
+    {
+        assert!(matches!(
+            &item.kind,
+            SelectItemKind::Wildcard { qualifier: Some(name) }
+                if name.parts.iter().map(Ident::as_str).collect::<Vec<_>>() == expected
+        ));
+    }
+}
+
+#[test]
+fn keyword_qualified_names_survive_deparsing() {
+    let sql = "SELECT s.select.*, t.from FROM s.select, t";
+    let statement = parse_one(sql);
+    let deparsed = rusty_sql::deparse_statement(&statement);
+    let select = simple_select(&deparsed);
+    assert!(matches!(
+        &select.targets[0].kind,
+        SelectItemKind::Wildcard { qualifier: Some(name) }
+            if name.parts.iter().map(Ident::as_str).collect::<Vec<_>>() == ["s", "select"]
+    ));
+    assert!(matches!(
+        &select.targets[1].kind,
+        SelectItemKind::Expr(Expr { kind: ExprKind::ColumnRef(column), .. })
+            if column.parts.iter().map(Ident::as_str).collect::<Vec<_>>() == ["t", "from"]
     ));
 }
 
@@ -482,6 +997,94 @@ fn insert_select_source() {
         Statement::Insert(insert) => insert,
         other => panic!("expected INSERT, got {other:?}"),
     };
+    assert!(matches!(insert.source, InsertSource::Select(_)));
+}
+
+#[test]
+fn insert_values_source_can_have_query_clauses() {
+    let sql = "INSERT INTO t (v) VALUES (3), (1), (2) ORDER BY 1 LIMIT 2 RETURNING v";
+    let statement = parse_one(sql);
+    let Statement::Insert(insert) = &statement else {
+        panic!("expected INSERT");
+    };
+    let InsertSource::Select(query) = &insert.source else {
+        panic!("expected query source");
+    };
+    assert!(matches!(&query.body, SelectBody::Values { rows, .. } if rows.len() == 3));
+    assert_eq!(query.order_by.len(), 1);
+    assert!(query.limit.is_some());
+    assert_eq!(insert.returning.len(), 1);
+    assert!(rusty_sql::roundtrip_ok(&statement));
+    assert!(rusty_sql::parse_sql_recover(sql).diagnostics.is_empty());
+
+    let sql = "INSERT INTO t VALUES (3) UNION ALL SELECT 4 \
+               ON CONFLICT DO NOTHING RETURNING v";
+    let statement = parse_one(sql);
+    let Statement::Insert(insert) = &statement else {
+        panic!("expected INSERT");
+    };
+    let InsertSource::Select(query) = &insert.source else {
+        panic!("expected query source");
+    };
+    assert!(matches!(
+        &query.body,
+        SelectBody::SetOp(set)
+            if set.op == SetOperator::Union && set.all
+                && matches!(set.left, SelectBody::Values { .. })
+    ));
+    assert!(insert.on_conflict.is_some());
+    assert_eq!(insert.returning.len(), 1);
+    assert!(rusty_sql::roundtrip_ok(&statement));
+}
+
+#[test]
+fn insert_plain_values_keeps_values_source() {
+    let statement = parse_one("INSERT INTO t VALUES (DEFAULT), (2)");
+    let Statement::Insert(insert) = statement else {
+        panic!("expected INSERT");
+    };
+    assert!(matches!(
+        &insert.source,
+        InsertSource::Values(rows) if rows.len() == 2 && matches!(rows[0][0].kind, ExprKind::Default)
+    ));
+}
+
+#[test]
+fn insert_accepts_parenthesized_query_sources() {
+    for query in [
+        "(SELECT 1)",
+        "((SELECT 1) UNION SELECT 2)",
+        "(VALUES (1), (2))",
+        "(WITH q AS (SELECT 1) SELECT * FROM q)",
+        "(TABLE source_table)",
+    ] {
+        let sql = format!("INSERT INTO target {query} ON CONFLICT DO NOTHING RETURNING *");
+        let statement = parse_sql(&sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            .remove(0);
+        let Statement::Insert(insert) = &statement else {
+            panic!("expected INSERT: {sql}");
+        };
+        assert!(insert.columns.is_empty(), "{sql}");
+        assert!(matches!(insert.source, InsertSource::Select(_)), "{sql}");
+        assert!(insert.on_conflict.is_some(), "{sql}");
+        assert_eq!(insert.returning.len(), 1, "{sql}");
+        assert!(rusty_sql::roundtrip_ok(&statement), "{sql}");
+        let recovered = rusty_sql::parse_sql_recover(&sql);
+        assert!(recovered.diagnostics.is_empty(), "{sql}");
+    }
+}
+
+#[test]
+fn insert_parentheses_still_parse_target_columns() {
+    let statement = parse_one("INSERT INTO t (values, id) (SELECT 1, 2)");
+    let Statement::Insert(insert) = statement else {
+        panic!("expected INSERT");
+    };
+    assert_eq!(
+        insert.columns.iter().map(Ident::as_str).collect::<Vec<_>>(),
+        ["values", "id"]
+    );
     assert!(matches!(insert.source, InsertSource::Select(_)));
 }
 
@@ -1062,6 +1665,81 @@ fn function_calls_with_distinct_order_and_filter() {
             assert!(call.filter.is_some());
         }
         other => panic!("expected function, got {other:?}"),
+    }
+}
+
+#[test]
+fn function_all_modifier_matches_default_semantics() {
+    for sql in [
+        "SELECT sum(ALL x) FROM t",
+        "SELECT array_agg(ALL x ORDER BY x DESC) FROM t",
+        "SELECT sum(ALL x) FILTER (WHERE x > 0) OVER () FROM t",
+        "SELECT lower(ALL 'ABC')",
+        "SELECT pg_catalog.substring(ALL 'abc', 1)",
+    ] {
+        let statement = parse_one(sql);
+        let Statement::Select(select) = &statement else {
+            panic!("expected SELECT: {sql}");
+        };
+        let SelectBody::Simple(select) = &select.body else {
+            panic!("expected simple SELECT: {sql}");
+        };
+        assert!(matches!(
+            &select.targets[0].kind,
+            SelectItemKind::Expr(Expr { kind: ExprKind::Function(call), .. })
+                if !call.distinct && !call.star && !call.args.is_empty()
+        ));
+        assert!(rusty_sql::roundtrip_ok(&statement), "{sql}");
+    }
+
+    let select = simple_select(
+        "SELECT array_agg(ALL x ORDER BY x DESC), \
+         sum(ALL x) FILTER (WHERE x > 0) OVER () FROM t",
+    );
+    let SelectItemKind::Expr(Expr {
+        kind: ExprKind::Function(ordered),
+        ..
+    }) = &select.targets[0].kind
+    else {
+        panic!("expected ordered aggregate");
+    };
+    assert_eq!(ordered.order_by.len(), 1);
+    assert_eq!(ordered.order_by[0].order, Some(SortOrder::Desc));
+    let SelectItemKind::Expr(Expr {
+        kind: ExprKind::Function(window),
+        ..
+    }) = &select.targets[1].kind
+    else {
+        panic!("expected window aggregate");
+    };
+    assert!(window.filter.is_some());
+    assert!(window.over.is_some());
+
+    let expr = first_expr("SELECT make_interval(ALL days => 1)");
+    assert!(matches!(
+        &expr.kind,
+        ExprKind::Function(call)
+            if call.args.len() == 7
+                && matches!(&call.args[3], FunctionArg::Expr(Expr {
+                    kind: ExprKind::Literal(Literal::Number(value)), ..
+                }) if value == "1")
+    ));
+}
+
+#[test]
+fn function_all_modifier_requires_ordinary_arguments() {
+    for sql in [
+        "SELECT count(ALL *)",
+        "SELECT count(ALL)",
+        "SELECT count(DISTINCT ALL 1)",
+        "SELECT concat(ALL VARIADIC ARRAY['a'])",
+        "SELECT concat(ALL 'a', VARIADIC ARRAY['b'])",
+        "SELECT make_interval(ALL)",
+        "SELECT make_interval(ALL 1,)",
+        "SELECT substring(ALL 'abc', 1)",
+        "SELECT trim(ALL 'abc')",
+    ] {
+        assert!(parse_sql(sql).is_err(), "unexpectedly accepted {sql}");
     }
 }
 

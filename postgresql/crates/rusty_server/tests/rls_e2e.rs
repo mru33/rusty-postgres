@@ -92,6 +92,160 @@ fn column_values(result: &QueryResult, column: usize) -> Vec<String> {
 }
 
 #[test]
+fn narrow_join_preserves_rls_snapshot_and_errors() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut reader = connect(&handle);
+    let mut writer = connect(&handle);
+    let payload = "x".repeat(1100);
+    run(
+        &mut reader,
+        &format!(
+            "CREATE TABLE projection_left (id int, visible int, payload text) USING heap; \
+         CREATE TABLE projection_right (fk int, value int, payload text) USING heap; \
+         INSERT INTO projection_left VALUES \
+             (1, 1, '{payload}'), (2, 0, '{payload}'), (3, 1, '{payload}'); \
+         INSERT INTO projection_right VALUES \
+             (1, 10, '{payload}'), (1, 11, '{payload}'), \
+             (2, 20, '{payload}'), (3, 30, '{payload}'); \
+         CREATE ROLE projection_app LOGIN; \
+         GRANT SELECT ON projection_left, projection_right TO projection_app; \
+         ALTER TABLE projection_left ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY projection_policy ON projection_left \
+             FOR SELECT TO projection_app USING (visible = 1); \
+         SET ROLE projection_app;"
+        ),
+    );
+
+    let aggregate = "SELECT count(*), sum(l.id), sum(r.value) \
+        FROM projection_left l JOIN projection_right r ON l.id = r.fk \
+        WHERE r.value > 10";
+    let full = "SELECT l.id, l.visible, l.payload, r.fk, r.value, r.payload \
+        FROM projection_left l JOIN projection_right r ON l.id = r.fk \
+        WHERE r.value > 10";
+    let plan = run(&mut reader, &format!("EXPLAIN {aggregate}"));
+    let plan_text = column_values(&plan[0], 0).join("\n");
+    assert!(plan_text.starts_with("Project"), "{plan_text}");
+    assert!(plan_text.contains("HashAggregate"), "{plan_text}");
+    assert!(plan_text.contains("Hash Join"), "{plan_text}");
+    assert!(
+        plan_text.contains("Seq Scan on projection_left"),
+        "{plan_text}"
+    );
+    assert!(
+        plan_text.contains("Seq Scan on projection_right"),
+        "{plan_text}"
+    );
+
+    let check = |reader: &mut Client, count: &str, ids: &str, values: &str| {
+        let actual = run(reader, aggregate);
+        assert_eq!(text(&actual[0], 0, 0).as_deref(), Some(count));
+        assert_eq!(text(&actual[0], 0, 1).as_deref(), Some(ids));
+        assert_eq!(text(&actual[0], 0, 2).as_deref(), Some(values));
+        let full_rows = run(reader, full);
+        let rows = &full_rows[0].rows;
+        assert_eq!(rows.len(), count.parse::<usize>().unwrap());
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row[2].as_ref().is_some_and(|value| value.len() == 1100))
+                .count(),
+            2
+        );
+        let sum = |column: usize| {
+            rows.iter()
+                .map(|row| {
+                    std::str::from_utf8(row[column].as_ref().unwrap())
+                        .unwrap()
+                        .parse::<i64>()
+                        .unwrap()
+                })
+                .sum::<i64>()
+                .to_string()
+        };
+        assert_eq!(sum(0), ids);
+        assert_eq!(sum(4), values);
+    };
+
+    run(&mut reader, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    check(&mut reader, "2", "4", "41");
+    run(
+        &mut writer,
+        "INSERT INTO projection_left VALUES (4, 1, 'h'); \
+         INSERT INTO projection_right VALUES (4, 40, 'i');",
+    );
+    check(&mut reader, "2", "4", "41");
+    run(&mut reader, "COMMIT");
+    check(&mut reader, "3", "8", "81");
+
+    let error = reader
+        .simple_query(
+            "SELECT sum(10 / (r.value - 11)) \
+             FROM projection_left l JOIN projection_right r ON l.id = r.fk",
+        )
+        .expect_err("division by zero must still be reported");
+    assert_eq!(error.sqlstate(), Some("22012"));
+
+    reader.close().expect("reader terminates");
+    writer.close().expect("writer terminates");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn narrow_scans_report_missing_toast_like_full_scans() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    let payload = "x".repeat(1100);
+    run(
+        &mut client,
+        &format!(
+            "CREATE TABLE projection_corrupt (id int, payload text) USING heap; \
+             CREATE TABLE projection_small (id int) USING heap; \
+             INSERT INTO projection_corrupt VALUES (1, '{payload}'); \
+             INSERT INTO projection_small VALUES (1);"
+        ),
+    );
+    let result = run(
+        &mut client,
+        "SELECT oid FROM pg_class WHERE relname = 'projection_corrupt'",
+    );
+    let oid = text(&result[0], 0, 0).expect("relation oid");
+    client.close().expect("client terminates");
+    handle.shutdown();
+    handle.wait();
+
+    let toast_path = cluster.path().join("base").join(format!("{oid}.toast"));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&toast_path)
+        .expect("toast relation exists")
+        .set_len(0)
+        .expect("simulate missing toast data");
+
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    let full_error = client
+        .simple_query("SELECT payload FROM projection_corrupt")
+        .expect_err("full scan must report missing TOAST data");
+    assert_eq!(full_error.sqlstate(), Some("XX000"));
+    for sql in [
+        "SELECT count(*) FROM projection_corrupt",
+        "SELECT count(*) FROM projection_corrupt l \
+         JOIN projection_small r ON l.id = r.id",
+    ] {
+        let error = client
+            .simple_query(sql)
+            .expect_err("narrow scan must report missing TOAST data");
+        assert_eq!(error.sqlstate(), full_error.sqlstate(), "{sql}");
+    }
+
+    client.close().expect("client terminates");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
 fn select_filters_rows_and_superuser_bypasses() {
     let cluster = Cluster::new();
     let handle = start_server(&cluster);

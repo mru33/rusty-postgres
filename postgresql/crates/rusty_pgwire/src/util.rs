@@ -93,6 +93,14 @@ impl<'a> PayloadReader<'a> {
         Ok(i16::from_be_bytes(bytes))
     }
 
+    pub(crate) fn u16(&mut self) -> Result<u16, PgWireError> {
+        let bytes: [u8; 2] = self
+            .take(2)?
+            .try_into()
+            .map_err(|_| PgWireError::Protocol("truncated u16"))?;
+        Ok(u16::from_be_bytes(bytes))
+    }
+
     pub(crate) fn i32(&mut self) -> Result<i32, PgWireError> {
         let bytes: [u8; 4] = self
             .take(4)?

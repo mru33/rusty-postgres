@@ -3,12 +3,40 @@
 use rusty_funcs::{FuncError, cast};
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_BOOL, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB,
+    OID_BOOL, OID_BYTEA, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB,
     OID_NUMERIC, OID_OID,
 };
 
 fn text(value: &str) -> Datum {
     Datum::Text(value.to_owned())
+}
+
+#[test]
+fn bytea_cast_decodes_text_and_reports_postgres_errors() {
+    for (input, bytes) in [
+        ("", b"".as_slice()),
+        ("\\x00 ff", b"\0\xff".as_slice()),
+        (r" \000\377\\ ", b" \0\xff\\ ".as_slice()),
+    ] {
+        assert_eq!(
+            cast(&text(input), OID_BYTEA).unwrap(),
+            Datum::Bytea(bytes.to_vec())
+        );
+    }
+    for (input, code) in [
+        ("\\x0", "22023"),
+        ("\\x0 0", "22023"),
+        (r"\q", "22P02"),
+        (r"\400", "22P02"),
+        ("\0", "22021"),
+    ] {
+        assert_eq!(cast(&text(input), OID_BYTEA).unwrap_err().sqlstate(), code);
+    }
+    assert_eq!(cast(&Datum::Null, OID_BYTEA).unwrap(), Datum::Null);
+    assert_eq!(
+        cast(&Datum::Bytea(vec![0, 255]), OID_BYTEA).unwrap(),
+        Datum::Bytea(vec![0, 255])
+    );
 }
 
 #[test]
