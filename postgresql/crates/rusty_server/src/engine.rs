@@ -4859,6 +4859,80 @@ impl HeapStore {
         Ok(())
     }
 
+    fn storage_update_at_fast_heap(
+        &mut self,
+        oid: Oid,
+        raw_tid: u64,
+        old: &[Datum],
+        new: &[Datum],
+        index_oids: &[u32],
+    ) -> Result<(), DbError> {
+        let xid = self.xid;
+        let command_id = self.command_id;
+        let tid = Tid::new((raw_tid >> 16) as u32, (raw_tid & 0xffff) as u16);
+        let Some(TableStorage::Heap(table)) = self.relations.get_mut(&oid.value()) else {
+            return Err(wrong_storage());
+        };
+        let anchor_tids: Vec<u64> = if index_oids.is_empty() {
+            Vec::new()
+        } else {
+            table
+                .index_anchor_tids(tid)
+                .map_err(heap_error)?
+                .into_iter()
+                .map(encode_heap_tid)
+                .collect()
+        };
+        let (new_tid, old_version, hot) = table
+            .update_with_history(tid, xid, command_id, new)
+            .map_err(heap_error)?;
+        let new_tid = encode_heap_tid(new_tid);
+        let history_tid = encode_heap_tid(old_version);
+        let lock_spec = RowLockSpec {
+            mode: TxnLockMode::Update,
+            wait: WaitPolicy::Block,
+        };
+        self.acquire_row_lock(oid, history_tid, lock_spec)?;
+        self.acquire_row_lock(oid, new_tid, lock_spec)?;
+        if self.track_undo && xid.is_normal() {
+            self.undo.borrow_mut().record(
+                xid.as_u32(),
+                command_id.as_u32(),
+                UndoEntry::Update {
+                    oid: oid.value(),
+                    old_tid: history_tid,
+                    new_tid,
+                },
+            );
+        }
+        if !index_oids.is_empty() {
+            self.index_update_maintain_precomputed(
+                index_oids,
+                old,
+                new,
+                &anchor_tids,
+                encode_heap_tid(tid),
+                new_tid,
+                xid,
+                hot,
+            )?;
+        }
+        self.logical_changes.push(CapturedDmlChange {
+            relation_oid: oid.value(),
+            old_tid: Some(encode_heap_tid(tid)),
+            new_tid: Some(new_tid),
+            kind: CapturedDmlKind::Update {
+                old: old.to_vec(),
+                new: new.to_vec(),
+            },
+        });
+        self.dirty.insert(oid.value());
+        self.stats.record_modification(oid.value(), 0, 1, 0);
+        self.stats
+            .acquire_relation_lock(self.backend_pid, oid.value(), "RowExclusiveLock");
+        Ok(())
+    }
+
     fn storage_update_at(
         &mut self,
         oid: Oid,
@@ -5425,6 +5499,35 @@ impl HeapStore {
         Ok(new)
     }
 
+    /// Slim update for the fast DML path. Caller must have validated the
+    /// relation via `fast_dml_relation_safe` (no FK involvement, no RLS,
+    /// no triggers, not partitioned/system). Caller ensures constraints,
+    /// generated columns and unique-index impact are absent.
+    fn apply_update_at_fast_safe(
+        &mut self,
+        oid: Oid,
+        method: AccessMethod,
+        raw_tid: u64,
+        old: &[Datum],
+        new: Vec<Datum>,
+        index_oids: &[u32],
+        _index_affected: bool,
+    ) -> Result<(), DbError> {
+        self.acquire_row_lock(
+            oid,
+            raw_tid,
+            RowLockSpec {
+                mode: TxnLockMode::Update,
+                wait: WaitPolicy::Block,
+            },
+        )?;
+        // Fast path preconditions guarantee no generated/virtual columns,
+        // no RLS, no check/domain/view constraints, no FK involvement,
+        // and no unique-index columns affected by the update.
+        self.storage_update_at_fast_heap(oid, raw_tid, old, &new, index_oids)?;
+        Ok(())
+    }
+
     /// Slim delete for the fast DML path. Caller must have validated the
     /// relation via `fast_dml_relation_safe` (no FK involvement, no RLS,
     /// no triggers, not partitioned/system). Caller batches dirty/stats/lock.
@@ -5695,6 +5798,47 @@ impl HeapStore {
             if index.entry.relation != relation {
                 continue;
             }
+            let old_matches = index_row_matches(index, old)?;
+            let new_matches = index_row_matches(index, new)?;
+            if !old_matches && !new_matches {
+                continue;
+            }
+            if old_matches && !new_matches {
+                let old_key = index_key(index, old)?;
+                index.delete_anchored(&old_key, anchor_tids, old_tid)?;
+                continue;
+            }
+            if !old_matches && new_matches {
+                let new_key = index_key(index, new)?;
+                index.insert(new_key, new_tid, xmin)?;
+                continue;
+            }
+            let old_key = index_key(index, old)?;
+            let new_key = index_key(index, new)?;
+            if hot && old_key == new_key {
+                continue;
+            }
+            index.delete_anchored(&old_key, anchor_tids, old_tid)?;
+            index.insert(new_key, new_tid, xmin)?;
+        }
+        Ok(())
+    }
+
+    fn index_update_maintain_precomputed(
+        &mut self,
+        index_oids: &[u32],
+        old: &[Datum],
+        new: &[Datum],
+        anchor_tids: &[u64],
+        old_tid: u64,
+        new_tid: u64,
+        xmin: TransactionId,
+        hot: bool,
+    ) -> Result<(), DbError> {
+        for &index_oid in index_oids {
+            let Some(index) = self.indexes.get_mut(&index_oid) else {
+                continue;
+            };
             let old_matches = index_row_matches(index, old)?;
             let new_matches = index_row_matches(index, new)?;
             if !old_matches && !new_matches {
@@ -27308,22 +27452,58 @@ impl EngineInner {
         let mut store = self.take_heap_store(snapshot, xid, command_id, Some(relation_oid), session_id, user, &plan_oids);
         let mut updated = 0usize;
         let mut failure: Option<DbError> = None;
+        if let Err(e) = ensure_storage(&mut store.relations, &store.data_dir, relation_oid, method) {
+            return Err(e);
+        }
+        let rel_oid_u32 = relation_oid.value();
+        let has_virtual = store.has_virtual_generated_columns(relation_oid);
+        let has_generated = store.generated_columns.get(&rel_oid_u32).is_some_and(|v| !v.is_empty());
+        let has_checks = store.check_constraints.get(&rel_oid_u32).is_some_and(|v| !v.is_empty())
+            || store.domain_constraints.get(&rel_oid_u32).is_some_and(|v| !v.is_empty())
+            || store.view_checks.iter().any(|c| c.relation_oid == rel_oid_u32);
+        let mut updated_attnums: Vec<i16> = Vec::with_capacity(set_specs.len());
+        for (pos, _, _) in &set_specs {
+            if let Some(att) = relation.columns.get(*pos) {
+                updated_attnums.push(att.attnum);
+            }
+        }
+        let mut unique_affected = false;
+        let mut index_affected = false;
+        let mut index_oids: Vec<u32> = Vec::new();
+        for (oid, idx) in &store.indexes {
+            if idx.entry.relation != relation_oid {
+                continue;
+            }
+            index_oids.push(*oid);
+            let affects = !idx.entry.expressions.is_empty()
+                || idx.entry.predicate.is_some()
+                || idx.entry.columns.iter().any(|c| updated_attnums.contains(c))
+                || idx.entry.include_columns.iter().any(|c| updated_attnums.contains(c));
+            if affects {
+                index_affected = true;
+                if idx.entry.unique {
+                    unique_affected = true;
+                }
+            } else if idx.entry.unique {
+                // unchanged unique key: still safe to skip uniqueness recheck on this index
+            }
+        }
+        // If there are any indexes at all and we can't prove safety, fall back to normal apply.
+        let can_fast_apply = !has_virtual && !has_generated && !has_checks && !unique_affected;
         for raw_tid in candidate_tids {
             let tid = Tid::new((raw_tid >> 16) as u32, (raw_tid & 0xffff) as u16);
-            let tuple = {
-                let heap = ensure_storage(&mut store.relations, &store.data_dir, relation_oid, method);
-                let heap = match heap {
-                    Ok(h) => h,
-                    Err(e) => { failure = Some(e); break; }
+            let tuple_values = {
+                let Some(TableStorage::Heap(heap)) = store.relations.get_mut(&rel_oid_u32) else {
+                    failure = Some(wrong_storage());
+                    break;
                 };
-                let TableStorage::Heap(heap) = heap else { failure = Some(wrong_storage()); break; };
                 match heap.fetch_visible(tid, snapshot, &store.clog, xid) {
-                    Ok(v) => v,
+                    Ok(Some(t)) => t.values,
+                    Ok(None) => continue,
                     Err(e) => { failure = Some(heap_error(e)); break; }
                 }
             };
-            let Some(tuple) = tuple else { continue; };
-            let Some(actual) = tuple.values.get(where_pos) else { continue; };
+            let Some(actual) = tuple_values.get(where_pos) else { continue; };
             let Some(matches) = fast_dml_compare(actual, spec.where_clause.op, &key_datum) else {
                 failure = Some(DbError::new(sqlstate::INTERNAL_ERROR, "fast DML compare failed"));
                 break;
@@ -27331,7 +27511,7 @@ impl EngineInner {
             if !matches {
                 continue;
             }
-            let mut new_row = tuple.values.clone();
+            let mut new_row = tuple_values.clone();
             let mut row_ok = true;
             for (pos, type_oid, rhs) in &set_specs {
                 let new_value = match rhs {
@@ -27359,7 +27539,12 @@ impl EngineInner {
                 }
             }
             if !row_ok { break; }
-            match store.apply_update_at(relation_oid, method, Some(raw_tid), &tuple.values, new_row) {
+            let res = if can_fast_apply {
+                store.apply_update_at_fast_safe(relation_oid, method, raw_tid, &tuple_values, new_row, &index_oids, index_affected)
+            } else {
+                store.apply_update_at(relation_oid, method, Some(raw_tid), &tuple_values, new_row).map(|_| ())
+            };
+            match res {
                 Ok(_) => {
                     updated += 1;
                     *command_counter = command_counter.saturating_add(1);
