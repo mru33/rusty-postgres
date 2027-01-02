@@ -1661,8 +1661,11 @@ fn date_field(field: &str, date: Date, value: &Datum) -> Result<Datum, FuncError
 
 /// Extracts a field from a timestamp.
 fn timestamp_field(field: &str, timestamp: Timestamp, value: &Datum) -> Result<Datum, FuncError> {
-    if matches!(field, "timezone" | "timezone_hour" | "timezone_minute") {
+    if matches!(field, "timezone_hour" | "timezone_minute") {
         return Err(unsupported_unit(field, value));
+    }
+    if field == "timezone" {
+        return Ok(numeric_int(0));
     }
     if !timestamp.is_finite() {
         let positive = timestamp.micros() == i64::MAX;

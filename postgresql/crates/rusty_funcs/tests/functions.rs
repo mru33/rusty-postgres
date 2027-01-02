@@ -1362,6 +1362,20 @@ fn extract_timestamp_fields() {
 }
 
 #[test]
+fn extract_timestamp_timezone_field_from() {
+    let registry = Registry::bootstrap();
+    // extract(timezone FROM timestamp) returns 0 for timestamps without timezone
+    assert_eq!(
+        call(
+            &registry,
+            "extract",
+            &[text("timezone"), timestamp("2000-01-01 00:00:00.000000")]
+        )
+        .to_string(),
+        "0"
+    );
+}
+
 fn extract_interval_fields() {
     let registry = Registry::bootstrap();
     let interval = Datum::Interval(Interval::parse("1 year 2 mons 3 days 04:05:06.789").unwrap());
