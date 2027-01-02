@@ -26988,9 +26988,54 @@ impl EngineInner {
                     end += 1;
                 }
                 let chunk = &to_delete[pos..end];
+
+                // --- Pre-compute index keys and match results for this chunk ---
+                // This avoids redundant index_key/index_row_matches computations
+                // in the per-row loop below.
+                let chunk_index_keys: Vec<Vec<Vec<Datum>>> = chunk
+                    .iter()
+                    .map(|(raw_tid, row)| {
+                        let tid_val = Tid::new((*raw_tid >> 16) as u32, (*raw_tid & 0xffff) as u16);
+                        let Some(TableStorage::Heap(table)) = store.relations.get(&rel_oid_u32) else {
+                            return vec![];
+                        };
+                        let mut keys = Vec::with_capacity(index_oids.len());
+                        for &index_oid in &index_oids {
+                            if let Some(index) = store.indexes.get(&index_oid) {
+                                let _ = tid_val; // suppress unused
+                                match index_key(index, row) {
+                                    Ok(key) => keys.push(key),
+                                    Err(_) => keys.push(vec![]),
+                                }
+                            } else {
+                                keys.push(vec![]);
+                            }
+                        }
+                        keys
+                    })
+                    .collect();
+
+                let chunk_index_matches: Vec<Vec<bool>> = chunk
+                    .iter()
+                    .map(|(_, row)| {
+                        let mut matches = Vec::with_capacity(index_oids.len());
+                        for &index_oid in &index_oids {
+                            if let Some(index) = store.indexes.get(&index_oid) {
+                                match index_row_matches(index, row) {
+                                    Ok(m) => matches.push(m),
+                                    Err(_) => matches.push(false),
+                                }
+                            } else {
+                                matches.push(false);
+                            }
+                        }
+                        matches
+                    })
+                    .collect();
+
                 let tids: Vec<Tid> = chunk
                     .iter()
-                    .map(|(raw_tid, _)| Tid::new((raw_tid >> 16) as u32, (raw_tid & 0xffff) as u16))
+                    .map(|(raw_tid, _)| Tid::new((*raw_tid >> 16) as u32, (*raw_tid & 0xffff) as u16))
                     .collect();
                 {
                     let Some(TableStorage::Heap(table)) = store.relations.get_mut(&rel_oid_u32) else {
@@ -27005,8 +27050,9 @@ impl EngineInner {
                         break;
                     }
                 }
-                for (raw_tid, row) in chunk {
-                    let tid = Tid::new((*raw_tid >> 16) as u32, (*raw_tid & 0xffff) as u16);
+                for (i, (raw_tid, row)) in chunk.iter().enumerate() {
+                    let tid = tids[i];
+                    // Use pre-computed index data
                     if !index_oids.is_empty() {
                         let heap_anchors: Vec<u64> = {
                             let Some(TableStorage::Heap(table)) = store.relations.get_mut(&rel_oid_u32) else {
@@ -27021,14 +27067,16 @@ impl EngineInner {
                                 }
                             }
                         };
-                        if let Err(e) = store.index_remove_anchored_precomputed(
-                            &index_oids,
-                            row,
-                            &heap_anchors,
-                            *raw_tid,
-                        ) {
-                            failure = Some(e);
-                            break;
+                        let keys = &chunk_index_keys[i];
+                        let matches = &chunk_index_matches[i];
+                        for (j, &index_oid) in index_oids.iter().enumerate() {
+                            if !matches[j] {
+                                continue;
+                            }
+                            if let Some(index) = store.indexes.get_mut(&index_oid) {
+                                let key = &keys[j];
+                                index.delete_anchored(key, &heap_anchors, *raw_tid)?;
+                            }
                         }
                     }
                     if track_undo {
