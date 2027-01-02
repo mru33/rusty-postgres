@@ -1408,19 +1408,8 @@ impl HeapTable {
                 if self.last_insert_block.load(AtomicOrdering::Relaxed) == block {
                     self.last_insert_block.store(u32::MAX, AtomicOrdering::Relaxed);
                 }
-                // Optimization: if the current block still has enough free space
-                // for the requested amount, reuse it instead of performing a full
-                // FSM search. The FSM entry was just updated above with the correct
-                // free space, so find_or_extend would find this block anyway.
-                if free >= needed {
-                    // Keep the current block; the retry loop will try inserting
-                    // on it again, and since the FSM entry is up-to-date, it will
-                    // succeed without a full FSM search.
-                    used_new_page = false;
-                } else {
-                    block = self.find_or_extend(needed)?;
-                    used_new_page = false;
-                }
+                block = self.find_or_extend(needed)?;
+                used_new_page = false;
             }
             if !placed_any {
                 return Err(HeapError::TooLarge);

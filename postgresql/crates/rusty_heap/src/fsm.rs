@@ -184,13 +184,8 @@ impl FreeSpaceMap {
 
     /// Returns the first block (in block order) with at least `needed` free
     /// bytes.
-    ///
-    /// Added early-exit when entries is empty.
     #[must_use]
     pub fn find(&self, needed: usize) -> Option<u32> {
-        if self.entries.is_empty() {
-            return None;
-        }
         let needed = u16::try_from(needed).unwrap_or(u16::MAX);
         self.entries
             .iter()
