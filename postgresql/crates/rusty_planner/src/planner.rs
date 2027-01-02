@@ -224,25 +224,48 @@ impl<'a> Planner<'a> {
             plan = self.plan_distinct(plan, &query.target_list);
         }
 
-        plan = self.plan_project(plan, &query.target_list);
-
         if query.distinct_on.is_empty() {
-            if !query.sort_clause.is_empty()
-                && !crate::index::pathkeys_satisfy(&plan.pathkeys(), &query.sort_clause)
-            {
+            let sort_needed = !query.sort_clause.is_empty()
+                && !crate::index::pathkeys_satisfy(&plan.pathkeys(), &query.sort_clause);
+            // If every sort key is already projected, keep Sort above Project so we
+            // don't re-evaluate volatile target expressions. Otherwise sort before
+            // projection so sort keys that reference non-projected source columns
+            // (e.g. `SELECT t IS NOT NULL FROM t ORDER BY a`) resolve against the
+            // pre-projection input.
+            if sort_needed && !sort_keys_in_target_list(&query.target_list, &query.sort_clause) {
                 plan = self.plan_sort(plan, &query.sort_clause);
+                plan = self.plan_project(plan, &query.target_list);
+            } else {
+                plan = self.plan_project(plan, &query.target_list);
+                if sort_needed {
+                    plan = self.plan_sort(plan, &query.sort_clause);
+                }
             }
         } else {
             let sort_keys = distinct_sort;
-            if !crate::index::pathkeys_satisfy(&plan.pathkeys(), &sort_keys) {
-                plan = self.plan_sort(plan, &sort_keys);
-            }
-            let unique_keys = sort_keys
+            let sort_needed = !crate::index::pathkeys_satisfy(&plan.pathkeys(), &sort_keys);
+            let unique_keys: Vec<crate::query::SortGroupClause> = sort_keys
                 .iter()
                 .take(query.distinct_on.len())
                 .cloned()
-                .collect::<Vec<_>>();
-            plan = self.plan_unique(plan, &unique_keys);
+                .collect();
+            let keys_in_project = sort_keys_in_target_list(&query.target_list, &sort_keys);
+            if sort_needed && !keys_in_project {
+                plan = self.plan_sort(plan, &sort_keys);
+                plan = self.plan_unique(plan, &unique_keys);
+                plan = self.plan_project(plan, &query.target_list);
+            } else if !sort_needed && !keys_in_project {
+                // Ordering already satisfied, but Unique still needs keys that the
+                // projection would drop.
+                plan = self.plan_unique(plan, &unique_keys);
+                plan = self.plan_project(plan, &query.target_list);
+            } else {
+                plan = self.plan_project(plan, &query.target_list);
+                if sort_needed {
+                    plan = self.plan_sort(plan, &sort_keys);
+                }
+                plan = self.plan_unique(plan, &unique_keys);
+            }
         }
 
         if query.limit.is_some() || query.offset.is_some() {
@@ -2908,6 +2931,15 @@ fn plan_has_correlated_subquery(plan: &Plan) -> bool {
         .any(|child| plan_has_correlated_subquery(child))
 }
 
+fn sort_keys_in_target_list(
+    target_list: &[TargetEntry],
+    sort_keys: &[crate::query::SortGroupClause],
+) -> bool {
+    sort_keys
+        .iter()
+        .all(|key| target_list.iter().any(|entry| entry.expr == key.expr))
+}
+
 fn needed_columns(query: &SelectQuery) -> BTreeSet<(usize, i16)> {
     let mut keys = Vec::new();
     for entry in &query.target_list {
@@ -3867,5 +3899,27 @@ mod tests {
         let model = CostModel::new();
         let planner = Planner::with_cost_model(&catalog, model);
         assert_eq!(planner.cost_model(), &model);
+    }
+
+    #[test]
+    fn sort_key_not_in_target_list_sorts_before_project() {
+        let catalog = catalog();
+        let query = crate::analyze::analyze_statement(
+            &catalog,
+            "SELECT id FROM large ORDER BY payload",
+        )
+        .unwrap();
+        let planner = Planner::new(&catalog);
+        let plan = planner.plan(&query).unwrap();
+        // Sort must not sit above a Project that dropped the sort key.
+        match &plan {
+            crate::plan::Plan::Project(project) => match project.input.as_ref() {
+                crate::plan::Plan::Sort(sort) => {
+                    assert!(matches!(sort.input.as_ref(), crate::plan::Plan::SeqScan(_)));
+                }
+                other => panic!("expected sort below project, got {}", other.node_name()),
+            },
+            other => panic!("expected project on top, got {}", other.node_name()),
+        }
     }
 }
