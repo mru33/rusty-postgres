@@ -93,15 +93,41 @@ fn sum_non_null(values: &[u64], nulls: Option<&NullMask>) -> u64 {
     let Some(nulls) = nulls else {
         return rusty_sys::simd::sum_u64(values);
     };
+    let len = values.len();
     let mut total = 0u64;
-    let mut start = 0usize;
-    for index in 0..values.len() {
-        if nulls.is_null(index) {
-            total = total.wrapping_add(rusty_sys::simd::sum_u64(&values[start..index]));
-            start = index + 1;
+    // Start of the current run of non-null values. Runs are discovered at
+    // byte granularity (one mask byte covers eight values), so a nullable
+    // column without actual nulls costs one mask-byte pass plus a single
+    // SIMD sum instead of a per-value mask check.
+    let mut run_start: Option<usize> = None;
+    let mut index = 0usize;
+    while index < len {
+        // A zero mask byte means all covered values are non-null; only
+        // partially-null groups need per-value `is_null` checks. `get`
+        // treats bytes past the mask as non-null, matching `is_null`.
+        if nulls.bits.get(index / 8).copied().unwrap_or(0) == 0 {
+            run_start.get_or_insert(index);
+            index += 8;
+            continue;
         }
+        if let Some(start) = run_start.take() {
+            total = total.wrapping_add(rusty_sys::simd::sum_u64(&values[start..index]));
+        }
+        for offset in 0..8 {
+            let position = index + offset;
+            if position >= len {
+                break;
+            }
+            if !nulls.is_null(position) {
+                total = total.wrapping_add(values[position]);
+            }
+        }
+        index += 8;
     }
-    total.wrapping_add(rusty_sys::simd::sum_u64(&values[start..]))
+    if let Some(start) = run_start {
+        total = total.wrapping_add(rusty_sys::simd::sum_u64(&values[start..]));
+    }
+    total
 }
 
 /// Evaluates one aggregate, skipping null positions.
@@ -115,16 +141,58 @@ pub fn aggregate(values: &[u64], nulls: Option<&NullMask>, kind: Aggregate) -> O
         Aggregate::Sum => Some(sum_non_null(values, nulls)),
         Aggregate::Min | Aggregate::Max => {
             let mut result: Option<u64> = None;
-            for (index, &value) in values.iter().enumerate() {
-                if nulls.is_some_and(|mask| mask.is_null(index)) {
+            let Some(nulls) = nulls else {
+                for &value in values {
+                    result = Some(match (result, kind) {
+                        (None, _) => value,
+                        (Some(current), Aggregate::Min) => current.min(value),
+                        (Some(current), Aggregate::Max) => current.max(value),
+                        (Some(current), _) => current,
+                    });
+                }
+                return result;
+            };
+            // Fold eight values at a time: a zero mask byte skips all mask
+            // checks for the group, a fully-set byte (fully covered by the
+            // mask) skips the whole group, and mixed bytes fall back to
+            // per-value `is_null` checks.
+            let mut index = 0usize;
+            while index < values.len() {
+                let byte = nulls.bits.get(index / 8).copied().unwrap_or(0);
+                if byte == 0 {
+                    for &value in &values[index..(index + 8).min(values.len())] {
+                        result = Some(match (result, kind) {
+                            (None, _) => value,
+                            (Some(current), Aggregate::Min) => current.min(value),
+                            (Some(current), Aggregate::Max) => current.max(value),
+                            (Some(current), _) => current,
+                        });
+                    }
+                    index += 8;
                     continue;
                 }
-                result = Some(match (result, kind) {
-                    (None, _) => value,
-                    (Some(current), Aggregate::Min) => current.min(value),
-                    (Some(current), Aggregate::Max) => current.max(value),
-                    (Some(current), _) => current,
-                });
+                if byte == 0xFF && index + 8 <= nulls.len {
+                    // All eight covered values are null.
+                    index += 8;
+                    continue;
+                }
+                for offset in 0..8 {
+                    let position = index + offset;
+                    if position >= values.len() {
+                        break;
+                    }
+                    if nulls.is_null(position) {
+                        continue;
+                    }
+                    let value = values[position];
+                    result = Some(match (result, kind) {
+                        (None, _) => value,
+                        (Some(current), Aggregate::Min) => current.min(value),
+                        (Some(current), Aggregate::Max) => current.max(value),
+                        (Some(current), _) => current,
+                    });
+                }
+                index += 8;
             }
             result
         }
@@ -587,6 +655,48 @@ mod tests {
         assert_eq!(aggregate(&values, Some(&nulls), Aggregate::Count), Some(0));
         assert_eq!(aggregate(&values, Some(&nulls), Aggregate::Min), None);
         assert_eq!(aggregate(&values, Some(&nulls), Aggregate::Max), None);
+    }
+
+    #[test]
+    fn masked_aggregates_span_multiple_mask_bytes() {
+        let values: Vec<u64> = (1..=24).collect();
+
+        // No nulls: exercises the clean-run path across four mask bytes.
+        let clean = mask(24, &[]);
+        assert_eq!(aggregate(&values, Some(&clean), Aggregate::Sum), Some(300));
+        assert_eq!(aggregate(&values, Some(&clean), Aggregate::Min), Some(1));
+        assert_eq!(aggregate(&values, Some(&clean), Aggregate::Max), Some(24));
+        assert_eq!(aggregate(&values, None, Aggregate::Min), Some(1));
+        assert_eq!(aggregate(&values, None, Aggregate::Max), Some(24));
+
+        // Byte [8..16) fully null (skip path), bytes [0..8) and [16..24)
+        // mixed (per-value path). Nulls: 1, 9..=16, 17, 24.
+        let sparse = mask(24, &[0, 8, 9, 10, 11, 12, 13, 14, 15, 16, 23]);
+        // Non-null: values 2..=8 and 18..=23 → 35 + 123.
+        assert_eq!(aggregate(&values, Some(&sparse), Aggregate::Sum), Some(158));
+        assert_eq!(aggregate(&values, Some(&sparse), Aggregate::Min), Some(2));
+        assert_eq!(aggregate(&values, Some(&sparse), Aggregate::Max), Some(23));
+        assert_eq!(aggregate(&values, Some(&sparse), Aggregate::Count), Some(13));
+
+        // All values null across full mask bytes.
+        let all_null = mask(24, &(0..24).collect::<Vec<_>>());
+        assert_eq!(aggregate(&values, Some(&all_null), Aggregate::Sum), Some(0));
+        assert_eq!(aggregate(&values, Some(&all_null), Aggregate::Min), None);
+        assert_eq!(aggregate(&values, Some(&all_null), Aggregate::Max), None);
+
+        // Length not a multiple of eight with a clean mask: the final run is
+        // clipped to the value slice.
+        let odd: Vec<u64> = (1..=21).collect();
+        let clean_odd = mask(21, &[]);
+        assert_eq!(aggregate(&odd, Some(&clean_odd), Aggregate::Sum), Some(231));
+        assert_eq!(aggregate(&odd, Some(&clean_odd), Aggregate::Max), Some(21));
+
+        // Partial final mask byte with one null: mixed path with a group that
+        // runs past the end of the values.
+        let odd_mixed = mask(21, &[20]);
+        assert_eq!(aggregate(&odd, Some(&odd_mixed), Aggregate::Sum), Some(210));
+        assert_eq!(aggregate(&odd, Some(&odd_mixed), Aggregate::Max), Some(20));
+        assert_eq!(aggregate(&odd, Some(&odd_mixed), Aggregate::Min), Some(1));
     }
 
     #[test]
