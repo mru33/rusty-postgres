@@ -4346,6 +4346,138 @@ impl HeapStore {
         self.lock_scanned_rows(oid, rows)
     }
 
+    /// Scans a heap relation and folds simple scalar aggregates directly,
+    /// without materializing projected rows, tuple ids or columnar batches.
+    ///
+    /// This is the fast path behind [`HeapProvider::scan_aggregate`] for plain
+    /// `count(*)`/`count(col)`/`sum(col)` over a sequential heap scan. It falls
+    /// back to the generic row scan when relation semantics need the full
+    /// projection/RLS/locking path.
+    fn scan_aggregates_direct(
+        &mut self,
+        oid: Oid,
+        method: AccessMethod,
+        schema: &[PlanColumn],
+        mapping: &[Option<usize>],
+        defaults: &[Option<Datum>],
+        aggregates: &[rusty_exec::ScanAggregate],
+        command: RlsCommand,
+    ) -> Result<Vec<Datum>, DbError> {
+        use rusty_exec::ScanAggregate;
+        use rusty_funcs::{AggregateKind, AggregateState};
+        let map_agg_err = |e: rusty_funcs::FuncError| DbError::new(e.sqlstate(), e.to_string());
+
+        if !matches!(method, AccessMethod::Heap)
+            || self.virtual_generated_columns.contains_key(&oid.value())
+            || self.rls.contains_key(&oid.value())
+            || self.row_lock.is_some()
+            || stats::builtin_relation(oid.value()).is_some()
+            || self.sequence_rows.contains_key(&oid.value())
+            || self.virtual_rows.contains_key(&oid.value())
+        {
+            let rows = self.scan_rows(oid, method, schema.len(), 1024, command)?;
+            let mut states: Vec<AggregateState> = aggregates
+                .iter()
+                .map(|aggregate| match aggregate {
+                    ScanAggregate::CountStar => AggregateState::init(AggregateKind::CountStar),
+                    ScanAggregate::CountColumn(_) => AggregateState::init(AggregateKind::Count),
+                    ScanAggregate::Sum(_) => AggregateState::init(AggregateKind::Sum),
+                })
+                .collect();
+            for row in &rows {
+                let projected = project_row(row.clone(), schema, mapping, defaults);
+                for (index, aggregate) in aggregates.iter().enumerate() {
+                    let result = match aggregate {
+                        ScanAggregate::CountStar => states[index].accumulate(&[]),
+                        ScanAggregate::CountColumn(column) | ScanAggregate::Sum(column) => {
+                            let value = projected.get(*column).cloned().unwrap_or(Datum::Null);
+                            states[index].accumulate(std::slice::from_ref(&value))
+                        }
+                    };
+                    result.map_err(&map_agg_err)?;
+                }
+            }
+            return states
+                .into_iter()
+                .map(|state| state.finalize().map_err(&map_agg_err))
+                .collect();
+        }
+
+        let mut states: Vec<AggregateState> = aggregates
+            .iter()
+            .map(|aggregate| match aggregate {
+                ScanAggregate::CountStar => AggregateState::init(AggregateKind::CountStar),
+                ScanAggregate::CountColumn(_) => AggregateState::init(AggregateKind::Count),
+                ScanAggregate::Sum(_) => AggregateState::init(AggregateKind::Sum),
+            })
+            .collect();
+
+        let (tuples, blocks) = {
+            let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+            let TableStorage::Heap(table) = table else {
+                return Err(wrong_storage());
+            };
+            let blocks = u64::from(table.nblocks());
+            let tuples = table
+                .scan(&self.snapshot, &self.clog, self.xid)
+                .map_err(heap_error)?;
+            (tuples, blocks)
+        };
+        self.stats
+            .record_table_scan(oid.value(), tuples.len() as u64, blocks.max(1));
+        self.stats
+            .acquire_relation_lock(self.backend_pid, oid.value(), "AccessShareLock");
+
+        for tuple in &tuples {
+            let row = &tuple.values;
+            for (index, aggregate) in aggregates.iter().enumerate() {
+                let result = match aggregate {
+                    ScanAggregate::CountStar => states[index].accumulate(&[]),
+                    ScanAggregate::CountColumn(column) | ScanAggregate::Sum(column) => {
+                        let schema_col = *column;
+                        let value = mapping
+                            .get(schema_col)
+                            .copied()
+                            .flatten()
+                            .and_then(|position| row.get(position).cloned())
+                            .or_else(|| defaults.get(schema_col).and_then(Clone::clone))
+                            .unwrap_or(Datum::Null);
+                        // Mirror project_row: alias columns with a stored NULL
+                        // use the alias value, but aggregates reference real
+                        // table columns in practice; keep the behavior.
+                        let value = if matches!(value, Datum::Null) {
+                            if let Some(col) = schema.get(schema_col) {
+                                if is_alias_column(&col.name) {
+                                    alias_value(&col.name)
+                                } else {
+                                    value
+                                }
+                            } else {
+                                value
+                            }
+                        } else if let Some(col) = schema.get(schema_col) {
+                            if is_alias_column(&col.name) {
+                                // Non-null stored value for an alias column is kept.
+                                value
+                            } else {
+                                value
+                            }
+                        } else {
+                            value
+                        };
+                        states[index].accumulate(std::slice::from_ref(&value))
+                    }
+                };
+                result.map_err(&map_agg_err)?;
+            }
+        }
+
+        states
+            .into_iter()
+            .map(|state| state.finalize().map_err(&map_agg_err))
+            .collect()
+    }
+
     /// Fetches specific rows by their raw tuple identifiers.
     ///
     /// This avoids scanning the whole relation for point lookups.
@@ -6081,6 +6213,25 @@ impl TableProvider for HeapProvider {
 
     fn guarantees_typed_batches(&self) -> bool {
         true
+    }
+
+    fn scan_aggregate(
+        &self,
+        aggregates: &[rusty_exec::ScanAggregate],
+        _batch_size: usize,
+    ) -> Result<Vec<Datum>, ExecError> {
+        let mut store = self.store.borrow_mut();
+        store
+            .scan_aggregates_direct(
+                self.oid,
+                self.method,
+                &self.schema,
+                &self.mapping,
+                &self.defaults,
+                aggregates,
+                self.command,
+            )
+            .map_err(exec_from_db)
     }
 
     fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError> {
@@ -27446,6 +27597,12 @@ impl EngineInner {
         if !matches!(method, AccessMethod::Heap) {
             return Ok(None);
         }
+        let mut updated_attnums: Vec<i16> = Vec::with_capacity(set_specs.len());
+        for (pos, _, _) in &set_specs {
+            if let Some(att) = relation.columns.get(*pos) {
+                updated_attnums.push(att.attnum);
+            }
+        }
 
         let mut plan_oids = BTreeSet::new();
         plan_oids.insert(relation_oid.value());
@@ -27461,12 +27618,6 @@ impl EngineInner {
         let has_checks = store.check_constraints.get(&rel_oid_u32).is_some_and(|v| !v.is_empty())
             || store.domain_constraints.get(&rel_oid_u32).is_some_and(|v| !v.is_empty())
             || store.view_checks.iter().any(|c| c.relation_oid == rel_oid_u32);
-        let mut updated_attnums: Vec<i16> = Vec::with_capacity(set_specs.len());
-        for (pos, _, _) in &set_specs {
-            if let Some(att) = relation.columns.get(*pos) {
-                updated_attnums.push(att.attnum);
-            }
-        }
         let mut unique_affected = false;
         let mut index_affected = false;
         let mut index_oids: Vec<u32> = Vec::new();
